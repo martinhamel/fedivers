@@ -1,0 +1,14 @@
+mastodon.test {
+	tls /certs/mastodon.test.pem /certs/mastodon.test-key.pem
+
+	handle /api/v1/streaming/* {
+		reverse_proxy streaming:4000
+	}
+
+	reverse_proxy web:3000
+}
+
+relay.test {
+	tls /certs/relay.test.pem /certs/relay.test-key.pem
+	reverse_proxy spike:8080
+}

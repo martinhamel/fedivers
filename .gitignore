@@ -1,0 +1,14 @@
+/target
+/dist
+/.direnv
+.env
+.env.production
+*.db
+*.db-shm
+*.db-wal
+media/
+/data/
+deploy/spike/certs/
+deploy/spike/postgres*/
+deploy/spike/redis/
+deploy/spike/public/

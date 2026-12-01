@@ -1,0 +1,47 @@
+[package]
+name = "fedivers-spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Spike ActivityPub à clés côté client (M0)"
+
+[lib]
+name = "fedivers_spike"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fedivers-spike"
+path = "src/main.rs"
+
+[[bin]]
+name = "fedivers-spike-cli"
+path = "src/bin/spike_cli.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+bs58 = "0.5"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+http = "1"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_jcs = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

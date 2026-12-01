@@ -1,0 +1,10 @@
+target
+.git
+.jj
+.direnv
+data
+deploy/spike/certs
+deploy/spike/.env.production
+deploy/spike/postgres*
+deploy/spike/redis
+deploy/spike/public

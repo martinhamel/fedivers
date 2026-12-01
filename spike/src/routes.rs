@@ -1,0 +1,967 @@
+use std::sync::Arc;
+
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use ed25519_dalek::Signature;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+use crate::{
+    federation,
+    keys,
+    proof,
+    store::{ActivityRecord, AppState, Follower, RemoteActor, Session},
+};
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/.well-known/webfinger", get(webfinger))
+        .route("/.well-known/nodeinfo", get(nodeinfo_links))
+        .route("/nodeinfo/2.1", get(nodeinfo))
+        .route("/users/{name}", get(actor_document))
+        .route("/users/{name}/outbox", get(outbox))
+        .route("/users/{name}/followers", get(followers))
+        .route("/users/{name}/following", get(following))
+        .route("/users/{name}/inbox", post(inbox_personal))
+        .route("/inbox", post(inbox_shared))
+        .route("/objects/{id}", get(object_document))
+        .route("/activities/{id}", get(activity_document))
+        .route("/api/accounts", post(register))
+        .route("/api/auth/challenge", post(auth_challenge))
+        .route("/api/auth/session", post(auth_session))
+        .route("/api/inbox", get(api_inbox))
+        .route("/api/outbox", get(api_outbox).post(api_create))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Erreurs
+// ---------------------------------------------------------------------------
+
+pub struct AppError {
+    status: StatusCode,
+    message: String,
+}
+
+impl AppError {
+    pub fn bad(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(message: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: format!("non autorisé : {message}"),
+        }
+    }
+
+    pub fn not_found(what: &str) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: format!("{what} introuvable"),
+        }
+    }
+
+    pub fn internal(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("erreur interne : {error}"),
+        }
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for AppError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<serde_json::Error> for AppError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::bad(format!("JSON invalide : {error}"))
+    }
+}
+
+pub type ApiResult<T> = Result<T, AppError>;
+
+// ---------------------------------------------------------------------------
+// Utilitaires
+// ---------------------------------------------------------------------------
+
+fn ap_json(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/activity+json"),
+    );
+    response
+}
+
+fn jrd_json(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/jrd+json"),
+    );
+    response
+}
+
+async fn actor_or_404(
+    state: &Arc<AppState>,
+    name: &str,
+) -> ApiResult<Arc<tokio::sync::Mutex<crate::store::Actor>>> {
+    state
+        .actor_by_name(name)
+        .await
+        .ok_or_else(|| AppError::not_found("acteur"))
+}
+
+fn addresses(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["to", "cc"] {
+        if let Some(items) = value.get(key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(value) = item.as_str() {
+                    out.push(value.to_string());
+                } else if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+}
+
+fn parse_since(value: Option<&str>) -> ApiResult<Option<DateTime<Utc>>> {
+    match value {
+        None => Ok(None),
+        Some(value) => Ok(Some(
+            DateTime::parse_from_rfc3339(value)
+                .map_err(|_| AppError::bad("since : date RFC 3339 attendue"))?
+                .with_timezone(&Utc),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bien-être / découverte
+// ---------------------------------------------------------------------------
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+#[derive(Deserialize)]
+struct WebfingerQuery {
+    resource: String,
+}
+
+async fn webfinger(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WebfingerQuery>,
+) -> ApiResult<Response> {
+    let username = if let Some(rest) = query.resource.strip_prefix("acct:") {
+        let (user, host) = rest
+            .split_once('@')
+            .ok_or_else(|| AppError::bad("resource acct: invalide"))?;
+        if host != state.config.domain {
+            return Err(AppError::not_found("acteur"));
+        }
+        user.to_string()
+    } else if let Some(user) = query
+        .resource
+        .strip_prefix(&format!("{}/users/", state.config.base_url))
+    {
+        user.to_string()
+    } else {
+        return Err(AppError::not_found("acteur"));
+    };
+
+    let actor = actor_or_404(&state, &username).await?;
+    let id = actor.lock().await.id.clone();
+
+    Ok(jrd_json(json!({
+        "subject": format!("acct:{username}@{}", state.config.domain),
+        "links": [
+            {
+                "rel": "self",
+                "type": "application/activity+json",
+                "href": id,
+            },
+            {
+                "rel": "http://webfinger.net/rel/profile-page",
+                "type": "text/html",
+                "href": id,
+            }
+        ]
+    })))
+}
+
+async fn nodeinfo_links(State(state): State<Arc<AppState>>) -> Response {
+    jrd_json(json!({
+        "links": [{
+            "rel": "http://nodeinfo.diaspora.software/ns/schema/2.1",
+            "href": format!("{}/nodeinfo/2.1", state.config.base_url),
+        }]
+    }))
+}
+
+async fn nodeinfo(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let users = state.actors.read().await.len();
+    let mut posts = 0usize;
+    for actor in state.all_actors().await {
+        posts += actor.lock().await.outbox.len();
+    }
+
+    Ok(Json(json!({
+        "version": "2.1",
+        "software": {
+            "name": "fedivers-spike",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "protocols": ["activitypub"],
+        "usage": {
+            "users": { "total": users, "activeMonth": users, "activeHalfyear": users },
+            "localPosts": posts,
+        },
+        "openRegistrations": true,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Documents ActivityPub
+// ---------------------------------------------------------------------------
+
+async fn actor_document(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let actor = actor_or_404(&state, &name).await?;
+    let json = actor.lock().await.to_actor_json(&state.config.base_url);
+    Ok(ap_json(json))
+}
+
+async fn outbox(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let actor = actor_or_404(&state, &name).await?;
+    let actor = actor.lock().await;
+    let items: Vec<Value> = actor
+        .outbox
+        .iter()
+        .rev()
+        .map(|record| record.activity.clone())
+        .collect();
+
+    Ok(ap_json(json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": format!("{}/outbox", actor.id),
+        "type": "OrderedCollection",
+        "totalItems": items.len(),
+        "orderedItems": items,
+    })))
+}
+
+async fn followers(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let actor = actor_or_404(&state, &name).await?;
+    let actor = actor.lock().await;
+    let items: Vec<&str> = actor.followers.keys().map(String::as_str).collect();
+
+    Ok(ap_json(json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": format!("{}/followers", actor.id),
+        "type": "OrderedCollection",
+        "totalItems": items.len(),
+        "orderedItems": items,
+    })))
+}
+
+async fn following(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let actor = actor_or_404(&state, &name).await?;
+    let actor = actor.lock().await;
+    let items: Vec<&str> = actor.following.iter().map(String::as_str).collect();
+
+    Ok(ap_json(json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": format!("{}/following", actor.id),
+        "type": "OrderedCollection",
+        "totalItems": items.len(),
+        "orderedItems": items,
+    })))
+}
+
+async fn object_document(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let wanted = format!("{}/objects/{id}", state.config.base_url);
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        for record in &actor.outbox {
+            if record.activity["object"]["id"].as_str() == Some(wanted.as_str()) {
+                return Ok(ap_json(record.activity["object"].clone()));
+            }
+        }
+    }
+    Err(AppError::not_found("objet"))
+}
+
+async fn activity_document(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let wanted = format!("{}/activities/{id}", state.config.base_url);
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        for record in &actor.outbox {
+            if record.activity["id"].as_str() == Some(wanted.as_str()) {
+                return Ok(ap_json(record.activity.clone()));
+            }
+        }
+    }
+    Err(AppError::not_found("activité"))
+}
+
+// ---------------------------------------------------------------------------
+// Inbox (fédération entrante)
+// ---------------------------------------------------------------------------
+
+async fn inbox_personal(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    receive_request(state, Some(name), method, uri, headers, body).await
+}
+
+async fn inbox_shared(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    receive_request(state, None, method, uri, headers, body).await
+}
+
+async fn receive_request(
+    state: Arc<AppState>,
+    local_name: Option<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    let path_and_query = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+
+    let verified = federation::verify_inbound(
+        &state,
+        method.as_str(),
+        path_and_query,
+        &headers,
+        &body,
+    )
+    .await
+    .map_err(AppError::unauthorized)?;
+
+    let activity: Value = serde_json::from_slice(&body)?;
+    receive_activity(&state, local_name.as_deref(), activity, &verified.actor).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn receive_activity(
+    state: &Arc<AppState>,
+    local_name: Option<&str>,
+    activity: Value,
+    remote: &RemoteActor,
+) -> ApiResult<()> {
+    if let Some(actor_id) = activity["actor"].as_str() {
+        if actor_id != remote.id {
+            return Err(AppError::unauthorized(
+                "l'acteur de l'activité ne correspond pas au signataire",
+            ));
+        }
+    }
+
+    match activity["type"].as_str().unwrap_or("") {
+        "Follow" => receive_follow(state, &activity, remote).await?,
+        "Undo" => receive_undo(state, &activity, remote).await?,
+        _ => queue_for_locals(state, local_name, &remote.id, &activity).await?,
+    }
+    Ok(())
+}
+
+async fn receive_follow(
+    state: &Arc<AppState>,
+    activity: &Value,
+    remote: &RemoteActor,
+) -> ApiResult<()> {
+    let Some(target_id) = activity["object"]
+        .as_str()
+        .or_else(|| activity["object"]["id"].as_str())
+    else {
+        return Ok(());
+    };
+    let Some(local) = state.actor_by_id(target_id).await else {
+        return Ok(());
+    };
+
+    let (transport, local_id) = {
+        let mut local = local.lock().await;
+        local.followers.insert(
+            remote.id.clone(),
+            Follower {
+                actor_id: remote.id.clone(),
+                inbox: remote.inbox.clone(),
+                shared_inbox: remote.shared_inbox.clone(),
+            },
+        );
+        (local.transport.clone(), local.id.clone())
+    };
+
+    let accept = json!({
+        "@context": ["https://www.w3.org/ns/activitystreams"],
+        "id": format!("{local_id}/activities/{}", ulid::Ulid::new()),
+        "type": "Accept",
+        "actor": local_id,
+        "object": activity,
+        "to": [remote.id],
+    });
+
+    if let Err(error) = federation::deliver(
+        state,
+        &transport,
+        &local_id,
+        remote.preferred_inbox(),
+        &accept,
+    )
+    .await
+    {
+        tracing::warn!(error = %error, "échec de l'envoi de l'Accept");
+    }
+
+    Ok(())
+}
+
+async fn receive_undo(
+    state: &Arc<AppState>,
+    activity: &Value,
+    remote: &RemoteActor,
+) -> ApiResult<()> {
+    let inner = &activity["object"];
+    if inner["type"].as_str() == Some("Follow") {
+        if let Some(target_id) = inner["object"].as_str() {
+            if let Some(local) = state.actor_by_id(target_id).await {
+                local.lock().await.followers.remove(remote.id.as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn queue_for_locals(
+    state: &Arc<AppState>,
+    local_name: Option<&str>,
+    remote_id: &str,
+    activity: &Value,
+) -> ApiResult<()> {
+    let mut recipients = Vec::new();
+
+    if let Some(name) = local_name {
+        if let Some(actor) = state.actor_by_name(name).await {
+            recipients.push(actor);
+        }
+    }
+
+    let mut addressed = addresses(activity);
+    if let Some(object) = activity.get("object") {
+        addressed.extend(addresses(object));
+    }
+    for address in addressed {
+        if let Some(actor) = state.actor_by_id(&address).await {
+            if !recipients.iter().any(|candidate| Arc::ptr_eq(candidate, &actor)) {
+                recipients.push(actor);
+            }
+        }
+    }
+
+    // Un post public livré à l'inbox partagée n'adresse pas nommément chaque
+    // abonné : il faut le distribuer aux acteurs locaux qui suivent l'auteur.
+    if is_public(activity) {
+        for candidate in state.all_actors().await {
+            let follows_author = candidate.lock().await.following.contains(remote_id);
+            if follows_author && !recipients.iter().any(|actor| Arc::ptr_eq(actor, &candidate)) {
+                recipients.push(candidate);
+            }
+        }
+    }
+
+    let id = activity["id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+
+    for recipient in recipients {
+        let mut actor = recipient.lock().await;
+        if !actor.inbox.iter().any(|record| record.id == id) {
+            actor.inbox.push(ActivityRecord {
+                id: id.clone(),
+                at: Utc::now(),
+                activity: activity.clone(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn is_public(activity: &Value) -> bool {
+    fn addresses_public(value: &Value) -> bool {
+        ["to", "cc"].iter().any(|key| {
+            value
+                .get(*key)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items.iter().any(|item| {
+                        item.as_str() == Some("https://www.w3.org/ns/activitystreams#Public")
+                    })
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    addresses_public(activity)
+        || activity
+            .get("object")
+            .map(addresses_public)
+            .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Comptes et authentification client
+// ---------------------------------------------------------------------------
+
+async fn register(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let request: Value = serde_json::from_slice(&body)?;
+
+    let username = request["username"]
+        .as_str()
+        .ok_or_else(|| AppError::bad("username manquant"))?
+        .to_string();
+    let multibase = request["publicKeyMultibase"]
+        .as_str()
+        .ok_or_else(|| AppError::bad("publicKeyMultibase manquant"))?;
+    let identity = keys::parse_ed25519_multibase(multibase)?;
+    let also_known_as: Vec<String> = request["alsoKnownAs"]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let actor_id = format!("{}/users/{username}", state.config.base_url);
+    let key_id = format!("{actor_id}#identity");
+    let verified = proof::verify_document(&request, |method| {
+        (method == key_id).then_some(identity)
+    })
+    .map_err(|error| AppError::bad(format!("preuve invalide : {error}")))?;
+    if verified.proof_purpose != "assertionMethod" {
+        return Err(AppError::bad("proofPurpose inattendu"));
+    }
+
+    let actor = state.register(&username, identity, also_known_as).await?;
+    let json = actor.lock().await.to_actor_json(&state.config.base_url);
+    Ok((StatusCode::CREATED, ap_json(json)).into_response())
+}
+
+#[derive(Deserialize)]
+struct ChallengeRequest {
+    actor: String,
+}
+
+async fn auth_challenge(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ChallengeRequest>,
+) -> ApiResult<Json<Value>> {
+    let actor = state
+        .actor_by_id(&request.actor)
+        .await
+        .ok_or_else(|| AppError::not_found("acteur"))?;
+    let actor_id = actor.lock().await.id.clone();
+
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let expires = Utc::now() + chrono::Duration::minutes(5);
+    state.challenges.write().await.insert(
+        actor_id.clone(),
+        crate::store::Challenge {
+            actor_id,
+            nonce: nonce.clone(),
+            expires,
+        },
+    );
+
+    Ok(Json(json!({
+        "nonce": nonce,
+        "expiresAt": expires.to_rfc3339_opts(SecondsFormat::Secs, true),
+    })))
+}
+
+#[derive(Deserialize)]
+struct SessionRequest {
+    actor: String,
+    nonce: String,
+    signature: String,
+}
+
+async fn auth_session(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SessionRequest>,
+) -> ApiResult<Json<Value>> {
+    let actor = state
+        .actor_by_id(&request.actor)
+        .await
+        .ok_or_else(|| AppError::not_found("acteur"))?;
+
+    let challenge = state
+        .challenges
+        .read()
+        .await
+        .get(&request.actor)
+        .cloned()
+        .ok_or_else(|| AppError::unauthorized("challenge absent"))?;
+    if challenge.nonce != request.nonce || challenge.expires <= Utc::now() {
+        return Err(AppError::unauthorized("challenge invalide ou expiré"));
+    }
+    state.challenges.write().await.remove(&request.actor);
+
+    let signature_bytes = base64_decode(&request.signature)?;
+    let signature: [u8; 64] = signature_bytes
+        .try_into()
+        .map_err(|_| AppError::bad("signature : 64 octets attendus"))?;
+    let signature = Signature::from_bytes(&signature);
+
+    let message = format!("fedivers-auth:{}:{}", request.actor, request.nonce);
+    actor
+        .lock()
+        .await
+        .identity
+        .verify_strict(message.as_bytes(), &signature)
+        .map_err(|_| AppError::unauthorized("signature invalide"))?;
+
+    let token = uuid::Uuid::new_v4().to_string();
+    let expires = Utc::now() + chrono::Duration::hours(24);
+    state.sessions.write().await.insert(
+        token.clone(),
+        Session {
+            actor_id: request.actor,
+            expires,
+        },
+    );
+
+    Ok(Json(json!({
+        "token": token,
+        "expiresAt": expires.to_rfc3339_opts(SecondsFormat::Secs, true),
+    })))
+}
+
+fn base64_decode(value: &str) -> ApiResult<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD
+        .decode(value)
+        .map_err(|_| AppError::bad("base64 invalide"))
+}
+
+// ---------------------------------------------------------------------------
+// API client
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FeedQuery {
+    since: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn api_inbox(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<FeedQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let actor = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let since = parse_since(query.since.as_deref())?;
+
+    let mut records = actor.lock().await.inbox.clone();
+    feed_response(records.drain(..), since, query.limit)
+}
+
+async fn api_outbox(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<FeedQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let actor = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let since = parse_since(query.since.as_deref())?;
+
+    let mut records = actor.lock().await.outbox.clone();
+    feed_response(records.drain(..), since, query.limit)
+}
+
+fn feed_response(
+    records: impl Iterator<Item = ActivityRecord>,
+    since: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+) -> ApiResult<Json<Value>> {
+    let mut records: Vec<ActivityRecord> = records
+        .filter(|record| since.is_none_or(|since| record.at > since))
+        .collect();
+    records.sort_by_key(|record| record.at);
+    if let Some(limit) = limit {
+        records.truncate(limit);
+    }
+
+    let next = records
+        .last()
+        .map(|record| record.at.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let items: Vec<Value> = records.into_iter().map(|record| record.activity).collect();
+
+    Ok(Json(json!({ "items": items, "next": next })))
+}
+
+async fn api_create(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let activity: Value = serde_json::from_slice(&body)?;
+
+    let actor_id = activity["actor"]
+        .as_str()
+        .ok_or_else(|| AppError::bad("actor manquant"))?
+        .to_string();
+    let actor_handle = state
+        .actor_by_id(&actor_id)
+        .await
+        .ok_or_else(|| AppError::bad("actor inconnu ou non local"))?;
+
+    let mut actor = actor_handle.lock().await;
+    let identity_key_id = actor.identity_key_id();
+    let identity = actor.identity;
+    let verified =
+        proof::verify_document(&activity, |method| (method == identity_key_id).then_some(identity))
+            .map_err(|error| AppError::bad(format!("preuve invalide : {error}")))?;
+    if verified.proof_purpose != "assertionMethod" {
+        return Err(AppError::bad("proofPurpose inattendu"));
+    }
+
+    if activity["type"].as_str() == Some("Create") {
+        if let Some(object) = activity.get("object").filter(|value| value.is_object()) {
+            if let Some(object_id) = object["id"].as_str() {
+                ensure_local_id(&state, object_id)?;
+            }
+            if object.get("proof").is_some() {
+                let object_verified = proof::verify_document(object, |method| {
+                    (method == identity_key_id).then_some(identity)
+                })
+                .map_err(|error| AppError::bad(format!("preuve invalide sur l'objet : {error}")))?;
+                if object_verified.proof_purpose != "assertionMethod" {
+                    return Err(AppError::bad("proofPurpose inattendu sur l'objet"));
+                }
+            }
+            if object["attributedTo"].as_str() != Some(actor.id.as_str()) {
+                return Err(AppError::bad("attributedTo ne correspond pas à l'acteur"));
+            }
+        }
+    }
+
+    let activity_id = activity["id"]
+        .as_str()
+        .ok_or_else(|| AppError::bad("id d'activité manquant"))?
+        .to_string();
+    ensure_local_id(&state, &activity_id)?;
+
+    if let Some(target) = activity["type"].as_str() {
+        if target == "Follow" {
+            if let Some(object) = activity["object"].as_str() {
+                actor.following.insert(object.to_string());
+            }
+        }
+        if target == "Move" {
+            if let Some(moved_to) = activity["target"].as_str() {
+                actor.moved_to = Some(moved_to.to_string());
+            }
+        }
+    }
+
+    if let Some(existing) = actor.outbox.iter().find(|record| record.id == activity_id) {
+        if existing.activity != activity {
+            return Err(AppError::conflict(
+                "identifiant d'activité déjà utilisé avec un contenu différent",
+            ));
+        }
+        drop(actor);
+        return Ok(Json(json!({
+            "id": activity_id,
+            "delivered": 0,
+            "failed": 0,
+            "duplicate": true,
+        })));
+    }
+
+    actor.outbox.push(ActivityRecord {
+        id: activity_id.clone(),
+        at: Utc::now(),
+        activity: activity.clone(),
+    });
+
+    let transport = actor.transport.clone();
+    let local_id = actor.id.clone();
+    let followers: Vec<Follower> = actor.followers.values().cloned().collect();
+    drop(actor);
+
+    let targets = delivery_targets(&state, &local_id, &followers, &activity).await;
+
+    let mut delivered = 0usize;
+    let mut failed = 0usize;
+    for target in targets {
+        match federation::deliver(&state, &transport, &local_id, &target, &activity).await {
+            Ok(status) if status.is_success() => delivered += 1,
+            Ok(status) => {
+                failed += 1;
+                tracing::warn!(%status, "livraison refusée");
+            }
+            Err(error) => {
+                failed += 1;
+                tracing::warn!(error = %error, "échec de livraison");
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "id": activity_id,
+        "delivered": delivered,
+        "failed": failed,
+    })))
+}
+
+fn ensure_local_id(state: &AppState, id: &str) -> ApiResult<()> {
+    let prefix = format!("{}/", state.config.base_url);
+    if !id.starts_with(&prefix) {
+        return Err(AppError::bad("identifiant hors du domaine du relais"));
+    }
+    url::Url::parse(id).map_err(|_| AppError::bad("identifiant invalide"))?;
+    Ok(())
+}
+
+async fn delivery_targets(
+    state: &Arc<AppState>,
+    actor_id: &str,
+    followers: &[Follower],
+    activity: &Value,
+) -> Vec<String> {
+    let mut targets = Vec::new();
+
+    match activity["type"].as_str().unwrap_or("") {
+        "Follow" => {
+            if let Some(target) = activity["object"].as_str() {
+                if let Ok(remote) = federation::fetch_remote_actor(state, target).await {
+                    targets.push(remote.preferred_inbox().to_string());
+                }
+            }
+        }
+        "Accept" | "Reject" => {
+            for address in addresses(activity) {
+                if let Ok(remote) = federation::fetch_remote_actor(state, &address).await {
+                    targets.push(remote.preferred_inbox().to_string());
+                }
+            }
+        }
+        _ => {
+            for follower in followers {
+                targets.push(follower.preferred_inbox().to_string());
+            }
+
+            let mut addressed = addresses(activity);
+            if let Some(object) = activity.get("object") {
+                addressed.extend(addresses(object));
+            }
+            for address in addressed {
+                if address == actor_id
+                    || address.ends_with("/followers")
+                    || address == "https://www.w3.org/ns/activitystreams#Public"
+                {
+                    continue;
+                }
+                if let Ok(remote) = federation::fetch_remote_actor(state, &address).await {
+                    targets.push(remote.preferred_inbox().to_string());
+                }
+            }
+        }
+    }
+
+    targets.sort();
+    targets.dedup();
+    targets
+}

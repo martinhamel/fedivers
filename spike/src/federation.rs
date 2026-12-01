@@ -1,0 +1,397 @@
+use std::{collections::HashMap, time::{Duration, Instant}};
+
+use anyhow::{anyhow, bail, Context, Result};
+use axum::http::HeaderMap;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use chrono::{DateTime, Utc};
+use ed25519_dalek::VerifyingKey;
+use http::StatusCode;
+use rsa::RsaPrivateKey;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::{
+    httpsig,
+    keys,
+    store::{AppState, CachedRemote, PublicKey, RemoteActor},
+};
+
+/// Récupère (avec cache) le document d'un acteur distant.
+pub async fn fetch_remote_actor(state: &AppState, actor_id: &str) -> Result<RemoteActor> {
+    if let Some(cached) = state.remotes.read().await.get(actor_id) {
+        if cached.at.elapsed() < Duration::from_secs(3600) {
+            return Ok(cached.actor.clone());
+        }
+    }
+
+    let url = Url::parse(actor_id).with_context(|| format!("URL d'acteur invalide : {actor_id}"))?;
+    check_url(state, &url).await?;
+
+    let response = state
+        .http
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/activity+json")
+        .send()
+        .await
+        .context("récupération de l'acteur distant")?;
+
+    if !response.status().is_success() {
+        bail!("acteur distant : HTTP {}", response.status());
+    }
+
+    let bytes = response.bytes().await.context("lecture de l'acteur distant")?;
+    if bytes.len() > 1_048_576 {
+        bail!("acteur distant : réponse trop volumineuse");
+    }
+
+    let value: Value = serde_json::from_slice(&bytes).context("acteur distant : JSON invalide")?;
+    let remote = parse_remote_actor(&value)?;
+
+    if remote.id != actor_id {
+        bail!(
+            "acteur distant : id incohérent (attendu {actor_id}, reçu {})",
+            remote.id
+        );
+    }
+
+    state.remotes.write().await.insert(
+        actor_id.to_string(),
+        CachedRemote {
+            at: Instant::now(),
+            actor: remote.clone(),
+        },
+    );
+
+    Ok(remote)
+}
+
+pub fn parse_remote_actor(value: &Value) -> Result<RemoteActor> {
+    let id = value["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("acteur distant sans id"))?
+        .to_string();
+    let inbox = value["inbox"]
+        .as_str()
+        .ok_or_else(|| anyhow!("acteur distant sans inbox"))?
+        .to_string();
+    let shared_inbox = value
+        .pointer("/endpoints/sharedInbox")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let mut public_key = None;
+    if let Some(key) = value.get("publicKey") {
+        let key_id = key.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        if let Some(pem) = key.get("publicKeyPem").and_then(Value::as_str) {
+            match keys::transport_from_public_pem(pem) {
+                Ok(parsed) => {
+                    public_key = Some(PublicKey {
+                        id: key_id,
+                        key: parsed,
+                    })
+                }
+                Err(error) => {
+                    tracing::warn!(%id, %error, "clé publique distante illisible");
+                }
+            }
+        }
+    }
+
+    let mut ed25519_keys = HashMap::new();
+    if let Some(methods) = value.get("assertionMethod") {
+        collect_multikeys(methods, &mut ed25519_keys);
+    }
+    if let Some(key) = value.get("publicKey") {
+        collect_multikeys(key, &mut ed25519_keys);
+    }
+
+    let also_known_as = value["alsoKnownAs"]
+        .as_array()
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(RemoteActor {
+        id,
+        inbox,
+        shared_inbox,
+        public_key,
+        ed25519_keys,
+        also_known_as,
+    })
+}
+
+fn collect_multikeys(value: &Value, out: &mut HashMap<String, VerifyingKey>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_multikeys(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let (Some(id), Some(multibase)) = (
+                map.get("id").and_then(Value::as_str),
+                map.get("publicKeyMultibase").and_then(Value::as_str),
+            ) {
+                if let Ok(key) = keys::parse_ed25519_multibase(multibase) {
+                    out.insert(id.to_string(), key);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub struct VerifiedRequest {
+    pub actor: RemoteActor,
+    pub key_id: String,
+}
+
+/// Vérifie une requête entrante : HTTP Signature, Digest, Date et anti-rejeu.
+pub async fn verify_inbound(
+    state: &AppState,
+    method: &str,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<VerifiedRequest> {
+    let signature_header = headers
+        .get("signature")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow!("en-tête Signature absent"))?;
+    let signature = httpsig::parse_signature_header(signature_header)?;
+
+    // Les en-têtes critiques doivent être couverts par la signature, sinon un
+    // intermédiaire pourrait changer le corps et le Digest ensemble.
+    for required in ["(request-target)", "host", "date", "digest"] {
+        if !signature.headers.iter().any(|header| header == required) {
+            bail!("en-tête {required} non couvert par la signature");
+        }
+    }
+
+    let date_header = headers
+        .get("date")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow!("en-tête Date absent"))?;
+    let date = parse_http_date(date_header)?;
+    if (Utc::now() - date).num_seconds().abs() > 3600 {
+        bail!("Date hors tolérance");
+    }
+
+    let digest_header = headers
+        .get("digest")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow!("en-tête Digest absent"))?;
+    let expected = httpsig::digest_header(body);
+    if digest_header != expected {
+        bail!("Digest invalide");
+    }
+
+    let actor_id = signature
+        .key_id
+        .split('#')
+        .next()
+        .unwrap_or(&signature.key_id)
+        .to_string();
+    let remote = fetch_remote_actor(state, &actor_id).await?;
+
+    let public_key = remote
+        .public_key
+        .as_ref()
+        .filter(|key| key.id == signature.key_id)
+        .or(remote.public_key.as_ref())
+        .ok_or_else(|| anyhow!("acteur distant sans clé publique"))?;
+
+    httpsig::verify_request(
+        &public_key.key,
+        method,
+        path_and_query,
+        headers,
+        &signature,
+    )?;
+
+    let fingerprint = {
+        let mut hasher = Sha256::new();
+        hasher.update(signature.signature.as_bytes());
+        STANDARD.encode(hasher.finalize())
+    };
+    {
+        let mut replays = state.replays.write().await;
+        if replays.contains_key(&fingerprint) {
+            bail!("rejeu détecté");
+        }
+        replays.insert(fingerprint, Instant::now());
+    }
+
+    Ok(VerifiedRequest {
+        actor: remote,
+        key_id: signature.key_id,
+    })
+}
+
+fn parse_http_date(value: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(value)
+        .or_else(|_| DateTime::parse_from_str(value, "%a, %d %b %Y %H:%M:%S GMT"))
+        .map(|date| date.with_timezone(&Utc))
+        .context("Date HTTP invalide")
+}
+
+/// Livre une activité à une inbox distante, avec quelques tentatives.
+pub async fn deliver(
+    state: &AppState,
+    transport: &RsaPrivateKey,
+    sender_id: &str,
+    target: &str,
+    activity: &Value,
+) -> Result<StatusCode> {
+    let body = serde_json::to_vec(activity).context("sérialisation de l'activité")?;
+    let url = Url::parse(target).with_context(|| format!("inbox invalide : {target}"))?;
+    check_url(state, &url).await?;
+
+    let date = httpsig::http_date_now();
+    let headers = httpsig::sign_request(
+        transport,
+        &format!("{sender_id}#main-key"),
+        "POST",
+        &url,
+        &body,
+        &date,
+    )?;
+
+    let attempts = state.config.delivery_attempts.max(1);
+    let mut last_error = None;
+
+    for attempt in 1..=attempts {
+        let result = state
+            .http
+            .post(url.clone())
+            .headers(headers.clone())
+            .body(body.clone())
+            .timeout(Duration::from_secs(state.config.delivery_timeout_secs))
+            .send()
+            .await;
+
+        match result {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(status);
+                }
+                let retryable =
+                    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT;
+                if !retryable {
+                    return Ok(status);
+                }
+                last_error = Some(anyhow!("HTTP {status}"));
+            }
+            Err(error) => last_error = Some(error.into()),
+        }
+
+        if attempt < attempts {
+            tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow!("livraison échouée")))
+}
+
+pub async fn check_url(state: &AppState, url: &Url) -> Result<()> {
+    match url.scheme() {
+        "https" => {}
+        "http" if state.config.allow_http => {}
+        other => bail!("schéma non autorisé : {other}"),
+    }
+
+    if state.config.allow_private_network {
+        return Ok(());
+    }
+
+    let host = url.host_str().ok_or_else(|| anyhow!("URL sans hôte"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("URL sans port"))?;
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("résolution DNS de {host}"))?;
+
+    for address in addresses {
+        if is_private_ip(address.ip()) {
+            bail!("adresse privée refusée : {}", address.ip());
+        }
+    }
+    Ok(())
+}
+
+pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_multicast()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_mastodon_like_actor() {
+        let value = json!({
+            "id": "https://mastodon.test/users/bob",
+            "inbox": "https://mastodon.test/users/bob/inbox",
+            "endpoints": { "sharedInbox": "https://mastodon.test/inbox" },
+            "publicKey": {
+                "id": "https://mastodon.test/users/bob#main-key",
+                "owner": "https://mastodon.test/users/bob",
+                "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n"
+            },
+            "assertionMethod": [{
+                "id": "https://mastodon.test/users/bob#identity",
+                "type": "Multikey",
+                "controller": "https://mastodon.test/users/bob",
+                "publicKeyMultibase": "z6Mkf5rGMoatrSj1f4CyvuHBeXJELe9RPdzo2PKGNCKVtZxP"
+            }]
+        });
+
+        // La PEM n'est pas valide ici, mais le parseur doit conserver l'inbox
+        // et la clé Ed25519.
+        let remote = parse_remote_actor(&value).unwrap();
+        assert_eq!(remote.inbox, "https://mastodon.test/users/bob/inbox");
+        assert_eq!(
+            remote.shared_inbox.as_deref(),
+            Some("https://mastodon.test/inbox")
+        );
+        assert!(remote
+            .ed25519_keys
+            .contains_key("https://mastodon.test/users/bob#identity"));
+    }
+
+    #[test]
+    fn private_ranges_are_rejected() {
+        assert!(is_private_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("10.0.0.1".parse().unwrap()));
+        assert!(is_private_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_private_ip("::1".parse().unwrap()));
+        assert!(!is_private_ip("1.1.1.1".parse().unwrap()));
+    }
+}
