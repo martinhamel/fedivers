@@ -20,7 +20,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
     federation, keys, proof,
-    store::{ActivityRecord, AppState, CachedTimeline, Follower, RemoteActor, Session},
+    store::{ActivityRecord, AppState, CachedTimeline, Follower, Pairing, RemoteActor, Session},
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -43,6 +43,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/inbox", get(api_inbox))
         .route("/api/outbox", get(api_outbox).post(api_create))
         .route("/api/timeline", get(api_timeline))
+        .route("/api/pair/offer", post(api_pair_offer))
+        .route("/api/pair/{id}", get(api_pair_get))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -904,7 +906,7 @@ async fn api_timeline(
             let collected = tokio::time::timeout(Duration::from_secs(20), async {
                 while let Some(result) = tasks.join_next().await {
                     match result {
-                        Ok((target, Ok(mut fetched))) => remote.append(&mut fetched),
+                        Ok((_target, Ok(mut fetched))) => remote.append(&mut fetched),
                         Ok((target, Err(error))) => {
                             tracing::warn!(%target, %error, "timeline : outbox distante illisible");
                         }
@@ -956,6 +958,86 @@ fn published_key(activity: &Value) -> &str {
                 .and_then(Value::as_str)
         })
         .unwrap_or("")
+}
+
+#[derive(Deserialize)]
+struct PairOffer {
+    #[serde(rename = "codeId")]
+    code_id: String,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+const PAIRING_TTL_SECS: u64 = 600;
+
+/// Dépose un blob d'identité chiffré, identifié par le SHA-256 du code
+/// d'appairage. Le relais ne voit jamais le code ni la clé en clair.
+async fn api_pair_offer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let body: PairOffer = serde_json::from_slice(&body)?;
+
+    if body.code_id.len() != 64
+        || !body.code_id.chars().all(|c| c.is_ascii_hexdigit())
+        || body.salt.is_empty()
+        || body.salt.len() > 128
+        || body.nonce.is_empty()
+        || body.nonce.len() > 128
+        || body.ciphertext.is_empty()
+        || body.ciphertext.len() > 16 * 1024
+    {
+        return Err(AppError::bad("offre d'appairage invalide"));
+    }
+
+    let mut pairings = state.pairings.write().await;
+    pairings.retain(|_, pairing| pairing.at.elapsed().as_secs() < PAIRING_TTL_SECS);
+    pairings.insert(
+        body.code_id.to_ascii_lowercase(),
+        Pairing {
+            at: Instant::now(),
+            salt: body.salt,
+            nonce: body.nonce,
+            ciphertext: body.ciphertext,
+        },
+    );
+
+    Ok(Json(json!({ "expiresIn": PAIRING_TTL_SECS })))
+}
+
+/// Récupère une offre une seule fois. Le code reste nécessaire pour déchiffrer.
+async fn api_pair_get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AppError::not_found("offre d'appairage"));
+    }
+
+    let pairing = state
+        .pairings
+        .write()
+        .await
+        .remove(&id.to_ascii_lowercase());
+    let Some(pairing) = pairing else {
+        return Err(AppError::not_found("offre d'appairage"));
+    };
+    if pairing.at.elapsed().as_secs() >= PAIRING_TTL_SECS {
+        return Err(AppError::not_found("offre d'appairage"));
+    }
+
+    Ok(Json(json!({
+        "salt": pairing.salt,
+        "nonce": pairing.nonce,
+        "ciphertext": pairing.ciphertext,
+    })))
 }
 
 async fn api_create(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Json<Value>> {

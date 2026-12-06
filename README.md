@@ -32,11 +32,12 @@ PWA déployée : <https://fedivers.veloinfo.quebec/app/> — onboarding,
 import d'une clé existante, publication, abonnements et timeline d'accueil.
 Build : `./scripts/build-web.sh`.
 
-La clé d'identité est chiffrée dans **IndexedDB** par une phrase secrète
-(Argon2id + XChaCha20-Poly1305) ; elle n'est jamais stockée en clair et le
-coffre se reverrouille à chaque rechargement. Le coffre est local à ce
-navigateur : sauvegarde la clé d'identité séparément, aucune récupération
-n'est possible.
+La clé d'identité est conservée dans **IndexedDB**, sans phrase secrète,
+comme Delta Chat : l'accès repose sur le verrouillage du navigateur et de
+l'appareil. Un bouton d'export sauvegarde la clé, et un **code d'appairage à
+usage unique** (valable 10 minutes) permet d'ouvrir la même identité sur un
+autre appareil. Sans sauvegarde, vider les données du site rend le compte
+inaccessible.
 
 ## Démarrage rapide (M0 seul)
 

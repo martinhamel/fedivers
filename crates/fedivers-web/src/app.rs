@@ -1,17 +1,18 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use fedivers_client::Client;
 use fedivers_core::keys::IdentityKey;
-use fedivers_crypto;
 use leptos::prelude::*;
 use rexie::{ObjectStore, Rexie, TransactionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wasm_bindgen::prelude::*;
+use sha2::{Digest, Sha256};
+use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::spawn_local;
 
 const DB_NAME: &str = "fedivers";
 const STORE: &str = "vault";
-const RECORD: &str = "session";
+const RECORD: &str = "identity";
+const LEGACY_VAULT: &str = "session";
 const LEGACY_KEY: &str = "fedivers.session";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -21,20 +22,10 @@ struct Session {
     key: String,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Vault {
-    actor: String,
-    relay: String,
-    salt: String,
-    nonce: String,
-    ciphertext: String,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Loading,
     Setup,
-    Locked,
     Unlocked,
 }
 
@@ -54,6 +45,56 @@ fn slugify(value: &str) -> String {
         out.pop();
     }
     out.chars().take(30).collect()
+}
+
+fn actor_handle(actor: &str) -> String {
+    actor.rsplit('/').next().unwrap_or(actor).to_string()
+}
+
+fn normalize_code(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn random_pairing_code() -> Option<String> {
+    let crypto = web_sys::window()?.crypto().ok()?;
+    let mut bytes = [0u8; 10];
+    crypto.get_random_values_with_u8_array(&mut bytes).ok()?;
+
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut raw = String::with_capacity(16);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            raw.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
+        }
+    }
+
+    let mut grouped = String::with_capacity(19);
+    for (index, character) in raw.chars().enumerate() {
+        if index > 0 && index % 4 == 0 {
+            grouped.push('-');
+        }
+        grouped.push(character);
+    }
+    Some(grouped)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn default_relay() -> String {
@@ -79,7 +120,7 @@ async fn open_db() -> Result<Rexie> {
         .map_err(db_error)
 }
 
-async fn vault_load() -> Result<Option<Vault>> {
+async fn session_load() -> Result<Option<Session>> {
     let db = open_db().await?;
     let tx = db
         .transaction(&[STORE], TransactionMode::ReadOnly)
@@ -91,27 +132,32 @@ async fn vault_load() -> Result<Option<Vault>> {
         .map_err(db_error)?;
     tx.done().await.map_err(db_error)?;
     match value {
-        Some(value) => Ok(Some(serde_wasm_bindgen::from_value(value)?)),
+        Some(value) => Ok(serde_wasm_bindgen::from_value(value).ok()),
         None => Ok(None),
     }
 }
 
-async fn vault_save(vault: &Vault) -> Result<()> {
+async fn session_save(session: &Session) -> Result<()> {
     let db = open_db().await?;
     let tx = db
         .transaction(&[STORE], TransactionMode::ReadWrite)
         .map_err(db_error)?;
     let store = tx.store(STORE).map_err(db_error)?;
-    let value = serde_wasm_bindgen::to_value(vault)?;
+    let value = serde_wasm_bindgen::to_value(session)?;
     store
         .put(&value, Some(&JsValue::from_str(RECORD)))
+        .await
+        .map_err(db_error)?;
+    // Ancien coffre à phrase secrète : inutilisable avec le nouveau modèle.
+    store
+        .delete(JsValue::from_str(LEGACY_VAULT))
         .await
         .map_err(db_error)?;
     tx.done().await.map_err(db_error)?;
     Ok(())
 }
 
-async fn vault_delete() -> Result<()> {
+async fn session_delete() -> Result<()> {
     let db = open_db().await?;
     let tx = db
         .transaction(&[STORE], TransactionMode::ReadWrite)
@@ -121,25 +167,37 @@ async fn vault_delete() -> Result<()> {
         .delete(JsValue::from_str(RECORD))
         .await
         .map_err(db_error)?;
+    store
+        .delete(JsValue::from_str(LEGACY_VAULT))
+        .await
+        .map_err(db_error)?;
     tx.done().await.map_err(db_error)?;
     Ok(())
 }
 
-fn seal_session(password: &str, session: &Session) -> Result<Vault> {
-    let plaintext = serde_json::to_vec(session)?;
-    let sealed = fedivers_crypto::seal(password, &plaintext)?;
-    Ok(Vault {
-        actor: session.actor.clone(),
-        relay: session.relay.clone(),
-        salt: sealed.salt,
-        nonce: sealed.nonce,
-        ciphertext: sealed.ciphertext,
-    })
-}
-
-fn open_session(password: &str, vault: &Vault) -> Result<Session> {
-    let plaintext = fedivers_crypto::open(password, &vault.salt, &vault.nonce, &vault.ciphertext)?;
-    Ok(serde_json::from_slice(&*plaintext)?)
+fn download_key(actor: &str, key: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(document) = window.document() else {
+        return;
+    };
+    let parts = js_sys::Array::new();
+    parts.push(&JsValue::from_str(key));
+    let Ok(blob) = web_sys::Blob::new_with_str_sequence(&parts) else {
+        return;
+    };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
+    if let Ok(element) = document.create_element("a") {
+        if let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() {
+            anchor.set_href(&url);
+            anchor.set_download(&format!("fedivers-{}.key", actor_handle(actor)));
+            anchor.click();
+        }
+    }
+    let _ = web_sys::Url::revoke_object_url(&url);
 }
 
 fn html_to_text(html: &str) -> String {
@@ -184,39 +242,34 @@ fn refresh(
 #[component]
 fn App() -> impl IntoView {
     let screen = RwSignal::new(Screen::Loading);
-    let vault = RwSignal::new(None::<Vault>);
     let session = RwSignal::new(None::<Session>);
 
     let (relay, set_relay) = signal(default_relay());
     let (username, set_username) = signal(String::new());
-    let (passphrase, set_passphrase) = signal(String::new());
-    let (unlock_passphrase, set_unlock_passphrase) = signal(String::new());
     let (content, set_content) = signal(String::new());
     let (status, set_status) = signal(String::new());
     let (items, set_items) = signal(Vec::<Value>::new());
     let (import_actor, set_import_actor) = signal(String::new());
     let (follow_target, set_follow_target) = signal(String::new());
     let (import_key, set_import_key) = signal(String::new());
+    let (pair_code, set_pair_code) = signal(None::<String>);
+    let (pair_input, set_pair_input) = signal(String::new());
 
     Effect::new(move |_| {
         spawn_local(async move {
             if let Some(storage) = storage() {
                 if storage.get_item(LEGACY_KEY).ok().flatten().is_some() {
                     let _ = storage.remove_item(LEGACY_KEY);
-                    set_status.set(
-                        "Ancienne session locale supprimée. Importe ta clé avec une phrase secrète."
-                            .to_string(),
-                    );
                 }
             }
-            match vault_load().await {
+            match session_load().await {
                 Ok(Some(found)) => {
-                    vault.set(Some(found));
-                    screen.set(Screen::Locked);
+                    session.set(Some(found));
+                    screen.set(Screen::Unlocked);
                 }
                 Ok(None) => screen.set(Screen::Setup),
                 Err(error) => {
-                    set_status.set(format!("Coffre local indisponible : {error}"));
+                    set_status.set(format!("Stockage local indisponible : {error}"));
                     screen.set(Screen::Setup);
                 }
             }
@@ -232,16 +285,11 @@ fn App() -> impl IntoView {
     let on_create = move |_| {
         let relay = relay.get();
         let username = slugify(&username.get());
-        let password = passphrase.get();
         if username.is_empty() {
             set_status.set("Choisis un nom d’utilisateur.".to_string());
             return;
         }
-        if password.len() < 8 {
-            set_status.set("Phrase secrète : 8 caractères minimum.".to_string());
-            return;
-        }
-        set_status.set("Création et chiffrement…".to_string());
+        set_status.set("Création…".to_string());
         spawn_local(async move {
             let identity = IdentityKey::generate();
             match Client::register_async(&relay, &username, identity).await {
@@ -251,19 +299,12 @@ fn App() -> impl IntoView {
                         actor: client.actor().to_string(),
                         key: client.identity_base64(),
                     };
-                    match seal_session(&password, &stored) {
-                        Ok(found) => {
-                            if let Err(error) = vault_save(&found).await {
-                                set_status.set(format!("Coffre non enregistré : {error}"));
-                            } else {
-                                vault.set(Some(found));
-                                set_status.set(String::new());
-                            }
-                            session.set(Some(stored));
-                            screen.set(Screen::Unlocked);
-                        }
-                        Err(error) => set_status.set(format!("Chiffrement : {error}")),
+                    match session_save(&stored).await {
+                        Ok(()) => set_status.set(String::new()),
+                        Err(error) => set_status.set(format!("Identité non enregistrée : {error}")),
                     }
+                    session.set(Some(stored));
+                    screen.set(Screen::Unlocked);
                 }
                 Err(error) => set_status.set(format!("Erreur : {error}")),
             }
@@ -273,13 +314,8 @@ fn App() -> impl IntoView {
     let on_import = move |_| {
         let actor = import_actor.get().trim().to_string();
         let key = import_key.get().trim().to_string();
-        let password = passphrase.get();
         if actor.is_empty() || key.is_empty() {
             set_status.set("Acteur et clé sont requis.".to_string());
-            return;
-        }
-        if password.len() < 8 {
-            set_status.set("Phrase secrète : 8 caractères minimum.".to_string());
             return;
         }
         let Ok(url) = url::Url::parse(&actor) else {
@@ -299,61 +335,33 @@ fn App() -> impl IntoView {
             }
             .await;
             match result {
-                Ok(items) => match seal_session(&password, &stored) {
-                    Ok(found) => {
-                        if let Err(error) = vault_save(&found).await {
-                            set_status.set(format!("Coffre non enregistré : {error}"));
-                        } else {
-                            vault.set(Some(found));
-                            set_status.set(String::new());
-                        }
-                        set_items.set(items);
-                        session.set(Some(stored));
-                        screen.set(Screen::Unlocked);
+                Ok(items) => {
+                    match session_save(&stored).await {
+                        Ok(()) => set_status.set(String::new()),
+                        Err(error) => set_status.set(format!("Identité non enregistrée : {error}")),
                     }
-                    Err(error) => set_status.set(format!("Chiffrement : {error}")),
-                },
+                    set_items.set(items);
+                    session.set(Some(stored));
+                    screen.set(Screen::Unlocked);
+                }
                 Err(error) => set_status.set(format!("Erreur : {error}")),
             }
         });
     };
 
-    let on_unlock = move |_| {
-        let Some(found) = vault.get() else {
-            return;
-        };
-        let password = unlock_passphrase.get();
-        set_status.set("Déverrouillage…".to_string());
-        spawn_local(async move {
-            match open_session(&password, &found) {
-                Ok(stored) => {
-                    set_unlock_passphrase.set(String::new());
-                    set_status.set(String::new());
-                    session.set(Some(stored));
-                    screen.set(Screen::Unlocked);
-                }
-                Err(error) => set_status.set(format!("{error}")),
-            }
-        });
+    let on_export = move |_| {
+        if let Some(stored) = session.get() {
+            download_key(&stored.actor, &stored.key);
+            set_status.set("Clé exportée.".to_string());
+        }
     };
 
-    let on_lock = move |_| {
-        session.set(None);
-        set_items.set(Vec::new());
-        set_status.set(String::new());
-        screen.set(if vault.get().is_some() {
-            Screen::Locked
-        } else {
-            Screen::Setup
-        });
-    };
-
-    let on_delete = move |_| {
+    let on_forget = move |_| {
         let confirmed = web_sys::window()
             .and_then(|window| {
                 window
                     .confirm_with_message(
-                        "Supprimer le coffre local ? La clé sera perdue sans sauvegarde.",
+                        "Supprimer l’identité de ce navigateur ? Sans export, la clé sera perdue.",
                     )
                     .ok()
             })
@@ -362,12 +370,86 @@ fn App() -> impl IntoView {
             return;
         }
         spawn_local(async move {
-            let _ = vault_delete().await;
-            vault.set(None);
+            let _ = session_delete().await;
             session.set(None);
             set_items.set(Vec::new());
-            set_status.set("Coffre supprimé.".to_string());
+            set_status.set("Identité locale supprimée.".to_string());
             screen.set(Screen::Setup);
+        });
+    };
+
+    let on_pair = move |_| {
+        let Some(stored) = session.get() else {
+            return;
+        };
+        set_status.set("Génération du code…".to_string());
+        spawn_local(async move {
+            let Some(code) = random_pairing_code() else {
+                set_status.set("Génération aléatoire indisponible.".to_string());
+                return;
+            };
+            let normalized = normalize_code(&code);
+            let result = async {
+                let plaintext = serde_json::to_vec(&stored)?;
+                let sealed = fedivers_crypto::seal(&normalized, &plaintext)?;
+                let code_id = sha256_hex(normalized.as_bytes());
+                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+                client
+                    .pair_offer(&code_id, &sealed.salt, &sealed.nonce, &sealed.ciphertext)
+                    .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+
+            match result {
+                Ok(()) => {
+                    set_pair_code.set(Some(code));
+                    set_status.set("Code généré : valable 10 minutes, usage unique.".to_string());
+                }
+                Err(error) => set_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+
+    let on_pair_join = move |_| {
+        let code = normalize_code(&pair_input.get());
+        if code.len() < 12 {
+            set_status.set("Code d’appairage invalide.".to_string());
+            return;
+        }
+        let relay = relay.get();
+        set_status.set("Appairage…".to_string());
+        spawn_local(async move {
+            let code_id = sha256_hex(code.as_bytes());
+            let result = async {
+                let blob = Client::pair_fetch(&relay, &code_id).await?;
+                let salt = blob["salt"].as_str().ok_or_else(|| anyhow!("sel absent"))?;
+                let nonce = blob["nonce"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("nonce absent"))?;
+                let ciphertext = blob["ciphertext"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("chiffré absent"))?;
+                let plaintext = fedivers_crypto::open(&code, salt, nonce, ciphertext)
+                    .map_err(|_| anyhow!("Code invalide ou expiré."))?;
+                let stored: Session = serde_json::from_slice(&*plaintext)?;
+                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+                let items = client.timeline().await?;
+                session_save(&stored).await?;
+                Ok::<_, anyhow::Error>((stored, items))
+            }
+            .await;
+
+            match result {
+                Ok((stored, items)) => {
+                    set_pair_input.set(String::new());
+                    set_items.set(items);
+                    session.set(Some(stored));
+                    screen.set(Screen::Unlocked);
+                    set_status.set("Appareil appairé.".to_string());
+                }
+                Err(error) => set_status.set(format!("Erreur : {error}")),
+            }
         });
     };
 
@@ -426,7 +508,7 @@ fn App() -> impl IntoView {
     let loading = view! {
         <main class="app">
             <section class="card">
-                <p class="muted">"Chargement du coffre…"</p>
+                <p class="muted">"Chargement…"</p>
             </section>
         </main>
     }
@@ -443,8 +525,9 @@ fn App() -> impl IntoView {
             <section class="card">
                 <h1>"Crée ton identité"</h1>
                 <p class="muted">
-                    "La clé privée est chiffrée dans ce navigateur par ta phrase
-                    secrète. Aucune récupération n’est possible : note-la."
+                    "Pas de mot de passe, comme Delta Chat : la clé est créée et
+                    conservée dans ce navigateur. Un code d’appairage permet de
+                    retrouver la même identité sur un autre appareil."
                 </p>
                 <label>"Relais" <input
                     prop:value=move || relay.get()
@@ -456,11 +539,6 @@ fn App() -> impl IntoView {
                     on:input=move |ev| set_username.set(event_target_value(&ev))
                 /></label>
                 <p class="hint">"Identifiant : " {move || slugify(&username.get())}</p>
-                <label>"Phrase secrète (8 caractères minimum)" <input
-                    type="password"
-                    prop:value=move || passphrase.get()
-                    on:input=move |ev| set_passphrase.set(event_target_value(&ev))
-                /></label>
                 <button class="primary" on:click=on_create>"Créer mon compte"</button>
 
                 <details>
@@ -474,35 +552,24 @@ fn App() -> impl IntoView {
                         prop:value=move || import_key.get()
                         on:input=move |ev| set_import_key.set(event_target_value(&ev))
                     /></label>
-                    <p class="hint">"La phrase secrète ci-dessus chiffrera cette clé."</p>
+                    <p class="hint">"La clé sera conservée localement, sans phrase secrète."</p>
                     <button on:click=on_import>"Importer"</button>
                 </details>
 
-                <p class="status">{move || status.get()}</p>
-            </section>
-        </main>
-    }
-    .into_any();
+                <details>
+                    <summary>"Ajouter cet appareil avec un code"</summary>
+                    <label>"Code d’appairage" <input
+                        placeholder="ABCD-EFGH-JKLM-NPQR"
+                        prop:value=move || pair_input.get()
+                        on:input=move |ev| set_pair_input.set(event_target_value(&ev))
+                    /></label>
+                    <p class="hint">
+                        "Sur l’appareil déjà connecté : Identité locale → Ajouter un appareil."
+                    </p>
+                    <button on:click=on_pair_join>"Appairer"</button>
+                </details>
 
-    let locked = view! {
-        <main class="app">
-            <header class="top">
-                <div>
-                    <strong>"fedivers"</strong>
-                    <span class="muted">{move || vault.get().map(|v| v.actor).unwrap_or_default()}</span>
-                </div>
-            </header>
-            <section class="card">
-                <h1>"Coffre verrouillé"</h1>
-                <p class="muted">"La clé est chiffrée localement. Entre ta phrase secrète."</p>
-                <label>"Phrase secrète" <input
-                    type="password"
-                    prop:value=move || unlock_passphrase.get()
-                    on:input=move |ev| set_unlock_passphrase.set(event_target_value(&ev))
-                /></label>
-                <button class="primary" on:click=on_unlock>"Déverrouiller"</button>
                 <p class="status">{move || status.get()}</p>
-                <button on:click=on_delete>"Supprimer le coffre"</button>
             </section>
         </main>
     }
@@ -513,9 +580,10 @@ fn App() -> impl IntoView {
             <header class="top">
                 <div>
                     <strong>"fedivers"</strong>
-                    <span class="muted">{move || session.get().map(|s| s.actor).unwrap_or_default()}</span>
+                    <span class="muted">
+                        {move || session.get().map(|s| format!("@{}", actor_handle(&s.actor))).unwrap_or_default()}
+                    </span>
                 </div>
-                <button on:click=on_lock>"Verrouiller"</button>
             </header>
 
             <section class="card">
@@ -551,7 +619,7 @@ fn App() -> impl IntoView {
                             .get("attributedTo")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let handle = author.rsplit('/').next().unwrap_or(author).to_string();
+                        let handle = actor_handle(author);
                         let url = object
                             .get("url")
                             .and_then(Value::as_str)
@@ -572,6 +640,29 @@ fn App() -> impl IntoView {
                     }).collect_view()
                 }}
             </section>
+
+            <details class="settings">
+                <summary>"Identité locale"</summary>
+                <p class="hint">
+                    "La clé est stockée dans ce navigateur, sans phrase secrète.
+                    Exporte-la avant de vider les données du site."
+                </p>
+                <button on:click=on_export>"Exporter la clé"</button>
+                <button class="danger" on:click=on_forget>"Supprimer l’identité locale"</button>
+
+                <div class="pair-box">
+                    <h2>"Ajouter un appareil"</h2>
+                    <p class="hint">
+                        "Génère un code à usage unique, puis saisis-le sur l’autre
+                        appareil. Le relais ne reçoit que l’identité chiffrée."
+                    </p>
+                    <button on:click=on_pair>"Générer un code"</button>
+                    {move || pair_code.get().map(|code| view! {
+                        <p class="pair-code">{code}</p>
+                        <p class="hint">"Valable 10 minutes, utilisable une seule fois."</p>
+                    })}
+                </div>
+            </details>
         </main>
     }
     .into_any();
@@ -580,7 +671,6 @@ fn App() -> impl IntoView {
         <style>{CSS}</style>
         <div class="screen" class:hidden=move || screen.get() != Screen::Loading>{loading}</div>
         <div class="screen" class:hidden=move || screen.get() != Screen::Setup>{setup}</div>
-        <div class="screen" class:hidden=move || screen.get() != Screen::Locked>{locked}</div>
         <div class="screen" class:hidden=move || screen.get() != Screen::Unlocked>{signed_in}</div>
     }
 }
@@ -615,11 +705,22 @@ button {
   background: #fff; color: inherit; font: inherit; cursor: pointer;
 }
 button.primary { background: #8a4b1f; border-color: #8a4b1f; color: #fff; }
+button.danger { color: #9d2f2f; border-color: #e2baba; }
 button:hover { filter: brightness(.97); }
 details { margin-top: 1rem; color: #5d4e3e; }
 summary { cursor: pointer; }
 .hint { color: #7a6a58; font-size: .85rem; margin: -.3rem 0 .8rem; }
 .status { min-height: 1.2rem; color: #8a4b1f; font-size: .9rem; }
+.settings { margin-top: 1.6rem; }
+.settings button { margin-right: .4rem; margin-top: .3rem; }
+.pair-box { margin-top: 1.2rem; padding-top: .8rem; border-top: 1px solid #e4dbcf; }
+.pair-box h2 { font-size: 1rem; margin: .2rem 0 .4rem; }
+.pair-code {
+  display: inline-block; margin: .7rem 0 .3rem; padding: .5rem .8rem;
+  border: 1px dashed #c9b9a5; border-radius: 10px; background: #fff;
+  font: 600 1.05rem/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: .12em; user-select: all;
+}
 .post-head { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem; margin-bottom: .35rem; }
 .author { color: #8a4b1f; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
 .author:hover { text-decoration: underline; }

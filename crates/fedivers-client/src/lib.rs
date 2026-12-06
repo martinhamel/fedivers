@@ -175,6 +175,50 @@ impl Client {
         Ok(value["items"].as_array().cloned().unwrap_or_default())
     }
 
+    /// Dépose une identité chiffrée pour un autre appareil. Le relais ne
+    /// connaît que `code_id` (SHA-256 du code) et le blob chiffré.
+    pub async fn pair_offer(
+        &mut self,
+        code_id: &str,
+        salt: &str,
+        nonce: &str,
+        ciphertext: &str,
+    ) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| anyhow!("jeton absent"))?;
+        self.post_json_auth(
+            "/api/pair/offer",
+            &json!({
+                "codeId": code_id,
+                "salt": salt,
+                "nonce": nonce,
+                "ciphertext": ciphertext,
+            }),
+            token,
+        )
+        .await
+    }
+
+    /// Récupère une offre d'appairage (une seule fois).
+    pub async fn pair_fetch(relay: &str, code_id: &str) -> Result<Value> {
+        let relay = relay.trim_end_matches('/');
+        let http = reqwest::Client::new();
+        let response = http
+            .get(format!("{relay}/api/pair/{code_id}"))
+            .send()
+            .await
+            .context("récupération de l'appairage")?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("appairage : HTTP {status} — {text}");
+        }
+        serde_json::from_str(&text).context("réponse d'appairage invalide")
+    }
+
     pub async fn timeline(&mut self) -> Result<Vec<Value>> {
         self.ensure_token().await?;
         let value = self
@@ -219,11 +263,19 @@ impl Client {
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
-        let response = self
+        self.post_json_auth(path, body, "").await
+    }
+
+    async fn post_json_auth(&self, path: &str, body: &Value, token: &str) -> Result<Value> {
+        let mut request = self
             .http
             .post(format!("{}{}", self.relay, path))
             .header("content-type", "application/json")
-            .body(serde_json::to_vec(body)?)
+            .body(serde_json::to_vec(body)?);
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        let response = request
             .send()
             .await
             .with_context(|| format!("POST {path}"))?;
@@ -309,6 +361,27 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         base
+    }
+
+    #[tokio::test]
+    async fn pairing_offer_is_claimed_once() {
+        let relay = spawn_relay().await;
+        let identity = IdentityKey::generate();
+        let mut client = Client::register_async(&relay, "alice", identity)
+            .await
+            .unwrap();
+
+        let code_id = "a".repeat(64);
+        client
+            .pair_offer(&code_id, "sel", "nonce", "chiffre")
+            .await
+            .unwrap();
+
+        let blob = Client::pair_fetch(&relay, &code_id).await.unwrap();
+        assert_eq!(blob["salt"], "sel");
+        assert_eq!(blob["nonce"], "nonce");
+        assert_eq!(blob["ciphertext"], "chiffre");
+        assert!(Client::pair_fetch(&relay, &code_id).await.is_err());
     }
 
     #[tokio::test]

@@ -70,9 +70,10 @@ Chaque compte possède **deux clés** :
 - Rotation : l'ancienne clé d'identité reste listée dans `assertionMethod` avec
   une date d'expiration, le temps que les caches expirent. Une preuve peut être
   répudiée en retirant la clé.
-- Sauvegarde : export chiffré (Argon2id + XChaCha20-Poly1305) ou QR code. Le
-  format exact est défini en M3 ; le relais M0 utilise un fichier de 32 octets en
-  base64 (outil de test uniquement).
+- Sauvegarde : export de la clé en base64 (implémenté dans la PWA) ; une
+  sauvegarde chiffrée optionnelle (Argon2id + XChaCha20-Poly1305) ou un QR code
+  reste prévu. Le relais M0 utilise un fichier de 32 octets en base64 (outil de
+  test uniquement).
 
 Encodage Multikey (FEP-521a) : préfixe multicodec `0xed01`, puis la clé
 publique, en base58btc préfixé `z` (ex. `z6Mk…`).
@@ -221,9 +222,26 @@ FEP-8b32 valide. Un jeton volé permet de lire la file, pas de publier.
 | `GET /api/inbox?since=…` | activités reçues (file non destructive, TTL) |
 | `GET /api/outbox?since=…` | activités émises |
 | `GET /api/timeline` | timeline d'accueil : outbox locale + première page des outbox suivies (cache 60 s) |
+| `POST /api/pair/offer` | déposer un blob d'identité chiffré pour un autre appareil (jeton requis) |
+| `GET /api/pair/{codeId}` | récupérer l'offre une seule fois (valable 10 min) |
 | `GET /api/instance` | politique, rétention, quotas, difficulté PoW |
 | `POST /api/media` | téléverser un blob (M2) |
 | `GET /api/events` | WebSocket/SSE (M2) |
+
+### 7.1 Appairage multi-appareil
+
+Le premier appareil génère un code de 80 bits (16 caractères base32, affiché
+par groupes de 4) et calcule `codeId = SHA-256(code)`. Il chiffre la session
+(`relay`, `actor`, clé Ed25519) avec Argon2id + XChaCha20-Poly1305, puis dépose
+`{codeId, salt, nonce, ciphertext}` avec son jeton. Le second appareil calcule
+le même `codeId`, récupère le blob une seule fois et le déchiffre avec le code.
+
+- Le relais ne voit ni le code ni la clé en clair.
+- TTL : 10 minutes, usage unique ; les offres sont en mémoire (éphémères).
+- Le code n'est pas une phrase secrète persistante : il sert uniquement au
+  transfert et peut être oublié ensuite.
+- Chaque appareil obtient ensuite son propre jeton de session ; le relais ne
+  lie pas les appareils entre eux.
 
 En production, `POST /api/accounts` exige une preuve de travail : trouver un
 nonce tel que `SHA-256(challenge || nonce)` ait 20 zéros de tête. Le relais M0
@@ -301,7 +319,7 @@ Objet opaque transporté comme n'importe quel `Create` :
 ## 12. PWA
 
 - Leptos (CSR) + Trunk, service worker minimal pour le cache et le push.
-- IndexedDB : identité chiffrée, objets, timeline, contacts, curseurs par
+- IndexedDB : identité locale, objets, timeline, contacts, curseurs par
   relais, file d'envoi, médias.
 - Synchronisation : deltas par relais, déduplication par identifiant d'objet,
   tombstones pour les `Delete`, pas de CRDT (les objets AP sont immuables).

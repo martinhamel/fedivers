@@ -3,7 +3,7 @@ name = "fedivers-crypto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Coffre local chiffré (Argon2id + XChaCha20-Poly1305)"
+description = "Chiffrement local et appairage (Argon2id + XChaCha20-Poly1305)"
 
 [dependencies]
 anyhow = "1"

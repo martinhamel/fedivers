@@ -114,9 +114,11 @@ curl -sSI https://fedivers.veloinfo.quebec/app/pkg/fedivers_web_bg.wasm | head -
 
 PWA : <https://fedivers.veloinfo.quebec/app/>. L’onglet « J’ai déjà une
 identité » permet d’importer une clé existante (celle d’Alice par exemple).
-La clé est chiffrée dans IndexedDB (Argon2id + XChaCha20-Poly1305) et le
-coffre se reverrouille à chaque rechargement. Le build génère `sw.js` avec
-une version de cache dérivée du wasm : ne pas éditer `sw.js` à la main.
+La clé est conservée dans IndexedDB sans phrase secrète (modèle Delta Chat) ;
+le bouton « Exporter la clé » produit une sauvegarde. « Ajouter un appareil »
+génère un code éphémère (10 min, usage unique) à saisir sur le second client.
+Le build génère `sw.js` avec une version de cache dérivée du wasm : ne pas
+éditer `sw.js` à la main.
 
 ## 3. nginx — bootstrap HTTP
 
