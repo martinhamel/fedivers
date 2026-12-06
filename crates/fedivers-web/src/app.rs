@@ -215,6 +215,22 @@ fn download_key(actor: &str, key: &str) {
     let _ = web_sys::Url::revoke_object_url(&url);
 }
 
+fn copy_icons() -> impl IntoView {
+    view! {
+        <span class="icon-stack">
+            <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="12" height="12" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5"></path>
+            </svg>
+        </span>
+    }
+}
+
 async fn copy_with_clipboard(code: &str) -> bool {
     let Some(window) = web_sys::window() else {
         return false;
@@ -638,11 +654,14 @@ fn App() -> impl IntoView {
                         {move || session.get().map(|s| actor_address(&s.actor)).unwrap_or_default()}
                     </span>
                 </div>
-                <button on:click=on_copy_address>
-                    {move || {
-                        let status = address_copy_status.get();
-                        if status.is_empty() { "Copier l’adresse".to_string() } else { status }
-                    }}
+                <button
+                    class="icon-button"
+                    class:copied=move || address_copy_status.get() == "Copié"
+                    title=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
+                    aria-label=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
+                    on:click=on_copy_address
+                >
+                    {copy_icons()}
                 </button>
             </header>
 
@@ -709,11 +728,14 @@ fn App() -> impl IntoView {
                 </p>
                 <p class="address-line">
                     <code>{move || session.get().map(|s| actor_address(&s.actor)).unwrap_or_default()}</code>
-                    <button on:click=on_copy_address>
-                        {move || {
-                            let status = address_copy_status.get();
-                            if status.is_empty() { "Copier".to_string() } else { status }
-                        }}
+                    <button
+                        class="icon-button"
+                        class:copied=move || address_copy_status.get() == "Copié"
+                        title=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
+                        aria-label=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
+                        on:click=on_copy_address
+                    >
+                        {copy_icons()}
                     </button>
                 </p>
                 <button on:click=on_export>"Exporter la clé"</button>
@@ -732,12 +754,17 @@ fn App() -> impl IntoView {
                         view! {
                             <div class="pair-row">
                                 <span class="pair-code">{display}</span>
-                                <button on:click=move |_| copy_text(to_copy.clone(), set_pair_copy_status)>
-                                    "Copier"
+                                <button
+                                    class="icon-button"
+                                    class:copied=move || pair_copy_status.get() == "Copié"
+                                    title=move || if pair_copy_status.get() == "Copié" { "Code copié" } else { "Copier le code" }
+                                    aria-label=move || if pair_copy_status.get() == "Copié" { "Code copié" } else { "Copier le code" }
+                                    on:click=move |_| copy_text(to_copy.clone(), set_pair_copy_status)
+                                >
+                                    {copy_icons()}
                                 </button>
                             </div>
                             <p class="hint">"Valable 10 minutes, utilisable une seule fois."</p>
-                            <p class="hint pair-copy">{move || pair_copy_status.get()}</p>
                         }
                     })}
                 </div>
@@ -800,6 +827,16 @@ summary { cursor: pointer; }
 .pair-box h2 { font-size: 1rem; margin: .2rem 0 .4rem; }
 .pair-row { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin: .7rem 0 .3rem; }
 .pair-row button { margin: 0; }
+.icon-button {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: .35rem; border-radius: 8px; color: #6b5a48;
+}
+.icon-button svg { width: 1.1rem; height: 1.1rem; display: block; }
+.icon-stack { display: inline-flex; }
+.icon-check { display: none; }
+.icon-button.copied { color: #2f7a3f; }
+.icon-button.copied .icon-copy { display: none; }
+.icon-button.copied .icon-check { display: block; }
 .pair-code {
   display: inline-block; padding: .5rem .8rem;
   border: 1px dashed #c9b9a5; border-radius: 10px; background: #fff;
