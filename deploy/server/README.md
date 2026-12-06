@@ -78,6 +78,18 @@ ssh fedora@veloinfo.quebec \
 Le vhost a `access_log off` (le relais ne journalise pas les IP ; on évite que
 nginx le fasse à sa place).
 
+### Page d'accueil
+
+`/` sert `deploy/server/nginx/fedivers-index.html` (page statique minimale, sans
+frontend). Le relais M0 n'a pas encore de client web : la PWA arrive en M4.
+Mise à jour :
+
+```sh
+scp deploy/server/nginx/fedivers-index.html fedora@veloinfo.quebec:/tmp/
+ssh fedora@veloinfo.quebec \
+  'sudo cp /tmp/fedivers-index.html /usr/share/nginx/html/fedivers-index.html'
+```
+
 ## 4. DNS et certificat
 
 Quand `fedivers.veloinfo.quebec` pointe vers l'IP du serveur :

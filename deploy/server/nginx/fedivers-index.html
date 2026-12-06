@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fedivers — fedivers.veloinfo.quebec</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 2rem;
+      font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: #f6f3ee;
+      color: #1f1b16;
+    }
+    main {
+      max-width: 46rem;
+      background: #fffdf9;
+      border: 1px solid #e4dbcf;
+      border-radius: 18px;
+      padding: 2.2rem 2.4rem;
+      box-shadow: 0 18px 50px rgb(60 40 20 / 8%);
+    }
+    h1 { margin: 0 0 .2rem; font-size: 2.2rem; letter-spacing: -.03em; }
+    .tag { margin: 0 0 1.4rem; color: #7a6a58; }
+    code { background: #f1e9df; padding: .12em .35em; border-radius: 5px; }
+    a { color: #8a4b1f; }
+    ul { padding-left: 1.2rem; }
+    li + li { margin-top: .35rem; }
+    .note {
+      margin-top: 1.6rem;
+      padding-top: 1rem;
+      border-top: 1px solid #eee3d6;
+      color: #6b5c4c;
+      font-size: .93rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>fedivers</h1>
+    <p class="tag">Relais ActivityPub expérimental — jalon M0.</p>
+
+    <p>
+      Ce domaine héberge l’acteur de test
+      <strong>@alice@fedivers.veloinfo.quebec</strong>.
+    </p>
+
+    <ul>
+      <li><a href="/users/alice">Document ActivityPub de l’acteur (JSON)</a></li>
+      <li><a href="/.well-known/webfinger?resource=acct:alice@fedivers.veloinfo.quebec">WebFinger</a></li>
+      <li><a href="/health">État du relais</a></li>
+    </ul>
+
+    <p class="note">
+      Le client PWA et le stockage persistant arrivent dans les jalons suivants.
+      Les données du M0 sont en mémoire : un redémarrage du relais efface
+      l’acteur.
+    </p>
+  </main>
+</body>
+</html>
