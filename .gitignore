@@ -12,3 +12,4 @@ deploy/m0/certs/
 deploy/m0/postgres*/
 deploy/m0/redis/
 deploy/m0/public/
+/web-dist/pkg/

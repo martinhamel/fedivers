@@ -43,14 +43,13 @@ fedivers/
 │   └── interop-report.md       résultats des scénarios Mastodon
 │
 ├── crates/
-│   └── fedivers-core/          cœur partagé relais + futur client
-│       ├── Cargo.toml
-│       └── src/
-│           ├── lib.rs
-│           ├── keys.rs         Ed25519 + Multikey (+ RSA transport)
-│           ├── proof.rs        FEP-8b32 / eddsa-jcs-2022
-│           └── httpsig.rs      HTTP Signatures draft-cavage
+│   ├── fedivers-core/          cœur partagé relais + client
+│   │   └── src/{keys,proof,httpsig}.rs
+│   ├── fedivers-client/        API client, identité, activités (natif/WASM)
+│   └── fedivers-web/           PWA Leptos CSR
 │
+├── web-dist/                   statique PWA + pkg wasm (pkg ignoré)
+
 ├── m0/                         relais M0 + CLI de test
 │   ├── Cargo.toml
 │   ├── Dockerfile
@@ -105,6 +104,19 @@ Vérification WASM :
 ```sh
 cargo check -p fedivers-core --no-default-features --target wasm32-unknown-unknown
 ```
+
+### `crates/fedivers-client/` et `crates/fedivers-web/`
+
+- `fedivers-client` : `Client::register_async`, `post`, `follow`, `outbox`,
+  `inbox`, auth challenge/session, signatures FEP-8b32. Compile en natif et en
+  WASM (`reqwest`/fetch).
+- `fedivers-web` : PWA Leptos CSR. Onboarding, import d'une clé existante,
+  composition, timeline de l'outbox, manifest + service worker.
+- `web-dist/` : `index.html`, manifest, service worker, icônes et `pkg/`
+  généré par `wasm-pack` (ignoré par git).
+
+Limites de la PWA : clé en `localStorage` (pas de coffre chiffré), timeline
+limitée à l'outbox local, pas de médias/DM, un seul appareil.
 
 ### `m0/`
 

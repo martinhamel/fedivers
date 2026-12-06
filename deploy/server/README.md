@@ -75,6 +75,46 @@ ssh fedora@veloinfo.quebec \
      tar czf /backup/relay-data.tgz -C /data .'
 ```
 
+## PWA `/app/`
+
+Build local :
+
+```sh
+./scripts/build-web.sh
+```
+
+Déploiement du bundle (statique + `pkg/`) :
+
+```sh
+rsync -az web-dist/ fedora@veloinfo.quebec:~/fedivers/web/
+ssh fedora@veloinfo.quebec '
+  sudo rm -rf /usr/share/nginx/html/app &&
+  sudo cp -a ~/fedivers/web /usr/share/nginx/html/app &&
+  sudo restorecon -R /usr/share/nginx/html/app
+'
+```
+
+Le vhost contient déjà :
+
+```nginx
+location = /app { return 301 /app/; }
+location /app/ {
+    root /usr/share/nginx/html;
+    try_files $uri $uri/ /app/index.html;
+    access_log off;
+}
+```
+
+`/etc/nginx/mime.types` sert déjà `application/wasm`. Tests :
+
+```sh
+curl -sSI https://fedivers.veloinfo.quebec/app/ | head -3
+curl -sSI https://fedivers.veloinfo.quebec/app/pkg/fedivers_web_bg.wasm | head -3
+```
+
+PWA : <https://fedivers.veloinfo.quebec/app/>. L’onglet « J’ai déjà une
+identité » permet d’importer une clé existante (celle d’Alice par exemple).
+
 ## 3. nginx — bootstrap HTTP
 
 Le `nginx.conf` de Fedora inclut `/etc/nginx/conf.d/*.conf`.

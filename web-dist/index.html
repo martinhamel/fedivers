@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fedivers</title>
+  <meta name="theme-color" content="#8a4b1f">
+  <meta name="description" content="Client ActivityPub expérimental">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" href="./icon.svg">
+  <style>
+    html, body { margin: 0; background: #f6f3ee; }
+    #boot {
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #6b5c4c; display: grid; place-items: center; min-height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <div id="boot">Chargement de fedivers…</div>
+  <script type="module">
+    import init from './pkg/fedivers_web.js';
+    init()
+      .then(() => {
+        document.getElementById('boot')?.remove();
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.register('./sw.js').catch(console.error);
+        }
+      })
+      .catch((error) => {
+        console.error(error);
+        const boot = document.getElementById('boot');
+        if (boot) boot.textContent = 'Impossible de charger l’application : ' + error;
+      });
+  </script>
+</body>
+</html>

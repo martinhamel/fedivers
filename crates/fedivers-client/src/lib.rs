@@ -1,0 +1,340 @@
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use chrono::{SecondsFormat, Utc};
+use fedivers_core::{keys::IdentityKey, proof};
+use serde_json::{json, Value};
+use url::Url;
+
+pub const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    relay: String,
+    actor: String,
+    identity: IdentityKey,
+    token: Option<String>,
+}
+
+impl Client {
+    pub fn new(relay: &str, actor: &str, identity: IdentityKey) -> Result<Self> {
+        let relay = relay.trim_end_matches('/').to_string();
+        if !relay.starts_with("http://") && !relay.starts_with("https://") {
+            bail!("URL de relais invalide : {relay}");
+        }
+        let actor = actor.trim_end_matches('/').to_string();
+        if !actor.starts_with("http://") && !actor.starts_with("https://") {
+            bail!("URL d'acteur invalide : {actor}");
+        }
+        Ok(Self {
+            http: reqwest::Client::new(),
+            relay,
+            actor,
+            identity,
+            token: None,
+        })
+    }
+
+    pub fn from_stored(relay: &str, actor: &str, identity_base64: &str) -> Result<Self> {
+        let identity = IdentityKey::from_base64(identity_base64)?;
+        Self::new(relay, actor, identity)
+    }
+
+    pub async fn register_async(
+        relay: &str,
+        username: &str,
+        identity: IdentityKey,
+    ) -> Result<Self> {
+        let relay = relay.trim_end_matches('/').to_string();
+        let actor = format!("{relay}/users/{username}");
+        let mut request = json!({
+            "username": username,
+            "publicKeyMultibase": identity.multibase(),
+            "alsoKnownAs": [],
+        });
+        proof::sign_document(&mut request, &identity, &format!("{actor}#identity"))?;
+
+        let http = reqwest::Client::new();
+        let response = http
+            .post(format!("{relay}/api/accounts"))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&request)?)
+            .send()
+            .await
+            .context("création du compte")?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("création du compte : HTTP {status} — {text}");
+        }
+
+        Ok(Self {
+            http,
+            relay,
+            actor,
+            identity,
+            token: None,
+        })
+    }
+
+    pub fn relay(&self) -> &str {
+        &self.relay
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    pub fn identity_base64(&self) -> String {
+        self.identity.secret_base64()
+    }
+
+    pub async fn auth(&mut self) -> Result<()> {
+        let challenge: Value = self
+            .post_json("/api/auth/challenge", &json!({ "actor": &self.actor }))
+            .await?;
+        let nonce = challenge["nonce"]
+            .as_str()
+            .ok_or_else(|| anyhow!("challenge sans nonce"))?;
+        let message = format!("fedivers-auth:{}:{}", self.actor, nonce);
+        let signature = STANDARD.encode(self.identity.sign(message.as_bytes()).to_bytes());
+        let session: Value = self
+            .post_json(
+                "/api/auth/session",
+                &json!({ "actor": &self.actor, "nonce": nonce, "signature": signature }),
+            )
+            .await?;
+        self.token = Some(
+            session["token"]
+                .as_str()
+                .ok_or_else(|| anyhow!("session sans jeton"))?
+                .to_string(),
+        );
+        Ok(())
+    }
+
+    pub async fn post(&self, content: &str) -> Result<Value> {
+        let base = self.origin()?;
+        let identity = format!("{}#identity", self.actor);
+        let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+
+        let mut note = json!({
+            "@context": [
+                "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/data-integrity/v2"
+            ],
+            "id": format!("{base}/objects/{}", new_id()),
+            "type": "Note",
+            "attributedTo": &self.actor,
+            "content": content,
+            "published": &published,
+            "to": [PUBLIC],
+            "cc": [format!("{}/followers", self.actor)],
+        });
+        proof::sign_document(&mut note, &self.identity, &identity)?;
+
+        let mut create = json!({
+            "@context": [
+                "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/data-integrity/v2"
+            ],
+            "id": format!("{base}/activities/{}", new_id()),
+            "type": "Create",
+            "actor": &self.actor,
+            "published": &published,
+            "to": [PUBLIC],
+            "cc": [format!("{}/followers", self.actor)],
+            "object": note,
+        });
+        proof::sign_document(&mut create, &self.identity, &identity)?;
+
+        self.post_activity(&create).await
+    }
+
+    pub async fn follow(&self, target: &str) -> Result<Value> {
+        let base = self.origin()?;
+        let identity = format!("{}#identity", self.actor);
+        let mut follow = json!({
+            "@context": [
+                "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/data-integrity/v2"
+            ],
+            "id": format!("{base}/activities/{}", new_id()),
+            "type": "Follow",
+            "actor": &self.actor,
+            "object": target,
+            "to": [target],
+        });
+        proof::sign_document(&mut follow, &self.identity, &identity)?;
+        self.post_activity(&follow).await
+    }
+
+    pub async fn outbox(&mut self) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let value = self
+            .get_json("/api/outbox", self.token.as_deref())
+            .await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn inbox(&mut self) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let value = self.get_json("/api/inbox", self.token.as_deref()).await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn actor_json(&self) -> Result<Value> {
+        let url = format!("{}/users/{}", self.relay, self.username()?);
+        self.get_public_json(&url).await
+    }
+
+    async fn ensure_token(&mut self) -> Result<()> {
+        if self.token.is_none() {
+            self.auth().await?;
+        }
+        Ok(())
+    }
+
+    async fn post_activity(&self, activity: &Value) -> Result<Value> {
+        let response = self
+            .http
+            .post(format!("{}/api/outbox", self.relay))
+            .header("content-type", "application/activity+json")
+            .body(serde_json::to_vec(activity)?)
+            .send()
+            .await
+            .context("publication")?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("publication : HTTP {status} — {text}");
+        }
+        Ok(serde_json::from_str(&text).context("réponse de publication invalide")?)
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let response = self
+            .http
+            .post(format!("{}{}", self.relay, path))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body)?)
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("POST {path} : HTTP {status} — {text}");
+        }
+        serde_json::from_str(&text).with_context(|| format!("réponse JSON invalide pour {path}"))
+    }
+
+    async fn get_json(&self, path: &str, token: Option<&str>) -> Result<Value> {
+        let mut request = self.http.get(format!("{}{}", self.relay, path));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.with_context(|| format!("GET {path}"))?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("GET {path} : HTTP {status} — {text}");
+        }
+        serde_json::from_str(&text).with_context(|| format!("réponse JSON invalide pour {path}"))
+    }
+
+    async fn get_public_json(&self, url: &str) -> Result<Value> {
+        let response = self
+            .http
+            .get(url)
+            .header("accept", "application/activity+json")
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("GET {url} : HTTP {status} — {text}");
+        }
+        serde_json::from_str(&text).with_context(|| format!("réponse JSON invalide pour {url}"))
+    }
+
+    fn origin(&self) -> Result<String> {
+        let url = Url::parse(&self.actor).context("acteur invalide")?;
+        Ok(url.origin().ascii_serialization())
+    }
+
+    fn username(&self) -> Result<String> {
+        let url = Url::parse(&self.actor).context("acteur invalide")?;
+        let segments: Vec<_> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
+        let index = segments
+            .iter()
+            .position(|segment| *segment == "users")
+            .ok_or_else(|| anyhow!("acteur sans /users/"))?;
+        segments
+            .get(index + 1)
+            .map(|value| value.to_string())
+            .ok_or_else(|| anyhow!("nom d'utilisateur absent de l'acteur"))
+    }
+}
+
+fn new_id() -> String {
+    let nanos = chrono::Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_default();
+    let random: u64 = rand::random();
+    format!("{nanos:x}{random:016x}")
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use super::*;
+    use fedivers_m0::{config::Config, routes, store::AppState};
+
+    async fn spawn_relay() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let state = AppState::new(Config::for_test(&base)).unwrap();
+        let app = routes::router(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn register_post_and_read_outbox() {
+        let relay = spawn_relay().await;
+        let identity = IdentityKey::generate();
+        let mut client = Client::register_async(&relay, "alice", identity)
+            .await
+            .unwrap();
+        assert_eq!(client.actor(), format!("{relay}/users/alice"));
+
+        let result = client.post("Bonjour depuis le client").await.unwrap();
+        assert_eq!(result["delivered"], 0);
+
+        let outbox = client.outbox().await.unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0]["type"], "Create");
+        assert_eq!(outbox[0]["object"]["content"], "Bonjour depuis le client");
+    }
+
+    #[tokio::test]
+    async fn follow_builds_signed_activity() {
+        let relay = spawn_relay().await;
+        let identity = IdentityKey::generate();
+        let client = Client::register_async(&relay, "alice", identity)
+            .await
+            .unwrap();
+        let result = client
+            .follow("https://mastodon.example/users/bob")
+            .await
+            .unwrap();
+        // Aucun abonné : la livraison ne peut pas aboutir, mais l'activité
+        // est acceptée et stockée dans l'outbox.
+        assert!(result["id"].as_str().is_some());
+    }
+}

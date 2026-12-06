@@ -8,8 +8,10 @@ Ce dépôt contient pour l'instant le jalon **M0** :
 
 - `docs/PROTOCOL.md` — la spec de travail (identité, signatures, API, rétention) ;
 - `docs/ARCHITECTURE.md` — l'arborescence et le rôle de chaque dossier ;
-- `m0/` — un relais jetable qui sert à valider l'interop Mastodon avant
-  d'écrire le vrai relais ;
+- `m0/` — le relais M0 (SQLite, fédération Mastodon) ;
+- `crates/fedivers-core/` — clés, preuves FEP-8b32, signatures HTTP partagées ;
+- `crates/fedivers-client/` — client Rust natif/WASM ;
+- `crates/fedivers-web/` — PWA Leptos ; build dans `web-dist/` ;
 - `deploy/m0/` — un environnement local Mastodon 4.7 + relais, derrière Caddy.
 
 ## Ce que le M0 démontre
@@ -25,6 +27,11 @@ Ce dépôt contient pour l'instant le jalon **M0** :
 
 Le M0 n'est **pas** le relais de production. Voir `docs/interop-report.md`
 pour les résultats et les écarts.
+
+PWA déployée : <https://fedivers.veloinfo.quebec/app/> — onboarding,
+import d'une clé existante, publication et timeline de l'outbox.
+Build : `./scripts/build-web.sh`. La clé est stockée dans `localStorage`
+(pas encore de coffre chiffré) : c'est une démo, pas la version finale.
 
 ## Démarrage rapide (M0 seul)
 
