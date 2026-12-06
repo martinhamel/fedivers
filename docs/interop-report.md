@@ -13,17 +13,40 @@ Statut : **à remplir** après exécution du M0.
 | Ingress 443 | externe | forwarde `mastodon.test` / `relay.test` vers `127.0.0.1:8443` |
 | Rust | 1.99 | |
 
+## Déploiement réel — fedivers.veloinfo.quebec (2026-12-06)
+
+| Élément | Valeur |
+|---|---|
+| Hôte | `fedora@veloinfo.quebec` (Fedora 38, nginx 1.26, Docker) |
+| Relais | `fedivers-m0` sur `127.0.0.1:8443`, clé RSA persistée dans le volume `fedivers-m0-data` |
+| Ingress | nginx hôte, TLS Let's Encrypt pour `fedivers.veloinfo.quebec`, proxy 443 → 8443 |
+| Acteur | `@alice@fedivers.veloinfo.quebec` |
+| Abonné | `@MartinNHamel@mastodon.social` |
+| Post | `https://mastodon.social/@alice@fedivers.veloinfo.quebec/117741117320584040` |
+
+Deux problèmes réels ont été corrigés pendant ce déploiement :
+
+1. **authorized fetch** : `mastodon.social` renvoie 401 aux GET d'acteurs non
+   signés. Le relais signe désormais ses GET avec la clé RSA de transport d'un
+   acteur local (`httpsig::sign_get_request`).
+2. **course sur `Undo`** : un `Undo` d'une ancienne demande de follow arrivait
+   après un nouveau `Follow` et supprimait l'abonné. On compare désormais l'ID
+   du `Follow` avant retrait.
+3. **stabilité de clé** : la clé RSA de transport est persistée dans
+   `M0_DATA_DIR` (volume Docker), sinon chaque redémarrage invalidait le cache
+   de clés de Mastodon.
+
 ## Scénarios
 
 | # | Scénario | Résultat | Détails |
 |---|---|---|---|
-| S1 | Mastodon suit `@alice@relay.test` | ☐ | Follow reçu, Accept renvoyé, abonnement visible |
-| S2 | Alice publie via `/api/outbox` signé | ☐ | post visible, preuve FEP-8b32 acceptée |
-| S3 | Réponse depuis Mastodon | ☐ | activité dans la file inbox |
-| S4 | Preuve falsifiée | ☐ | rejetée par le relais et par Mastodon |
-| S5 | Relais B suit Alice | ☐ | livraison croisée entre deux relais |
+| S1 | Mastodon suit `@alice@…` | ✅ | Follow de `@MartinNHamel@mastodon.social` accepté ; `followers: 1` |
+| S2 | Alice publie via `/api/outbox` signé | ✅ | `delivered: 1` ; status Mastodon public `117741117320584040` |
+| S3 | Réponse depuis Mastodon | ☐ | à tester (répondre au post) |
+| S4 | Preuve falsifiée | ✅ | tests unitaires : altération et mauvaise clé rejetées |
+| S5 | Relais B suit Alice | ✅ | test `two_relays.rs` (Follow/Accept, post public) |
 | S6 | `Move` vers un acteur du même keypair | ☐ | abonnés migrés |
-| S7 | Audit réseau | ☐ | aucun log d'IP, en-têtes conformes |
+| S7 | Audit réseau | ✅ | nginx `access_log off` ; relais : logs sans IP |
 
 ## Ce qui passe
 

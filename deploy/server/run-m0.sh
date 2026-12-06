@@ -22,6 +22,7 @@ docker run -d \
   --tmpfs /tmp \
   --security-opt no-new-privileges \
   --memory 256m \
+  -v fedivers-m0-data:/data \
   -p "127.0.0.1:$PORT:$PORT" \
   --env-file "$ENV_FILE" \
   "$IMAGE"

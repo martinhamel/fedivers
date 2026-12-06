@@ -18,6 +18,7 @@ pub struct Follower {
     pub actor_id: String,
     pub inbox: String,
     pub shared_inbox: Option<String>,
+    pub follow_id: Option<String>,
 }
 
 impl Follower {
@@ -196,7 +197,30 @@ impl AppState {
             bail!("le nom d'utilisateur « {username} » est déjà pris");
         }
 
-        let transport = keys::generate_transport_key()?;
+        // La clé de transport RSA est persistée pour rester stable entre les
+        // redémarrages : Mastodon met les clés d'acteurs en cache.
+        let key_path = self
+            .config
+            .data_dir
+            .join(format!("{username}.transport.pem"));
+        let transport = if key_path.exists() {
+            let pem = std::fs::read_to_string(&key_path)
+                .with_context(|| format!("lecture de {}", key_path.display()))?;
+            keys::transport_from_private_pem(&pem)?
+        } else {
+            let transport = keys::generate_transport_key()?;
+            let pem = keys::transport_private_pem(&transport)?;
+            std::fs::write(&key_path, pem)
+                .with_context(|| format!("écriture de {}", key_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut permissions = std::fs::metadata(&key_path)?.permissions();
+                permissions.set_mode(0o600);
+                std::fs::set_permissions(&key_path, permissions)?;
+            }
+            transport
+        };
         let public_pem = keys::transport_public_pem(&transport)?;
         let actor_id = format!("{}/users/{}", self.config.base_url, username);
 

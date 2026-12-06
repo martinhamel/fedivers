@@ -404,7 +404,7 @@ async fn receive_request(
         .map(|value| value.as_str())
         .unwrap_or("/");
 
-    let verified = federation::verify_inbound(
+    let verified = match federation::verify_inbound(
         &state,
         method.as_str(),
         path_and_query,
@@ -412,7 +412,13 @@ async fn receive_request(
         &body,
     )
     .await
-    .map_err(AppError::unauthorized)?;
+    {
+        Ok(verified) => verified,
+        Err(error) => {
+            tracing::warn!(error = %error, "signature HTTP entrante refusée");
+            return Err(AppError::unauthorized(error));
+        }
+    };
 
     let activity: Value = serde_json::from_slice(&body)?;
     receive_activity(&state, local_name.as_deref(), activity, &verified.actor).await?;
@@ -432,6 +438,12 @@ async fn receive_activity(
             ));
         }
     }
+
+    tracing::info!(
+        kind = activity["type"].as_str().unwrap_or("?"),
+        actor = %remote.id,
+        "activité reçue"
+    );
 
     match activity["type"].as_str().unwrap_or("") {
         "Follow" => receive_follow(state, &activity, remote).await?,
@@ -464,10 +476,12 @@ async fn receive_follow(
                 actor_id: remote.id.clone(),
                 inbox: remote.inbox.clone(),
                 shared_inbox: remote.shared_inbox.clone(),
+                follow_id: activity["id"].as_str().map(str::to_string),
             },
         );
         (local.transport.clone(), local.id.clone())
     };
+    tracing::info!(follower = %remote.id, local = %local_id, "nouvel abonné");
 
     let accept = json!({
         "@context": ["https://www.w3.org/ns/activitystreams"],
@@ -502,7 +516,19 @@ async fn receive_undo(
     if inner["type"].as_str() == Some("Follow") {
         if let Some(target_id) = inner["object"].as_str() {
             if let Some(local) = state.actor_by_id(target_id).await {
-                local.lock().await.followers.remove(remote.id.as_str());
+                let mut local = local.lock().await;
+                // N'enlever l'abonné que si l'Undo concerne le Follow courant :
+                // un Undo d'une ancienne demande peut arriver après un nouveau
+                // Follow et ne doit pas le supprimer.
+                let should_remove = match (inner["id"].as_str(), local.followers.get(remote.id.as_str())) {
+                    (Some(undo_id), Some(follower)) => {
+                        follower.follow_id.as_deref().map_or(true, |current| current == undo_id)
+                    }
+                    _ => true,
+                };
+                if should_remove {
+                    local.followers.remove(remote.id.as_str());
+                }
             }
         }
     }

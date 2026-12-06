@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::http::HeaderMap;
@@ -17,6 +17,16 @@ use crate::{
     store::{AppState, CachedRemote, PublicKey, RemoteActor},
 };
 
+/// Choisit une clé de transport locale pour signer un fetch sortant.
+async fn local_signer(state: &AppState) -> Option<(String, Arc<RsaPrivateKey>)> {
+    let actors: Vec<_> = state.actors.read().await.values().cloned().collect();
+    for actor in actors {
+        let actor = actor.lock().await;
+        return Some((actor.id.clone(), actor.transport.clone()));
+    }
+    None
+}
+
 /// Récupère (avec cache) le document d'un acteur distant.
 pub async fn fetch_remote_actor(state: &AppState, actor_id: &str) -> Result<RemoteActor> {
     if let Some(cached) = state.remotes.read().await.get(actor_id) {
@@ -28,16 +38,33 @@ pub async fn fetch_remote_actor(state: &AppState, actor_id: &str) -> Result<Remo
     let url = Url::parse(actor_id).with_context(|| format!("URL d'acteur invalide : {actor_id}"))?;
     check_url(state, &url).await?;
 
-    let response = state
+    let mut request = state
         .http
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/activity+json")
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT, "application/activity+json");
+
+    // Mastodon.social (authorized fetch) exige une signature HTTP même pour
+    // les GET d'acteurs. On signe avec la clé de transport d'un acteur local.
+    if let Some((signer_id, transport)) = local_signer(state).await {
+        let headers = httpsig::sign_get_request(
+            &transport,
+            &format!("{signer_id}#main-key"),
+            &url,
+            &httpsig::http_date_now(),
+        )?;
+        request = request.headers(headers);
+    }
+
+    let response = request
         .send()
         .await
         .context("récupération de l'acteur distant")?;
 
     if !response.status().is_success() {
-        bail!("acteur distant : HTTP {}", response.status());
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        bail!("acteur distant {actor_id} : HTTP {status} — {snippet}");
     }
 
     let bytes = response.bytes().await.context("lecture de l'acteur distant")?;

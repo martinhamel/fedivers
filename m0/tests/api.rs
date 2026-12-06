@@ -305,6 +305,7 @@ async fn delivers_signed_activity_to_follower_inbox() {
             actor_id: format!("http://{address}/users/bob"),
             inbox: format!("http://{address}/inbox"),
             shared_inbox: None,
+            follow_id: None,
         },
     );
 

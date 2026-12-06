@@ -76,6 +76,30 @@ pub fn sign_request(
     Ok(headers)
 }
 
+/// Signe une requête GET (fetch d'acteur en mode authorized fetch).
+pub fn sign_get_request(
+    key: &RsaPrivateKey,
+    key_id: &str,
+    url: &Url,
+    date: &str,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert("host", host_header(url)?.parse()?);
+    headers.insert("date", date.parse()?);
+
+    let covered = ["(request-target)", "host", "date"];
+    let signing_string = build_signing_string("GET", &path_and_query(url), &headers, &covered)?;
+    let signature = SigningKey::<Sha256>::new(key.clone()).sign(signing_string.as_bytes());
+
+    let signature_header = format!(
+        "keyId=\"{key_id}\",algorithm=\"{SIGNATURE_ALGORITHM}\",headers=\"{}\",signature=\"{}\"",
+        covered.join(" "),
+        STANDARD.encode(signature.to_bytes())
+    );
+    headers.insert("signature", signature_header.parse()?);
+    Ok(headers)
+}
+
 /// Vérifie une requête entrante à partir de l'en-tête `Signature`.
 pub fn verify_request(
     public_key: &RsaPublicKey,
@@ -256,4 +280,24 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn sign_and_verify_get() {
+        let private = generate_transport_key().unwrap();
+        let public_pem = transport_public_pem(&private).unwrap();
+        let public = transport_from_public_pem(&public_pem).unwrap();
+
+        let url = Url::parse("https://mastodon.social/users/Gargron").unwrap();
+        let headers = sign_get_request(
+            &private,
+            "https://relay.test/users/alice#main-key",
+            &url,
+            &http_date_now(),
+        )
+        .unwrap();
+
+        let parsed =
+            parse_signature_header(headers.get("signature").unwrap().to_str().unwrap()).unwrap();
+        verify_request(&public, "GET", &path_and_query(&url), &headers, &parsed).unwrap();
+    }
+
 }
