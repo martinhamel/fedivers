@@ -43,6 +43,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/inbox", get(api_inbox))
         .route("/api/outbox", get(api_outbox).post(api_create))
         .route("/api/timeline", get(api_timeline))
+        .route("/api/resolve", get(api_resolve))
         .route("/api/pair/offer", post(api_pair_offer))
         .route("/api/pair/{id}", get(api_pair_get))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -897,7 +898,13 @@ async fn api_timeline(
             for target in targets {
                 let state = state.clone();
                 tasks.spawn(async move {
-                    let result = federation::fetch_outbox(&state, &target).await;
+                    // Une vieille entrée `following` peut viser une URL profil
+                    // (`/@user`) : on la résout vers l'acteur canonique.
+                    let result = async {
+                        let remote = federation::resolve_actor(&state, &target).await?;
+                        federation::fetch_outbox(&state, &remote.id).await
+                    }
+                    .await;
                     (target, result)
                 });
             }
@@ -958,6 +965,38 @@ fn published_key(activity: &Value) -> &str {
                 .and_then(Value::as_str)
         })
         .unwrap_or("")
+}
+
+#[derive(Deserialize)]
+struct ResolveQuery {
+    target: String,
+}
+
+/// Résout un handle, une URL profil ou un acteur vers son identifiant
+/// canonique ActivityPub. Utilisé par la PWA avant d'envoyer un Follow.
+async fn api_resolve(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ResolveQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    if query.target.trim().is_empty() {
+        return Err(AppError::bad("cible absente"));
+    }
+
+    let remote = federation::resolve_actor(&state, &query.target)
+        .await
+        .map_err(|error| AppError::bad(format!("résolution impossible : {error}")))?;
+
+    Ok(Json(json!({
+        "actor": remote.id,
+        "inbox": remote.preferred_inbox(),
+    })))
 }
 
 #[derive(Deserialize)]

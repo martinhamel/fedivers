@@ -27,6 +27,7 @@ Statut : **à remplir** après exécution du M0.
 | PWA Leptos/WASM | ✅ import d’Alice, timeline, publication → Mastodon `117741237128840085` |
 | Identité locale PWA | ✅ création/import sans phrase secrète, session conservée après rechargement, export, suppression ; clé absente du `localStorage` |
 | Timeline d’accueil | ✅ `alice` suit `@MartinNHamel@mastodon.social`, outbox distante récupérée et posts affichés dans la PWA |
+| Résolution de suivi | ✅ `@MartinNHamel@mastodon.social`, `https://mastodon.social/@MartinNHamel` et `https://mastodon.social/users/MartinNHamel` → même acteur canonique |
 | Appairage multi-appareil | ✅ deux navigateurs distincts, même `@alice` via code éphémère ; post du client B visible dans A après rechargement |
 
 Deux problèmes réels ont été corrigés pendant ce déploiement :

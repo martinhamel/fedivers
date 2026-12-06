@@ -559,15 +559,18 @@ fn App() -> impl IntoView {
         set_status.set("Envoi de la demande…".to_string());
         spawn_local(async move {
             match Client::from_stored(&stored.relay, &stored.actor, &stored.key) {
-                Ok(client) => match client.follow(&target).await {
-                    Ok(_) => {
-                        set_follow_target.set(String::new());
-                        set_status.set(
-                            "Demande envoyée. La timeline inclura ses posts après acceptation."
-                                .to_string(),
-                        );
-                        refresh(Some(stored), set_items, set_status);
-                    }
+                Ok(mut client) => match client.resolve(&target).await {
+                    Ok(canonical) => match client.follow(&canonical).await {
+                        Ok(_) => {
+                            set_follow_target.set(String::new());
+                            set_status.set(format!(
+                                "Demande envoyée à {}. La timeline inclura ses posts après acceptation.",
+                                actor_address(&canonical)
+                            ));
+                            refresh(Some(stored), set_items, set_status);
+                        }
+                        Err(error) => set_status.set(format!("Erreur : {error}")),
+                    },
                     Err(error) => set_status.set(format!("Erreur : {error}")),
                 },
                 Err(error) => set_status.set(format!("Erreur : {error}")),
@@ -678,10 +681,11 @@ fn App() -> impl IntoView {
 
             <section class="card">
                 <label>"Suivre un acteur" <input
-                    placeholder="https://mastodon.social/users/…"
+                    placeholder="@MartinNHamel@mastodon.social"
                     prop:value=move || follow_target.get()
                     on:input=move |ev| set_follow_target.set(event_target_value(&ev))
                 /></label>
+                <p class="hint">"Handle @utilisateur@instance, URL profil ou URL d’acteur."</p>
                 <button on:click=on_follow>"Suivre"</button>
             </section>
 

@@ -100,6 +100,114 @@ async fn signed_get(state: &AppState, url: &Url, accept: &str) -> Result<Vec<u8>
     Ok(bytes.to_vec())
 }
 
+fn parse_handle(target: &str) -> Option<(String, String)> {
+    let without_at = target.trim().strip_prefix('@').unwrap_or(target.trim());
+    if without_at.contains("://") || without_at.contains('/') {
+        return None;
+    }
+    let (user, domain) = without_at.rsplit_once('@')?;
+    if user.is_empty() || domain.is_empty() {
+        return None;
+    }
+    Some((user.to_string(), domain.to_string()))
+}
+
+async fn webfinger_actor(state: &AppState, user: &str, domain: &str, scheme: &str) -> Result<Url> {
+    let url = Url::parse(&format!(
+        "{scheme}://{domain}/.well-known/webfinger?resource=acct:{user}@{domain}"
+    ))
+    .context("URL WebFinger invalide")?;
+    check_url(state, &url).await?;
+
+    let response = state
+        .http
+        .get(url.clone())
+        .header(
+            reqwest::header::ACCEPT,
+            "application/jrd+json, application/json",
+        )
+        .send()
+        .await
+        .with_context(|| format!("WebFinger {url}"))?;
+    if !response.status().is_success() {
+        bail!("WebFinger {url} : HTTP {}", response.status());
+    }
+    let bytes = response.bytes().await.context("WebFinger : lecture")?;
+    let value: Value = serde_json::from_slice(&bytes).context("WebFinger : JSON invalide")?;
+    let links = value["links"]
+        .as_array()
+        .ok_or_else(|| anyhow!("WebFinger sans liens"))?;
+    for link in links {
+        if link["rel"].as_str() != Some("self") {
+            continue;
+        }
+        let kind = link["type"].as_str().unwrap_or("");
+        if !kind.contains("activity+json") && !kind.contains("ld+json") {
+            continue;
+        }
+        if let Some(href) = link["href"].as_str() {
+            return Url::parse(href).context("lien d'acteur WebFinger invalide");
+        }
+    }
+    bail!("WebFinger sans lien ActivityPub")
+}
+
+/// Résout un handle (`@user@domaine`), une URL profil (`/@user`) ou une URL
+/// d'acteur vers son identifiant canonique.
+pub async fn resolve_actor(state: &AppState, target: &str) -> Result<RemoteActor> {
+    let target = target.trim();
+    if let Some(cached) = state.remotes.read().await.get(target) {
+        if cached.at.elapsed() < Duration::from_secs(3600) {
+            return Ok(cached.actor.clone());
+        }
+    }
+
+    let mut scheme = "https".to_string();
+    let handle = parse_handle(target).or_else(|| {
+        let url = Url::parse(target).ok()?;
+        let first = url.path_segments()?.next()?;
+        let name = first.strip_prefix('@')?;
+        scheme = url.scheme().to_string();
+        let host = match url.port() {
+            Some(port) => format!("{}:{port}", url.host_str()?),
+            None => url.host_str()?.to_string(),
+        };
+        Some((name.to_string(), host))
+    });
+
+    let url = match handle {
+        Some((user, domain)) => {
+            if scheme == "https" && state.config.allow_http && domain.contains(':') {
+                scheme = "http".to_string();
+            }
+            webfinger_actor(state, &user, &domain, &scheme).await?
+        }
+        None => Url::parse(target).with_context(|| format!("URL d'acteur invalide : {target}"))?,
+    };
+
+    let bytes = signed_get(state, &url, "application/activity+json").await?;
+    let value: Value = serde_json::from_slice(&bytes).context("acteur : JSON invalide")?;
+    let remote = parse_remote_actor(&value)?;
+
+    let now = Instant::now();
+    let mut remotes = state.remotes.write().await;
+    remotes.insert(
+        remote.id.clone(),
+        CachedRemote {
+            at: now,
+            actor: remote.clone(),
+        },
+    );
+    remotes.insert(
+        target.to_string(),
+        CachedRemote {
+            at: now,
+            actor: remote.clone(),
+        },
+    );
+    Ok(remote)
+}
+
 /// Première page de l'outbox d'un acteur (local ou distant), limitée à 20 items.
 pub async fn fetch_outbox(state: &AppState, actor_id: &str) -> Result<Vec<Value>> {
     if let Some(handle) = state.actor_by_id(actor_id).await {

@@ -222,13 +222,23 @@ FEP-8b32 valide. Un jeton volé permet de lire la file, pas de publier.
 | `GET /api/inbox?since=…` | activités reçues (file non destructive, TTL) |
 | `GET /api/outbox?since=…` | activités émises |
 | `GET /api/timeline` | timeline d'accueil : outbox locale + première page des outbox suivies (cache 60 s) |
+| `GET /api/resolve?target=…` | résout un handle, une URL profil ou une URL d'acteur vers l'acteur canonique |
 | `POST /api/pair/offer` | déposer un blob d'identité chiffré pour un autre appareil (jeton requis) |
 | `GET /api/pair/{codeId}` | récupérer l'offre une seule fois (valable 10 min) |
 | `GET /api/instance` | politique, rétention, quotas, difficulté PoW |
 | `POST /api/media` | téléverser un blob (M2) |
 | `GET /api/events` | WebSocket/SSE (M2) |
 
-### 7.1 Appairage multi-appareil
+### 7.1 Suivi et résolution d'acteur
+
+`POST /api/outbox` attend un `Follow` signé dont `object` est l'identifiant
+canonique de l'acteur. La PWA accepte un handle (`@user@domaine`), une URL
+profil (`https://instance/@user`) ou une URL d'acteur ; elle appelle d'abord
+`GET /api/resolve` qui utilise WebFinger puis le document ActivityPub signé.
+Le relais résout aussi les anciennes entrées `following` non canoniques avant
+de lire leur outbox.
+
+### 7.2 Appairage multi-appareil
 
 Le premier appareil génère un code de 80 bits (16 caractères base32, affiché
 par groupes de 4) et calcule `codeId = SHA-256(code)`. Il chiffre la session

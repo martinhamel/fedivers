@@ -82,6 +82,17 @@ enum Command {
         #[arg(long)]
         key: PathBuf,
     },
+    /// Résout un handle ou une URL vers l'acteur canonique.
+    Resolve {
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        target: String,
+    },
     /// Affiche le document d'acteur.
     Actor {
         #[arg(long)]
@@ -121,6 +132,12 @@ async fn main() -> Result<()> {
             target,
         } => move_actor(relay, actor, key, target).await,
         Command::Inbox { relay, actor, key } => inbox(relay, actor, key).await,
+        Command::Resolve {
+            relay,
+            actor,
+            key,
+            target,
+        } => resolve(relay, actor, key, target).await,
         Command::Actor { relay, username } => show_actor(relay, username).await,
     }
 }
@@ -239,12 +256,7 @@ async fn follow(relay: String, actor: String, key_path: PathBuf, target: String)
     Ok(())
 }
 
-async fn move_actor(
-    relay: String,
-    actor: String,
-    key_path: PathBuf,
-    target: String,
-) -> Result<()> {
+async fn move_actor(relay: String, actor: String, key_path: PathBuf, target: String) -> Result<()> {
     let relay = normalize(&relay);
     let key = load_or_create_key(&key_path)?;
     let base = origin(&actor)?;
@@ -309,6 +321,48 @@ async fn inbox(relay: String, actor: String, key_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
+async fn resolve(relay: String, actor: String, key_path: PathBuf, target: String) -> Result<()> {
+    let relay = normalize(&relay);
+    let key = load_or_create_key(&key_path)?;
+
+    let challenge = post_json(
+        &format!("{relay}/api/auth/challenge"),
+        &json!({ "actor": &actor }),
+    )
+    .await?;
+    let nonce = challenge["nonce"]
+        .as_str()
+        .ok_or_else(|| anyhow!("challenge sans nonce"))?
+        .to_string();
+    let message = format!("fedivers-auth:{actor}:{nonce}");
+    let signature = STANDARD.encode(key.sign(message.as_bytes()).to_bytes());
+    let session = post_json(
+        &format!("{relay}/api/auth/session"),
+        &json!({ "actor": &actor, "nonce": nonce, "signature": signature }),
+    )
+    .await?;
+    let token = session["token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("session sans jeton"))?;
+
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("target", &target)
+        .finish();
+    let response = http_client()?
+        .get(format!("{relay}/api/resolve?{query}"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        bail!("HTTP {status}: {text}");
+    }
+    let value: Value = serde_json::from_str(&text).context("réponse JSON invalide")?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
 async fn show_actor(relay: String, username: String) -> Result<()> {
     let relay = normalize(&relay);
     let response = http_client()?
@@ -337,8 +391,8 @@ fn origin(actor: &str) -> Result<String> {
 
 fn load_or_create_key(path: &Path) -> Result<IdentityKey> {
     if path.exists() {
-        let value = fs::read_to_string(path)
-            .with_context(|| format!("lecture de {}", path.display()))?;
+        let value =
+            fs::read_to_string(path).with_context(|| format!("lecture de {}", path.display()))?;
         IdentityKey::from_base64(&value)
     } else {
         let key = IdentityKey::generate();

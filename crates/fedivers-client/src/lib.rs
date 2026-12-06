@@ -219,6 +219,22 @@ impl Client {
         serde_json::from_str(&text).context("réponse d'appairage invalide")
     }
 
+    /// Résout un handle, une URL profil ou une URL d'acteur vers l'identifiant
+    /// canonique ActivityPub.
+    pub async fn resolve(&mut self, target: &str) -> Result<String> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("target", target)
+            .finish();
+        let value = self
+            .get_json(&format!("/api/resolve?{query}"), self.token.as_deref())
+            .await?;
+        value["actor"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("résolution sans acteur"))
+    }
+
     pub async fn timeline(&mut self) -> Result<Vec<Value>> {
         self.ensure_token().await?;
         let value = self
@@ -361,6 +377,19 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         base
+    }
+
+    #[tokio::test]
+    async fn resolves_canonical_actor() {
+        let relay = spawn_relay().await;
+        let identity = IdentityKey::generate();
+        let mut client = Client::register_async(&relay, "alice", identity)
+            .await
+            .unwrap();
+
+        let actor = format!("{relay}/users/alice");
+        let resolved = client.resolve(&actor).await.unwrap();
+        assert_eq!(resolved, actor);
     }
 
     #[tokio::test]

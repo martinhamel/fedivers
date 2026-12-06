@@ -114,6 +114,8 @@ curl -sSI https://fedivers.veloinfo.quebec/app/pkg/fedivers_web_bg.wasm | head -
 
 PWA : <https://fedivers.veloinfo.quebec/app/>. L’onglet « J’ai déjà une
 identité » permet d’importer une clé existante (celle d’Alice par exemple).
+Le champ « Suivre un acteur » accepte un handle (`@user@instance`) ou une URL
+de profil ; le relais résout l’acteur canonique avant d’envoyer le `Follow`.
 La clé est conservée dans IndexedDB sans phrase secrète (modèle Delta Chat) ;
 le bouton « Exporter la clé » produit une sauvegarde. « Ajouter un appareil »
 génère un code éphémère (10 min, usage unique) à saisir sur le second client.
