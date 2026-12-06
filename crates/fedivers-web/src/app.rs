@@ -154,6 +154,9 @@ async fn session_save(session: &Session) -> Result<()> {
         .await
         .map_err(db_error)?;
     tx.done().await.map_err(db_error)?;
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(LEGACY_KEY);
+    }
     Ok(())
 }
 
@@ -266,13 +269,17 @@ fn App() -> impl IntoView {
                 Ok(Some(found)) => {
                     session.set(Some(found));
                     screen.set(Screen::Unlocked);
+                    return;
                 }
-                Ok(None) => screen.set(Screen::Setup),
+                Ok(None) => {}
                 Err(error) => {
                     set_status.set(format!("Stockage local indisponible : {error}"));
                     screen.set(Screen::Setup);
+                    return;
                 }
             }
+
+            screen.set(Screen::Setup);
         });
     });
 
@@ -306,7 +313,14 @@ fn App() -> impl IntoView {
                     session.set(Some(stored));
                     screen.set(Screen::Unlocked);
                 }
-                Err(error) => set_status.set(format!("Erreur : {error}")),
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("409") {
+                        set_status.set("Ce nom d’utilisateur existe déjà. Si c’est ton compte, utilise « J’ai déjà une identité » ou un code d’appairage ; sinon choisis un autre nom.".to_string());
+                    } else {
+                        set_status.set(format!("Erreur : {message}"));
+                    }
+                }
             }
         });
     };
