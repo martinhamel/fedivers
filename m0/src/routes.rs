@@ -1,4 +1,8 @@
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Bytes,
@@ -15,10 +19,8 @@ use serde_json::{json, Value};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
-    federation,
-    keys,
-    proof,
-    store::{ActivityRecord, AppState, Follower, RemoteActor, Session},
+    federation, keys, proof,
+    store::{ActivityRecord, AppState, CachedTimeline, Follower, RemoteActor, Session},
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -40,6 +42,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/auth/session", post(auth_session))
         .route("/api/inbox", get(api_inbox))
         .route("/api/outbox", get(api_outbox).post(api_create))
+        .route("/api/timeline", get(api_timeline))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -404,21 +407,16 @@ async fn receive_request(
         .map(|value| value.as_str())
         .unwrap_or("/");
 
-    let verified = match federation::verify_inbound(
-        &state,
-        method.as_str(),
-        path_and_query,
-        &headers,
-        &body,
-    )
-    .await
-    {
-        Ok(verified) => verified,
-        Err(error) => {
-            tracing::warn!(error = %error, "signature HTTP entrante refusée");
-            return Err(AppError::unauthorized(error));
-        }
-    };
+    let verified =
+        match federation::verify_inbound(&state, method.as_str(), path_and_query, &headers, &body)
+            .await
+        {
+            Ok(verified) => verified,
+            Err(error) => {
+                tracing::warn!(error = %error, "signature HTTP entrante refusée");
+                return Err(AppError::unauthorized(error));
+            }
+        };
 
     let activity: Value = serde_json::from_slice(&body)?;
     receive_activity(&state, local_name.as_deref(), activity, &verified.actor).await?;
@@ -522,10 +520,14 @@ async fn receive_undo(
                     // N'enlever l'abonné que si l'Undo concerne le Follow courant :
                     // un Undo d'une ancienne demande peut arriver après un nouveau
                     // Follow et ne doit pas le supprimer.
-                    let should_remove = match (inner["id"].as_str(), local.followers.get(remote.id.as_str())) {
-                        (Some(undo_id), Some(follower)) => {
-                            follower.follow_id.as_deref().map_or(true, |current| current == undo_id)
-                        }
+                    let should_remove = match (
+                        inner["id"].as_str(),
+                        local.followers.get(remote.id.as_str()),
+                    ) {
+                        (Some(undo_id), Some(follower)) => follower
+                            .follow_id
+                            .as_deref()
+                            .map_or(true, |current| current == undo_id),
                         _ => true,
                     };
                     if should_remove {
@@ -564,7 +566,10 @@ async fn queue_for_locals(
     }
     for address in addressed {
         if let Some(actor) = state.actor_by_id(&address).await {
-            if !recipients.iter().any(|candidate| Arc::ptr_eq(candidate, &actor)) {
+            if !recipients
+                .iter()
+                .any(|candidate| Arc::ptr_eq(candidate, &actor))
+            {
                 recipients.push(actor);
             }
         }
@@ -575,7 +580,11 @@ async fn queue_for_locals(
     if is_public(activity) {
         for candidate in state.all_actors().await {
             let follows_author = candidate.lock().await.following.contains(remote_id);
-            if follows_author && !recipients.iter().any(|actor| Arc::ptr_eq(actor, &candidate)) {
+            if follows_author
+                && !recipients
+                    .iter()
+                    .any(|actor| Arc::ptr_eq(actor, &candidate))
+            {
                 recipients.push(candidate);
             }
         }
@@ -631,10 +640,7 @@ fn is_public(activity: &Value) -> bool {
 // Comptes et authentification client
 // ---------------------------------------------------------------------------
 
-async fn register(
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> ApiResult<Response> {
+async fn register(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Response> {
     let request: Value = serde_json::from_slice(&body)?;
 
     let username = request["username"]
@@ -656,15 +662,13 @@ async fn register(
         })
         .unwrap_or_default();
 
-    crate::store::validate_username(&username)
-        .map_err(|error| AppError::bad(error.to_string()))?;
+    crate::store::validate_username(&username).map_err(|error| AppError::bad(error.to_string()))?;
 
     let actor_id = format!("{}/users/{username}", state.config.base_url);
     let key_id = format!("{actor_id}#identity");
-    let verified = proof::verify_document(&request, |method| {
-        (method == key_id).then_some(identity)
-    })
-    .map_err(|error| AppError::bad(format!("preuve invalide : {error}")))?;
+    let verified =
+        proof::verify_document(&request, |method| (method == key_id).then_some(identity))
+            .map_err(|error| AppError::bad(format!("preuve invalide : {error}")))?;
     if verified.proof_purpose != "assertionMethod" {
         return Err(AppError::bad("proofPurpose inattendu"));
     }
@@ -844,10 +848,117 @@ fn feed_response(
     Ok(Json(json!({ "items": items, "next": next })))
 }
 
-async fn api_create(
+async fn api_timeline(
     State(state): State<Arc<AppState>>,
-    body: Bytes,
+    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let handle = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    let (local_id, following, mut items) = {
+        let actor = handle.lock().await;
+        (
+            actor.id.clone(),
+            actor.following.iter().cloned().collect::<Vec<_>>(),
+            actor
+                .outbox
+                .iter()
+                .map(|record| record.activity.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let cached = {
+        let timelines = state.timelines.read().await;
+        timelines
+            .get(&local_id)
+            .filter(|cached| cached.at.elapsed() < Duration::from_secs(60))
+            .map(|cached| cached.items.clone())
+    };
+
+    let remote = match cached {
+        Some(items) => items,
+        None => {
+            let targets: Vec<String> = following
+                .iter()
+                .filter(|target| *target != &local_id)
+                .take(24)
+                .cloned()
+                .collect();
+
+            // Les outbox distantes sont indépendantes : on les récupère en
+            // parallèle, avec une borne globale pour ne pas bloquer la PWA.
+            let mut tasks = tokio::task::JoinSet::new();
+            for target in targets {
+                let state = state.clone();
+                tasks.spawn(async move {
+                    let result = federation::fetch_outbox(&state, &target).await;
+                    (target, result)
+                });
+            }
+
+            let mut remote = Vec::new();
+            let collected = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(result) = tasks.join_next().await {
+                    match result {
+                        Ok((target, Ok(mut fetched))) => remote.append(&mut fetched),
+                        Ok((target, Err(error))) => {
+                            tracing::warn!(%target, %error, "timeline : outbox distante illisible");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "timeline : tâche de récupération interrompue");
+                        }
+                    }
+                }
+            })
+            .await;
+            if collected.is_err() {
+                tasks.abort_all();
+                tracing::warn!("timeline : délai de récupération dépassé");
+            }
+
+            state.timelines.write().await.insert(
+                local_id.clone(),
+                CachedTimeline {
+                    at: Instant::now(),
+                    items: remote.clone(),
+                },
+            );
+            remote
+        }
+    };
+    items.extend(remote);
+
+    // Une activité peut apparaître dans l'outbox locale et chez un abonné.
+    let mut seen = HashSet::new();
+    items.retain(|item| {
+        item.get("id")
+            .and_then(Value::as_str)
+            .map(|id| seen.insert(id.to_string()))
+            .unwrap_or(true)
+    });
+    items.sort_by(|left, right| published_key(right).cmp(published_key(left)));
+    items.truncate(60);
+
+    Ok(Json(json!({ "items": items })))
+}
+
+fn published_key(activity: &Value) -> &str {
+    activity
+        .get("published")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            activity
+                .pointer("/object/published")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+}
+
+async fn api_create(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Json<Value>> {
     let activity: Value = serde_json::from_slice(&body)?;
 
     let actor_id = activity["actor"]
@@ -862,9 +973,10 @@ async fn api_create(
     let mut actor = actor_handle.lock().await;
     let identity_key_id = actor.identity_key_id();
     let identity = actor.identity;
-    let verified =
-        proof::verify_document(&activity, |method| (method == identity_key_id).then_some(identity))
-            .map_err(|error| AppError::bad(format!("preuve invalide : {error}")))?;
+    let verified = proof::verify_document(&activity, |method| {
+        (method == identity_key_id).then_some(identity)
+    })
+    .map_err(|error| AppError::bad(format!("preuve invalide : {error}")))?;
     if verified.proof_purpose != "assertionMethod" {
         return Err(AppError::bad("proofPurpose inattendu"));
     }
@@ -943,6 +1055,7 @@ async fn api_create(
     let local_id = actor.id.clone();
     let followers: Vec<Follower> = actor.followers.values().cloned().collect();
     drop(actor);
+    state.timelines.write().await.remove(&local_id);
 
     let targets = delivery_targets(&state, &local_id, &followers, &activity).await;
 

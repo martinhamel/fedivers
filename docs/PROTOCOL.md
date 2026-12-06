@@ -220,6 +220,7 @@ FEP-8b32 valide. Un jeton volé permet de lire la file, pas de publier.
 | `POST /api/outbox` | publier une activité signée |
 | `GET /api/inbox?since=…` | activités reçues (file non destructive, TTL) |
 | `GET /api/outbox?since=…` | activités émises |
+| `GET /api/timeline` | timeline d'accueil : outbox locale + première page des outbox suivies (cache 60 s) |
 | `GET /api/instance` | politique, rétention, quotas, difficulté PoW |
 | `POST /api/media` | téléverser un blob (M2) |
 | `GET /api/events` | WebSocket/SSE (M2) |
@@ -230,7 +231,9 @@ l'omet (outil de test).
 
 ## 8. Relais
 
-- **Stockage** : SQLite en WAL (M2), un seul binaire. Le relais M0 est en mémoire.
+- **Stockage** : SQLite en WAL, un seul binaire. Acteurs, abonnés, abonnements
+  et activités sont persistés ; les timelines distantes sont un cache mémoire
+  de 60 s.
 - **Rétention** : objets et files 30 jours par défaut ; médias 30 jours ;
   compte inactif supprimé après 90 jours avec préavis.
 - **Quotas** : 50 Mo par acteur (v1), taille d'objet 1 Mo, corps HTTP 2 Mo.

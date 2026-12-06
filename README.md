@@ -29,7 +29,7 @@ Le M0 n'est **pas** le relais de production. Voir `docs/interop-report.md`
 pour les résultats et les écarts.
 
 PWA déployée : <https://fedivers.veloinfo.quebec/app/> — onboarding,
-import d'une clé existante, publication et timeline de l'outbox.
+import d'une clé existante, publication, abonnements et timeline d'accueil.
 Build : `./scripts/build-web.sh`.
 
 La clé d'identité est chiffrée dans **IndexedDB** par une phrase secrète

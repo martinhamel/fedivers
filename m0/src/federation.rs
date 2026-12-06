@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::http::HeaderMap;
@@ -12,8 +16,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{
-    httpsig,
-    keys,
+    httpsig, keys,
     store::{AppState, CachedRemote, PublicKey, RemoteActor},
 };
 
@@ -35,43 +38,11 @@ pub async fn fetch_remote_actor(state: &AppState, actor_id: &str) -> Result<Remo
         }
     }
 
-    let url = Url::parse(actor_id).with_context(|| format!("URL d'acteur invalide : {actor_id}"))?;
-    check_url(state, &url).await?;
-
-    let mut request = state
-        .http
-        .get(url.clone())
-        .header(reqwest::header::ACCEPT, "application/activity+json");
-
-    // Mastodon.social (authorized fetch) exige une signature HTTP même pour
-    // les GET d'acteurs. On signe avec la clé de transport d'un acteur local.
-    if let Some((signer_id, transport)) = local_signer(state).await {
-        let headers = httpsig::sign_get_request(
-            &transport,
-            &format!("{signer_id}#main-key"),
-            &url,
-            &httpsig::http_date_now(),
-        )?;
-        request = request.headers(headers);
-    }
-
-    let response = request
-        .send()
+    let url =
+        Url::parse(actor_id).with_context(|| format!("URL d'acteur invalide : {actor_id}"))?;
+    let bytes = signed_get(state, &url, "application/activity+json")
         .await
-        .context("récupération de l'acteur distant")?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(300).collect();
-        bail!("acteur distant {actor_id} : HTTP {status} — {snippet}");
-    }
-
-    let bytes = response.bytes().await.context("lecture de l'acteur distant")?;
-    if bytes.len() > 1_048_576 {
-        bail!("acteur distant : réponse trop volumineuse");
-    }
-
+        .with_context(|| format!("acteur distant {actor_id}"))?;
     let value: Value = serde_json::from_slice(&bytes).context("acteur distant : JSON invalide")?;
     let remote = parse_remote_actor(&value)?;
 
@@ -93,6 +64,85 @@ pub async fn fetch_remote_actor(state: &AppState, actor_id: &str) -> Result<Remo
     Ok(remote)
 }
 
+/// GET signé (l'acteur distant peut exiger une signature HTTP), borné en taille.
+async fn signed_get(state: &AppState, url: &Url, accept: &str) -> Result<Vec<u8>> {
+    check_url(state, url).await?;
+
+    let mut request = state
+        .http
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT, accept);
+
+    // Mastodon.social (authorized fetch) exige une signature HTTP même pour
+    // les GET publics. On signe avec la clé de transport d'un acteur local.
+    if let Some((signer_id, transport)) = local_signer(state).await {
+        let headers = httpsig::sign_get_request(
+            &transport,
+            &format!("{signer_id}#main-key"),
+            url,
+            &httpsig::http_date_now(),
+        )?;
+        request = request.headers(headers);
+    }
+
+    let response = request.send().await.with_context(|| format!("GET {url}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        bail!("HTTP {status} — {snippet}");
+    }
+
+    let bytes = response.bytes().await.context("lecture de la réponse")?;
+    if bytes.len() > 1_048_576 {
+        bail!("réponse trop volumineuse");
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Première page de l'outbox d'un acteur (local ou distant), limitée à 20 items.
+pub async fn fetch_outbox(state: &AppState, actor_id: &str) -> Result<Vec<Value>> {
+    if let Some(handle) = state.actor_by_id(actor_id).await {
+        let actor = handle.lock().await;
+        return Ok(actor
+            .outbox
+            .iter()
+            .rev()
+            .take(20)
+            .map(|record| record.activity.clone())
+            .collect());
+    }
+
+    let url = Url::parse(&format!("{}/outbox", actor_id.trim_end_matches('/')))
+        .with_context(|| format!("URL d'outbox invalide : {actor_id}"))?;
+    let bytes = signed_get(state, &url, "application/activity+json").await?;
+    let mut value: Value = serde_json::from_slice(&bytes).context("outbox : JSON invalide")?;
+
+    let mut items = value["orderedItems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    // Mastodon renvoie `first` comme URL de page, pas la page elle-même.
+    if items.is_empty() {
+        if let Some(first) = value["first"].as_str() {
+            let first = Url::parse(first).context("URL de première page invalide")?;
+            let page: Value = serde_json::from_slice(
+                &signed_get(state, &first, "application/activity+json").await?,
+            )
+            .context("page d'outbox : JSON invalide")?;
+            value = page;
+            items = value["orderedItems"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
+
+    items.truncate(20);
+    Ok(items)
+}
+
 pub fn parse_remote_actor(value: &Value) -> Result<RemoteActor> {
     let id = value["id"]
         .as_str()
@@ -109,7 +159,11 @@ pub fn parse_remote_actor(value: &Value) -> Result<RemoteActor> {
 
     let mut public_key = None;
     if let Some(key) = value.get("publicKey") {
-        let key_id = key.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let key_id = key
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if let Some(pem) = key.get("publicKeyPem").and_then(Value::as_str) {
             match keys::transport_from_public_pem(pem) {
                 Ok(parsed) => {
@@ -235,13 +289,7 @@ pub async fn verify_inbound(
         .or(remote.public_key.as_ref())
         .ok_or_else(|| anyhow!("acteur distant sans clé publique"))?;
 
-    httpsig::verify_request(
-        &public_key.key,
-        method,
-        path_and_query,
-        headers,
-        &signature,
-    )?;
+    httpsig::verify_request(&public_key.key, method, path_and_query, headers, &signature)?;
 
     let fingerprint = {
         let mut hasher = Sha256::new();
@@ -310,8 +358,9 @@ pub async fn deliver(
                 if status.is_success() {
                     return Ok(status);
                 }
-                let retryable =
-                    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT;
+                let retryable = status.is_server_error()
+                    || status == StatusCode::TOO_MANY_REQUESTS
+                    || status == StatusCode::REQUEST_TIMEOUT;
                 if !retryable {
                     return Ok(status);
                 }

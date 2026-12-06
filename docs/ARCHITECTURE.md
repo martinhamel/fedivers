@@ -108,20 +108,22 @@ cargo check -p fedivers-core --no-default-features --target wasm32-unknown-unkno
 
 ### `crates/fedivers-client/` et `crates/fedivers-web/`
 
-- `fedivers-client` : `Client::register_async`, `post`, `follow`, `outbox`,
-  `inbox`, auth challenge/session, signatures FEP-8b32. Compile en natif et en
-  WASM (`reqwest`/fetch).
+- `fedivers-client` : `Client::register_async`, `post`, `follow`, `timeline`,
+  `outbox`, `inbox`, auth challenge/session, signatures FEP-8b32. Compile en
+  natif et en WASM (`reqwest`/fetch).
 - `fedivers-crypto` : `seal`/`open` (Argon2id 32 MiB × 3, XChaCha20-Poly1305),
   sel et nonce aléatoires, effacement du key material (`zeroize`).
 - `fedivers-web` : PWA Leptos CSR. Onboarding, import d'une clé existante,
-  coffre chiffré IndexedDB, écran de déverrouillage, composition, timeline de
-  l'outbox, manifest + service worker.
+  coffre chiffré IndexedDB, écran de déverrouillage, composition, abonnements,
+  timeline d'accueil (posts locaux + outbox des comptes suivis), manifest +
+  service worker.
 - `web-dist/` : `index.html`, manifest, `sw.template.js`, icônes et `pkg/`
   généré par `wasm-pack` (ignoré par git). `build-web.sh` génère `sw.js` avec
   une version de cache dérivée du wasm.
 
 Limites de la PWA : coffre local à un navigateur (pas de synchronisation
-multi-appareil), timeline limitée à l'outbox local, pas de médias/DM.
+multi-appareil), timeline limitée à la première page de chaque outbox suivie
+(cache relais 60 s), pas encore de désabonnement, de médias ni de DM.
 
 ### `m0/`
 

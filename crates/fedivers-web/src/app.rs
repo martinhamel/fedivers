@@ -142,6 +142,19 @@ fn open_session(password: &str, vault: &Vault) -> Result<Session> {
     Ok(serde_json::from_slice(&*plaintext)?)
 }
 
+fn html_to_text(html: &str) -> String {
+    let Ok(parser) = web_sys::DomParser::new() else {
+        return html.to_string();
+    };
+    match parser.parse_from_string(html, web_sys::SupportedType::TextHtml) {
+        Ok(document) => document
+            .body()
+            .and_then(|body| body.text_content())
+            .unwrap_or_else(|| html.to_string()),
+        Err(_) => html.to_string(),
+    }
+}
+
 fn refresh(
     session: Option<Session>,
     set_items: WriteSignal<Vec<Value>>,
@@ -155,7 +168,7 @@ fn refresh(
     spawn_local(async move {
         let result = async {
             let mut client = Client::from_stored(&session.relay, &session.actor, &session.key)?;
-            client.outbox().await
+            client.timeline().await
         }
         .await;
         match result {
@@ -182,6 +195,7 @@ fn App() -> impl IntoView {
     let (status, set_status) = signal(String::new());
     let (items, set_items) = signal(Vec::<Value>::new());
     let (import_actor, set_import_actor) = signal(String::new());
+    let (follow_target, set_follow_target) = signal(String::new());
     let (import_key, set_import_key) = signal(String::new());
 
     Effect::new(move |_| {
@@ -281,7 +295,7 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             let result = async {
                 let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
-                client.outbox().await
+                client.timeline().await
             }
             .await;
             match result {
@@ -372,6 +386,34 @@ fn App() -> impl IntoView {
                 Ok(client) => match client.post(&text).await {
                     Ok(_) => {
                         set_content.set(String::new());
+                        refresh(Some(stored), set_items, set_status);
+                    }
+                    Err(error) => set_status.set(format!("Erreur : {error}")),
+                },
+                Err(error) => set_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+
+    let on_follow = move |_| {
+        let Some(stored) = session.get() else {
+            return;
+        };
+        let target = follow_target.get().trim().to_string();
+        if target.is_empty() {
+            set_status.set("Indique l’acteur à suivre (https://…/users/…).".to_string());
+            return;
+        }
+        set_status.set("Envoi de la demande…".to_string());
+        spawn_local(async move {
+            match Client::from_stored(&stored.relay, &stored.actor, &stored.key) {
+                Ok(client) => match client.follow(&target).await {
+                    Ok(_) => {
+                        set_follow_target.set(String::new());
+                        set_status.set(
+                            "Demande envoyée. La timeline inclura ses posts après acceptation."
+                                .to_string(),
+                        );
                         refresh(Some(stored), set_items, set_status);
                     }
                     Err(error) => set_status.set(format!("Erreur : {error}")),
@@ -487,6 +529,15 @@ fn App() -> impl IntoView {
                 <p class="status">{move || status.get()}</p>
             </section>
 
+            <section class="card">
+                <label>"Suivre un acteur" <input
+                    placeholder="https://mastodon.social/users/…"
+                    prop:value=move || follow_target.get()
+                    on:input=move |ev| set_follow_target.set(event_target_value(&ev))
+                /></label>
+                <button on:click=on_follow>"Suivre"</button>
+            </section>
+
             <section class="timeline">
                 {move || {
                     items.get().into_iter().filter_map(|item| {
@@ -494,12 +545,28 @@ fn App() -> impl IntoView {
                             return None;
                         }
                         let object = item.get("object")?;
-                        let content = object.get("content").and_then(Value::as_str).unwrap_or("");
+                        let raw = object.get("content").and_then(Value::as_str).unwrap_or("");
+                        let content = html_to_text(raw);
+                        let author = object
+                            .get("attributedTo")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let handle = author.rsplit('/').next().unwrap_or(author).to_string();
+                        let url = object
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or(author)
+                            .to_string();
                         let published = object.get("published").and_then(Value::as_str).unwrap_or("");
                         Some(view! {
                             <article class="post">
-                                <p>{content.to_string()}</p>
-                                <time>{published.to_string()}</time>
+                                <header class="post-head">
+                                    <a class="author" href=url target="_blank" rel="noreferrer">
+                                        {format!("@{handle}")}
+                                    </a>
+                                    <time>{published.to_string()}</time>
+                                </header>
+                                <p>{content}</p>
                             </article>
                         })
                     }).collect_view()
@@ -553,8 +620,11 @@ details { margin-top: 1rem; color: #5d4e3e; }
 summary { cursor: pointer; }
 .hint { color: #7a6a58; font-size: .85rem; margin: -.3rem 0 .8rem; }
 .status { min-height: 1.2rem; color: #8a4b1f; font-size: .9rem; }
-.post p { margin: 0 0 .4rem; white-space: pre-wrap; }
-.post time { color: #8b7b69; font-size: .78rem; }
+.post-head { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem; margin-bottom: .35rem; }
+.author { color: #8a4b1f; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
+.author:hover { text-decoration: underline; }
+.post p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.post time { color: #8b7b69; font-size: .78rem; white-space: nowrap; }
 "#;
 
 #[wasm_bindgen(start)]

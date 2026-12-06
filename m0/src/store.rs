@@ -130,6 +130,12 @@ pub struct CachedRemote {
 }
 
 #[derive(Debug, Clone)]
+pub struct CachedTimeline {
+    pub at: Instant,
+    pub items: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Session {
     pub actor_id: String,
     pub expires: DateTime<Utc>,
@@ -148,6 +154,7 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub actors: RwLock<HashMap<String, Arc<Mutex<Actor>>>>,
     pub remotes: RwLock<HashMap<String, CachedRemote>>,
+    pub timelines: RwLock<HashMap<String, CachedTimeline>>,
     pub sessions: RwLock<HashMap<String, Session>>,
     pub challenges: RwLock<HashMap<String, Challenge>>,
     pub replays: RwLock<HashMap<String, Instant>>,
@@ -187,6 +194,7 @@ impl AppState {
             db,
             actors: RwLock::new(actors),
             remotes: RwLock::new(HashMap::new()),
+            timelines: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             challenges: RwLock::new(HashMap::new()),
             replays: RwLock::new(HashMap::new()),
@@ -290,10 +298,7 @@ impl AppState {
     pub async fn prune(&self) {
         let now = Utc::now();
         self.sessions.write().await.retain(|_, s| s.expires > now);
-        self.challenges
-            .write()
-            .await
-            .retain(|_, c| c.expires > now);
+        self.challenges.write().await.retain(|_, c| c.expires > now);
         self.replays
             .write()
             .await

@@ -171,8 +171,14 @@ impl Client {
 
     pub async fn outbox(&mut self) -> Result<Vec<Value>> {
         self.ensure_token().await?;
+        let value = self.get_json("/api/outbox", self.token.as_deref()).await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn timeline(&mut self) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
         let value = self
-            .get_json("/api/outbox", self.token.as_deref())
+            .get_json("/api/timeline", self.token.as_deref())
             .await?;
         Ok(value["items"].as_array().cloned().unwrap_or_default())
     }
@@ -234,7 +240,10 @@ impl Client {
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await.with_context(|| format!("GET {path}"))?;
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
@@ -279,9 +288,7 @@ impl Client {
 }
 
 fn new_id() -> String {
-    let nanos = chrono::Utc::now()
-        .timestamp_nanos_opt()
-        .unwrap_or_default();
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let random: u64 = rand::random();
     format!("{nanos:x}{random:016x}")
 }

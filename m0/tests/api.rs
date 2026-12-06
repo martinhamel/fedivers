@@ -12,8 +12,7 @@ use fedivers_m0::{
     config::Config,
     httpsig,
     keys::{self, IdentityKey},
-    proof,
-    routes,
+    proof, routes,
     store::{AppState, Follower},
 };
 use http_body_util::BodyExt;
@@ -106,7 +105,12 @@ async fn webfinger_and_actor_document() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        response.headers().get("content-type").unwrap().to_str().unwrap(),
+        response
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "application/activity+json"
     );
     let value = body_json(response).await;
@@ -205,8 +209,7 @@ async fn register_publish_and_read_inbox() {
                 .uri("/api/auth/session")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "actor": ACTOR, "nonce": nonce, "signature": signature })
-                        .to_string(),
+                    json!({ "actor": ACTOR, "nonce": nonce, "signature": signature }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -216,6 +219,7 @@ async fn register_publish_and_read_inbox() {
     let token = session["token"].as_str().unwrap();
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/outbox")
@@ -229,6 +233,34 @@ async fn register_publish_and_read_inbox() {
     let feed = body_json(response).await;
     assert_eq!(feed["items"].as_array().unwrap().len(), 1);
     assert_eq!(feed["items"][0]["type"], "Create");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/timeline")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let timeline = body_json(response).await;
+    assert_eq!(timeline["items"].as_array().unwrap().len(), 1);
+    assert_eq!(timeline["items"][0]["type"], "Create");
+    assert_eq!(timeline["items"][0]["object"]["content"], "Bonjour");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/timeline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

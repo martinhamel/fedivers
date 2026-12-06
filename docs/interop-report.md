@@ -26,6 +26,7 @@ Statut : **à remplir** après exécution du M0.
 | Persistance | ✅ `docker restart` : acteur 200, `followers: 1`, outbox conservée, même clé |
 | PWA Leptos/WASM | ✅ import d’Alice, timeline, publication → Mastodon `117741237128840085` |
 | Coffre PWA | ✅ création/import, rechargement verrouillé, mauvaise phrase rejetée, déverrouillage, suppression ; clé absente du `localStorage` |
+| Timeline d’accueil | ✅ `alice` suit `@MartinNHamel@mastodon.social`, outbox distante récupérée et posts affichés dans la PWA |
 
 Deux problèmes réels ont été corrigés pendant ce déploiement :
 
