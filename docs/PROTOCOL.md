@@ -193,6 +193,10 @@ terme `proof` soit défini en JSON-LD ; l'acteur, lui, garde
 | `Move` | oui | stockée, migration manuelle en v1 |
 | `EncryptedMessage` | M5 | M5 |
 
+Le champ `content` d'une `Note` est du HTML ActivityStreams. La PWA accepte
+du Markdown à la saisie et le convertit en HTML avant signature ; les
+clients qui recoivent la note n'ont donc rien à convertir.
+
 Adressage public : `to` contient
 `https://www.w3.org/ns/activitystreams#Public`, `cc` la collection
 `followers`. Une réponse porte `inReplyTo` et reprend les destinataires du
@@ -222,14 +226,28 @@ FEP-8b32 valide. Un jeton volé permet de lire la file, pas de publier.
 | `GET /api/inbox?since=…` | activités reçues (file non destructive, TTL) |
 | `GET /api/outbox?since=…` | activités émises |
 | `GET /api/timeline` | timeline d'accueil : outbox locale + première page des outbox suivies (cache 60 s) |
+| `GET /api/thread?id=…` | fil complet d'un objet : ancêtres + objet + réponses |
+| `GET /api/search?q=…` | recherche un compte par handle/URL ou nom local |
+| `GET /api/profile?actor=…` | profil normalisé d'un acteur (nom, bio, avatar, bannière) |
 | `GET /api/resolve?target=…` | résout un handle, une URL profil ou une URL d'acteur vers l'acteur canonique |
+| `POST /api/media` | téléverse un avatar/bannière (10 Mo, PNG/JPEG/GIF/WebP) |
+| `GET /media/{id}` | sert un média téléversé |
 | `POST /api/pair/offer` | déposer un blob d'identité chiffré pour un autre appareil (jeton requis) |
 | `GET /api/pair/{codeId}` | récupérer l'offre une seule fois (valable 10 min) |
 | `GET /api/instance` | politique, rétention, quotas, difficulté PoW |
 | `POST /api/media` | téléverser un blob (M2) |
 | `GET /api/events` | WebSocket/SSE (M2) |
 
-### 7.1 Suivi et résolution d'acteur
+### 7.1 Profil et médias
+
+Le profil est mis à jour par une activité `Update` signée dont l'objet `Person`
+a le même `id` que l'acteur. Le relais n'accepte que `name`, `summary`, `icon`
+et `image` ; l'activité est stockée et livrée aux abonnés. Les médias sont
+stockés dans `/data/media`, servis par `GET /media/{id}` avec un type déduit
+des octets. Les URLs d'avatar et de bannière sont incluses dans le document
+acteur (`icon`, `image`).
+
+### 7.2 Suivi et résolution d'acteur
 
 `POST /api/outbox` attend un `Follow` signé dont `object` est l'identifiant
 canonique de l'acteur. La PWA accepte un handle (`@user@domaine`), une URL
@@ -238,7 +256,7 @@ profil (`https://instance/@user`) ou une URL d'acteur ; elle appelle d'abord
 Le relais résout aussi les anciennes entrées `following` non canoniques avant
 de lire leur outbox.
 
-### 7.2 Appairage multi-appareil
+### 7.3 Appairage multi-appareil
 
 Le premier appareil génère un code de 80 bits (16 caractères base32, affiché
 par groupes de 4) et calcule `codeId = SHA-256(code)`. Il chiffre la session
@@ -264,7 +282,7 @@ l'omet (outil de test).
   de 60 s.
 - **Rétention** : objets et files 30 jours par défaut ; médias 30 jours ;
   compte inactif supprimé après 90 jours avec préavis.
-- **Quotas** : 50 Mo par acteur (v1), taille d'objet 1 Mo, corps HTTP 2 Mo.
+- **Quotas** : 50 Mo par acteur (v1), taille d'objet 1 Mo, corps HTTP 2 Mo (médias de profil 10 Mo).
 - **Purge** : tâche périodique, supprime objets expirés, médias orphelins,
   sessions et nonces expirés, entrées de rejeu.
 - **Logs** : aucun IP, aucune URL d'inbox distante, aucun identifiant de

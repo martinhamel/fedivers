@@ -1,11 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -44,9 +44,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/outbox", get(api_outbox).post(api_create))
         .route("/api/timeline", get(api_timeline))
         .route("/api/resolve", get(api_resolve))
+        .route("/api/thread", get(api_thread))
+        .route("/api/search", get(api_search))
+        .route("/api/media", post(api_media))
+        .route("/api/profile", get(api_profile))
+        .route("/media/{id}", get(media_document))
         .route("/api/pair/offer", post(api_pair_offer))
         .route("/api/pair/{id}", get(api_pair_get))
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -952,6 +957,40 @@ async fn api_timeline(
     items.sort_by(|left, right| published_key(right).cmp(published_key(left)));
     items.truncate(60);
 
+    // Enrichit les posts distants avec l'avatar de leur auteur. Les acteurs
+    // locaux gardent le fallback initial côté PWA.
+    let mut actors: HashMap<String, Value> = HashMap::new();
+    for item in &mut items {
+        let author = item
+            .pointer("/object/attributedTo")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("actor").and_then(Value::as_str))
+            .map(str::to_string);
+        let Some(author) = author else {
+            continue;
+        };
+        if !actors.contains_key(&author) {
+            if let Some(local) = state.actor_by_id(&author).await {
+                let local = local.lock().await;
+                actors.insert(
+                    author.clone(),
+                    json!({
+                        "name": local.display_name.clone().unwrap_or_else(|| local.username.clone()),
+                        "icon": local.avatar_url,
+                    }),
+                );
+            } else if let Ok(remote) = federation::resolve_actor(&state, &author).await {
+                actors.insert(
+                    author.clone(),
+                    json!({ "name": remote.name, "icon": remote.icon }),
+                );
+            }
+        }
+        if let Some(meta) = actors.get(&author) {
+            item["_actor"] = meta.clone();
+        }
+    }
+
     Ok(Json(json!({ "items": items })))
 }
 
@@ -965,6 +1004,150 @@ fn published_key(activity: &Value) -> &str {
                 .and_then(Value::as_str)
         })
         .unwrap_or("")
+}
+
+#[derive(Deserialize)]
+struct ProfileQuery {
+    actor: String,
+}
+
+/// Profil normalisé d'un acteur local ou distant, pour l'écran de profil PWA.
+async fn api_profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ProfileQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    if query.actor.trim().is_empty() {
+        return Err(AppError::bad("acteur absent"));
+    }
+
+    let remote = federation::resolve_actor(&state, &query.actor)
+        .await
+        .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?;
+
+    Ok(Json(json!({
+        "actor": remote.id,
+        "name": remote.name,
+        "handle": actor_address(&remote.id),
+        "summary": remote.summary,
+        "icon": remote.icon,
+        "image": remote.header,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+fn actor_address(actor_id: &str) -> String {
+    let Ok(url) = url::Url::parse(actor_id) else {
+        return actor_id.to_string();
+    };
+    let user = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or(actor_id);
+    match url.host_str() {
+        Some(host) => format!("@{user}@{host}"),
+        None => format!("@{user}"),
+    }
+}
+
+/// Recherche un compte : handle/URL exact, ou nom d'utilisateur local.
+async fn api_search(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    let q = query.q.trim();
+    if q.is_empty() || q.chars().count() > 200 {
+        return Err(AppError::bad("recherche vide ou trop longue"));
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
+    let looks_like_actor = q.starts_with('@')
+        || q.contains("://")
+        || (q.contains('@') && !q.contains(char::is_whitespace));
+
+    if looks_like_actor {
+        if let Ok(remote) = federation::resolve_actor(&state, q).await {
+            if seen.insert(remote.id.clone()) {
+                items.push(json!({
+                    "actor": remote.id,
+                    "name": remote.name,
+                    "handle": actor_address(&remote.id),
+                    "icon": remote.icon,
+                    "local": false,
+                }));
+            }
+        }
+    }
+
+    let needle = q.trim_start_matches('@').to_lowercase().replace(' ', "_");
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        if !actor.username.to_lowercase().contains(&needle) {
+            continue;
+        }
+        if !seen.insert(actor.id.clone()) {
+            continue;
+        }
+        items.push(json!({
+            "actor": actor.id,
+            "name": actor.display_name.clone().unwrap_or_else(|| actor.username.clone()),
+            "handle": actor_address(&actor.id),
+            "icon": actor.avatar_url.clone(),
+            "local": true,
+        }));
+    }
+
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct ThreadQuery {
+    id: String,
+}
+
+/// Renvoie le fil complet autour d'un objet ActivityPub : ancêtres, objet
+/// demandé et réponses descendantes.
+async fn api_thread(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ThreadQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    if query.id.trim().is_empty() {
+        return Err(AppError::bad("identifiant d'objet absent"));
+    }
+
+    let items = federation::fetch_thread(&state, &query.id)
+        .await
+        .map_err(|error| AppError::bad(format!("fil indisponible : {error}")))?;
+
+    Ok(Json(json!({
+        "items": items,
+        "focus": query.id,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -997,6 +1180,122 @@ async fn api_resolve(
         "actor": remote.id,
         "inbox": remote.preferred_inbox(),
     })))
+}
+
+fn profile_image_url(value: Option<&Value>) -> Option<String> {
+    fn extract(value: &Value) -> Option<String> {
+        match value {
+            Value::String(url) => Some(url.clone()),
+            Value::Array(items) => items.iter().find_map(extract),
+            Value::Object(map) => map
+                .get("url")
+                .and_then(extract)
+                .or_else(|| map.get("href").and_then(Value::as_str).map(str::to_string)),
+            _ => None,
+        }
+    }
+    let raw = extract(value?)?;
+    let url = url::Url::parse(&raw).ok()?;
+    if url.scheme() == "http" || url.scheme() == "https" {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn apply_profile(actor: &mut crate::store::Actor, object: &Value) {
+    actor.display_name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    actor.summary = object
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(|summary| summary.chars().take(5000).collect());
+    actor.avatar_url = profile_image_url(object.get("icon"));
+    actor.header_url = profile_image_url(object.get("image"));
+}
+
+fn image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some(("png", "image/png"));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some(("gif", "image/gif"));
+    }
+    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    None
+}
+
+/// Téléverse un avatar ou une bannière (2 Mo max).
+async fn api_media(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    if body.is_empty() {
+        return Err(AppError::bad("fichier vide"));
+    }
+    if body.len() > 10 * 1024 * 1024 {
+        return Err(AppError::bad("image trop lourde : 10 Mo maximum"));
+    }
+    let (extension, _mime) =
+        image_format(&body).ok_or_else(|| AppError::bad("format d'image non reconnu"))?;
+    let id = format!("{}.{extension}", ulid::Ulid::new());
+    let directory = state.config.data_dir.join("media");
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|error| AppError::internal(format!("dossier média : {error}")))?;
+    tokio::fs::write(directory.join(&id), &body)
+        .await
+        .map_err(|error| AppError::internal(format!("écriture média : {error}")))?;
+
+    Ok(Json(json!({
+        "url": format!("{}/media/{id}", state.config.base_url),
+    })))
+}
+
+async fn media_document(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    if id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(AppError::not_found("média"));
+    }
+    let extension = id.rsplit('.').next().unwrap_or("");
+    let mime = match extension {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return Err(AppError::not_found("média")),
+    };
+    let path = state.config.data_dir.join("media").join(&id);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| AppError::not_found("média"))?;
+    Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(Body::from(bytes))
+        .map_err(|error| AppError::internal(error))
 }
 
 #[derive(Deserialize)]
@@ -1080,6 +1379,9 @@ async fn api_pair_get(
 }
 
 async fn api_create(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Json<Value>> {
+    if body.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad("activité trop volumineuse"));
+    }
     let activity: Value = serde_json::from_slice(&body)?;
 
     let actor_id = activity["actor"]
@@ -1142,6 +1444,16 @@ async fn api_create(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResul
                 actor.moved_to = Some(moved_to.to_string());
                 if let Err(error) = state.db.upsert_actor(&actor) {
                     tracing::warn!(error = %error, "persistance du Move impossible");
+                }
+            }
+        }
+        if target == "Update" {
+            if let Some(object) = activity.get("object").filter(|value| value.is_object()) {
+                if object["id"].as_str() == Some(actor.id.as_str()) {
+                    apply_profile(&mut actor, object);
+                    if let Err(error) = state.db.upsert_actor(&actor) {
+                        tracing::warn!(error = %error, "persistance du profil impossible");
+                    }
                 }
             }
         }

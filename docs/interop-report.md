@@ -28,6 +28,14 @@ Statut : **à remplir** après exécution du M0.
 | Identité locale PWA | ✅ création/import sans phrase secrète, session conservée après rechargement, export, suppression ; clé absente du `localStorage` |
 | Timeline d’accueil | ✅ `alice` suit `@MartinNHamel@mastodon.social`, outbox distante récupérée et posts affichés dans la PWA |
 | Résolution de suivi | ✅ `@MartinNHamel@mastodon.social`, `https://mastodon.social/@MartinNHamel` et `https://mastodon.social/users/MartinNHamel` → même acteur canonique |
+| Recherche de comptes | ✅ recherche locale (`image_test`) et distante (`@MartinNHamel@mastodon.social`) avec avatar/nom |
+| Fils de discussion | ✅ fil local de 3 messages, ancêtres et réponses, indentation par profondeur |
+| Fil en production | ✅ réponse de `@MartinNHamel` avec son parent `@alice`, 2 messages dans la PWA |
+| Page profil | ✅ clic sur une mention → profil `@alice` dans la PWA, URL `?profile=…`, retour navigateur |
+| Ratio des images | ✅ image 800×400 rendue 630×315 (ratio 2:1 conservé) |
+| Profil et médias | ✅ nom, bio Markdown, avatar et bannière téléversés, document acteur `icon`/`image` |
+| Profil multi-appareil | ✅ profil modifié sur le client A, récupéré par le client B au retour sur l’onglet |
+| Markdown | ✅ `**gras**` publié en `<strong>` et rendu dans la PWA |
 | Appairage multi-appareil | ✅ deux navigateurs distincts, même `@alice` via code éphémère ; post du client B visible dans A après rechargement |
 
 Deux problèmes réels ont été corrigés pendant ce déploiement :

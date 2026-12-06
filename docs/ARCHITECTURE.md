@@ -111,14 +111,16 @@ cargo check -p fedivers-core --no-default-features --target wasm32-unknown-unkno
 - `fedivers-crypto` : `seal`/`open` (Argon2id 32 MiB × 3, XChaCha20-Poly1305),
   utilisé pour le blob d'appairage entre appareils.
 - `fedivers-client` : `Client::register_async`, `post`, `resolve`, `follow`,
-  `timeline`, `outbox`, `inbox`, auth challenge/session, signatures FEP-8b32.
-  Compile en natif et en WASM (`reqwest`/fetch).
+  `search`, `thread`, `upload_media`, `update_profile`, `timeline`, `outbox`,
+  `inbox`, auth challenge/session, signatures FEP-8b32. Compile en natif et en
+  WASM (`reqwest`/fetch).
 - `fedivers-web` : PWA Leptos CSR. Onboarding, import d'une clé existante,
   identité locale IndexedDB sans phrase secrète (modèle Delta Chat),
-  appairage d'un second appareil par code éphémère, composition, abonnements
-  par handle ou URL (résolution canonique côté relais), timeline d'accueil
-  (posts locaux + outbox des comptes suivis), export de clé, manifest +
-  service worker.
+  appairage d'un second appareil par code éphémère, recherche de comptes,
+  composition en Markdown, timeline d'accueil (posts locaux + outbox des
+  comptes suivis), fils de discussion, images et avatars, profil éditable
+  (nom, description Markdown, avatar, bannière), synchronisé au retour sur
+  l'onglet et toutes les 60 s, export de clé, manifest + service worker.
 - `web-dist/` : `index.html`, manifest, `sw.template.js`, icônes et `pkg/`
   généré par `wasm-pack` (ignoré par git). `build-web.sh` génère `sw.js` avec
   une version de cache dérivée du wasm.
@@ -188,6 +190,7 @@ crates/
   fedivers-client/   sync, IndexedDB, déduplication (WASM)
   fedivers-relay/    binaire axum + SQLite
   fedivers-web/      PWA Leptos
+  fedivers-crypto/   appairage et sauvegardes chiffrées
   fedivers-cli/      admin : invitations, purge, stats
   fedivers-e2e/      interop Mastodon + tests bout en bout
 deploy/

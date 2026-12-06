@@ -29,8 +29,10 @@ Le M0 n'est **pas** le relais de production. Voir `docs/interop-report.md`
 pour les résultats et les écarts.
 
 PWA déployée : <https://fedivers.veloinfo.quebec/app/> — onboarding,
-import d'une clé existante, publication, abonnements (handle ou URL) et
-timeline d'accueil.
+import d'une clé existante, publication en **Markdown**, abonnements par
+recherche, timeline d'accueil, **fils de discussion**, images/avatars et
+**profil** (nom, description, avatar, image de fond), synchronisé entre
+appareils via le relais.
 Build : `./scripts/build-web.sh`.
 
 La clé d'identité est conservée dans **IndexedDB**, sans phrase secrète,
@@ -39,6 +41,11 @@ l'appareil. Un bouton d'export sauvegarde la clé, et un **code d'appairage à
 usage unique** (valable 10 minutes) permet d'ouvrir la même identité sur un
 autre appareil. Sans sauvegarde, vider les données du site rend le compte
 inaccessible.
+
+Les messages sont saisis en **Markdown** et convertis en HTML avant
+publication (`pulldown-cmark`) ; le HTML distant est assaini (`ammonia`) avant
+affichage. Les avatars et images de fond sont téléversés dans `/data/media`
+(10 Mo max).
 
 ## Démarrage rapide (M0 seul)
 

@@ -118,6 +118,7 @@ impl Client {
         let identity = format!("{}#identity", self.actor);
         let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
+        let html = fedivers_core::markdown::to_html(content);
         let mut note = json!({
             "@context": [
                 "https://www.w3.org/ns/activitystreams",
@@ -126,7 +127,7 @@ impl Client {
             "id": format!("{base}/objects/{}", new_id()),
             "type": "Note",
             "attributedTo": &self.actor,
-            "content": content,
+            "content": html,
             "published": &published,
             "to": [PUBLIC],
             "cc": [format!("{}/followers", self.actor)],
@@ -233,6 +234,105 @@ impl Client {
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| anyhow!("résolution sans acteur"))
+    }
+
+    /// Téléverse un avatar ou une bannière et renvoie son URL publique.
+    pub async fn upload_media(&mut self, bytes: Vec<u8>, content_type: &str) -> Result<String> {
+        self.ensure_token().await?;
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| anyhow!("jeton absent"))?;
+        let response = self
+            .http
+            .post(format!("{}/api/media", self.relay))
+            .bearer_auth(token)
+            .header("content-type", content_type)
+            .body(bytes)
+            .send()
+            .await
+            .context("téléversement du média")?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            bail!("téléversement : HTTP {status} — {text}");
+        }
+        let value: Value = serde_json::from_str(&text).context("réponse média invalide")?;
+        value["url"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("réponse média sans URL"))
+    }
+
+    /// Publie un `Update` du profil (nom, bio, avatar, bannière).
+    pub async fn update_profile(
+        &self,
+        display_name: &str,
+        summary: &str,
+        avatar_url: Option<&str>,
+        header_url: Option<&str>,
+    ) -> Result<Value> {
+        let base = self.origin()?;
+        let identity = format!("{}#identity", self.actor);
+        let mut person = json!({
+            "@context": [
+                "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/data-integrity/v2"
+            ],
+            "id": &self.actor,
+            "type": "Person",
+            "name": display_name,
+            "summary": summary,
+            "icon": avatar_url.map(|url| json!({ "type": "Image", "url": url })),
+            "image": header_url.map(|url| json!({ "type": "Image", "url": url })),
+        });
+        proof::sign_document(&mut person, &self.identity, &identity)?;
+
+        let mut update = json!({
+            "@context": [
+                "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/data-integrity/v2"
+            ],
+            "id": format!("{base}/activities/{}", new_id()),
+            "type": "Update",
+            "actor": &self.actor,
+            "object": person,
+            "to": [PUBLIC],
+            "cc": [format!("{}/followers", self.actor)],
+        });
+        proof::sign_document(&mut update, &self.identity, &identity)?;
+        self.post_activity(&update).await
+    }
+
+    pub async fn profile(&mut self, actor: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("actor", actor)
+            .finish();
+        self.get_json(&format!("/api/profile?{query}"), self.token.as_deref())
+            .await
+    }
+
+    pub async fn search(&mut self, query: &str) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", query)
+            .finish();
+        let value = self
+            .get_json(&format!("/api/search?{query}"), self.token.as_deref())
+            .await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn thread(&mut self, id: &str) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("id", id)
+            .finish();
+        let value = self
+            .get_json(&format!("/api/thread?{query}"), self.token.as_deref())
+            .await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
     }
 
     pub async fn timeline(&mut self) -> Result<Vec<Value>> {
@@ -380,6 +480,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn searches_local_actors() {
+        let relay = spawn_relay().await;
+        let identity = IdentityKey::generate();
+        let mut client = Client::register_async(&relay, "alice", identity)
+            .await
+            .unwrap();
+
+        let results = client.search("ali").await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["actor"], format!("{relay}/users/alice"));
+        assert_eq!(results[0]["handle"], "@alice@127.0.0.1");
+    }
+
+    #[tokio::test]
     async fn resolves_canonical_actor() {
         let relay = spawn_relay().await;
         let identity = IdentityKey::generate();
@@ -428,7 +542,10 @@ mod tests {
         let outbox = client.outbox().await.unwrap();
         assert_eq!(outbox.len(), 1);
         assert_eq!(outbox[0]["type"], "Create");
-        assert_eq!(outbox[0]["object"]["content"], "Bonjour depuis le client");
+        assert!(outbox[0]["object"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Bonjour depuis le client"));
     }
 
     #[tokio::test]

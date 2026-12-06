@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS actors (
     transport    TEXT NOT NULL,
     also_known   TEXT NOT NULL,
     moved_to     TEXT,
+    display_name TEXT,
+    summary      TEXT,
+    avatar_url   TEXT,
+    header_url   TEXT,
     published    TEXT NOT NULL
 );
 
@@ -57,6 +61,20 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|name| name == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 struct StoredActor {
     username: String,
     id: String,
@@ -64,6 +82,10 @@ struct StoredActor {
     transport: String,
     also_known: String,
     moved_to: Option<String>,
+    display_name: Option<String>,
+    summary: Option<String>,
+    avatar_url: Option<String>,
+    header_url: Option<String>,
     published: String,
 }
 
@@ -73,6 +95,14 @@ impl Db {
             .with_context(|| format!("ouverture SQLite {}", path.display()))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(SCHEMA)?;
+        for (column, kind) in [
+            ("display_name", "TEXT"),
+            ("summary", "TEXT"),
+            ("avatar_url", "TEXT"),
+            ("header_url", "TEXT"),
+        ] {
+            ensure_column(&conn, "actors", column, kind)?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -89,7 +119,7 @@ impl Db {
 
         let stored: Vec<StoredActor> = {
             let mut stmt = conn.prepare(
-                "SELECT username, id, identity, transport, also_known, moved_to, published FROM actors",
+                "SELECT username, id, identity, transport, also_known, moved_to, display_name, summary, avatar_url, header_url, published FROM actors",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(StoredActor {
@@ -99,7 +129,11 @@ impl Db {
                     transport: row.get(3)?,
                     also_known: row.get(4)?,
                     moved_to: row.get(5)?,
-                    published: row.get(6)?,
+                    display_name: row.get(6)?,
+                    summary: row.get(7)?,
+                    avatar_url: row.get(8)?,
+                    header_url: row.get(9)?,
+                    published: row.get(10)?,
                 })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -132,6 +166,10 @@ impl Db {
                 public_pem,
                 also_known_as,
                 moved_to: stored.moved_to,
+                display_name: stored.display_name,
+                summary: stored.summary,
+                avatar_url: stored.avatar_url,
+                header_url: stored.header_url,
                 published,
                 followers: BTreeMap::new(),
                 following: BTreeSet::new(),
@@ -202,19 +240,21 @@ impl Db {
     pub fn upsert_actor(&self, actor: &Actor) -> Result<()> {
         let transport = keys::transport_private_pem(&actor.transport)?;
         let also_known = serde_json::to_string(&actor.also_known_as)?;
-        let published = actor
-            .published
-            .to_rfc3339_opts(SecondsFormat::Secs, true);
+        let published = actor.published.to_rfc3339_opts(SecondsFormat::Secs, true);
 
         self.conn()?.execute(
-            "INSERT INTO actors (username, id, identity, transport, also_known, moved_to, published)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO actors (username, id, identity, transport, also_known, moved_to, display_name, summary, avatar_url, header_url, published)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(username) DO UPDATE SET
                 id = excluded.id,
                 identity = excluded.identity,
                 transport = excluded.transport,
                 also_known = excluded.also_known,
                 moved_to = excluded.moved_to,
+                display_name = excluded.display_name,
+                summary = excluded.summary,
+                avatar_url = excluded.avatar_url,
+                header_url = excluded.header_url,
                 published = excluded.published",
             params![
                 actor.username,
@@ -223,6 +263,10 @@ impl Db {
                 transport,
                 also_known,
                 actor.moved_to.as_deref(),
+                actor.display_name.as_deref(),
+                actor.summary.as_deref(),
+                actor.avatar_url.as_deref(),
+                actor.header_url.as_deref(),
                 published
             ],
         )?;
@@ -264,7 +308,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn insert_activity(&self, actor_id: &str, direction: &str, record: &ActivityRecord) -> Result<()> {
+    pub fn insert_activity(
+        &self,
+        actor_id: &str,
+        direction: &str,
+        record: &ActivityRecord,
+    ) -> Result<()> {
         let at = record.at.to_rfc3339_opts(SecondsFormat::Secs, true);
         let json = serde_json::to_string(&record.activity)?;
         self.conn()?.execute(

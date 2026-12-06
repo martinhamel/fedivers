@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -154,8 +154,42 @@ async fn webfinger_actor(state: &AppState, user: &str, domain: &str, scheme: &st
 
 /// Résout un handle (`@user@domaine`), une URL profil (`/@user`) ou une URL
 /// d'acteur vers son identifiant canonique.
+fn local_remote_actor(state: &AppState, actor: &crate::store::Actor) -> RemoteActor {
+    RemoteActor {
+        id: actor.id.clone(),
+        inbox: format!("{}/inbox", actor.id),
+        shared_inbox: Some(format!("{}/inbox", state.config.base_url)),
+        public_key: None,
+        ed25519_keys: HashMap::new(),
+        also_known_as: actor.also_known_as.clone(),
+        name: actor
+            .display_name
+            .clone()
+            .or_else(|| Some(actor.username.clone())),
+        icon: actor.avatar_url.clone(),
+        summary: actor
+            .summary
+            .clone()
+            .or_else(|| Some("Compte fedivers".to_string())),
+        header: actor.header_url.clone(),
+    }
+}
+
 pub async fn resolve_actor(state: &AppState, target: &str) -> Result<RemoteActor> {
     let target = target.trim();
+    if let Some(handle) = state.actor_by_id(target).await {
+        let actor = handle.lock().await;
+        return Ok(local_remote_actor(state, &actor));
+    }
+    if let Some((user, domain)) = parse_handle(target) {
+        let local_domain = state.config.domain.as_str();
+        if domain == local_domain || domain.starts_with(&format!("{local_domain}:")) {
+            if let Some(handle) = state.actor_by_name(&user).await {
+                let actor = handle.lock().await;
+                return Ok(local_remote_actor(state, &actor));
+            }
+        }
+    }
     if let Some(cached) = state.remotes.read().await.get(target) {
         if cached.at.elapsed() < Duration::from_secs(3600) {
             return Ok(cached.actor.clone());
@@ -206,6 +240,193 @@ pub async fn resolve_actor(state: &AppState, target: &str) -> Result<RemoteActor
         },
     );
     Ok(remote)
+}
+
+fn unwrap_create(value: Value) -> Value {
+    if value["type"].as_str() == Some("Create") {
+        value["object"].clone()
+    } else {
+        value
+    }
+}
+
+async fn fetch_json_url(state: &AppState, url: &str) -> Result<Value> {
+    let url = Url::parse(url).with_context(|| format!("URL invalide : {url}"))?;
+    let bytes = signed_get(state, &url, "application/activity+json").await?;
+    serde_json::from_slice(&bytes).context("réponse ActivityPub invalide")
+}
+
+/// Récupère un objet ActivityPub local ou distant (Note, Article…).
+pub async fn fetch_object(state: &AppState, id: &str) -> Result<Value> {
+    if id.starts_with(&format!("{}/", state.config.base_url)) {
+        for actor in state.all_actors().await {
+            let actor = actor.lock().await;
+            for record in actor.outbox.iter().chain(actor.inbox.iter()) {
+                if record.activity["id"].as_str() == Some(id) {
+                    return Ok(unwrap_create(record.activity.clone()));
+                }
+                if record.activity["object"]["id"].as_str() == Some(id) {
+                    return Ok(record.activity["object"].clone());
+                }
+            }
+        }
+        bail!("objet local introuvable : {id}");
+    }
+    Ok(unwrap_create(fetch_json_url(state, id).await?))
+}
+
+async fn local_replies(state: &AppState, parent_id: &str) -> Vec<Value> {
+    let mut replies = Vec::new();
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        for record in actor.outbox.iter().chain(actor.inbox.iter()) {
+            let object = &record.activity["object"];
+            if object["inReplyTo"].as_str() == Some(parent_id) {
+                replies.push(object.clone());
+            }
+        }
+    }
+    replies
+}
+
+/// Suit la collection `replies` d'un objet distant. Les serveurs ActivityPub
+/// la présentent soit inline, soit via `first`/`next`.
+async fn remote_replies(state: &AppState, object: &Value) -> Vec<Value> {
+    let Some(replies) = object.get("replies") else {
+        return Vec::new();
+    };
+
+    let mut page = match replies {
+        Value::String(url) => match fetch_json_url(state, url).await {
+            Ok(value) => value,
+            Err(_) => return Vec::new(),
+        },
+        Value::Object(map) => {
+            if map.contains_key("orderedItems") || map.contains_key("items") {
+                replies.clone()
+            } else if let Some(first) = map.get("first") {
+                match first {
+                    Value::String(url) => match fetch_json_url(state, url).await {
+                        Ok(value) => value,
+                        Err(_) => return Vec::new(),
+                    },
+                    _ => first.clone(),
+                }
+            } else {
+                return Vec::new();
+            }
+        }
+        _ => return Vec::new(),
+    };
+
+    let mut result = Vec::new();
+    for _ in 0..2 {
+        let items = page
+            .get("orderedItems")
+            .or_else(|| page.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for item in items {
+            let object = match item {
+                Value::String(url) => match fetch_object(state, &url).await {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                },
+                value => unwrap_create(value),
+            };
+            if object["id"].is_string() {
+                result.push(object);
+            }
+        }
+        if let Some(next) = page.get("next").and_then(Value::as_str) {
+            match fetch_json_url(state, next).await {
+                Ok(value) => page = value,
+                Err(_) => break,
+            }
+        } else {
+            break;
+        }
+    }
+    result.truncate(20);
+    result
+}
+
+/// Construit un fil : ancêtres, objet demandé, puis réponses descendantes.
+pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
+    let focus = fetch_object(state, id).await?;
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+
+    let mut ancestors = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = focus.clone();
+    while let Some(parent_id) = current["inReplyTo"].as_str() {
+        if ancestors.len() >= 8 || !visited.insert(parent_id.to_string()) {
+            break;
+        }
+        match fetch_object(state, parent_id).await {
+            Ok(parent) => {
+                ancestors.push(parent.clone());
+                current = parent;
+            }
+            Err(error) => {
+                tracing::warn!(%parent_id, %error, "fil : message parent introuvable");
+                ancestors.push(serde_json::json!({
+                    "id": parent_id,
+                    "type": "Tombstone",
+                    "_missing": true,
+                    "content": "<p>Message parent introuvable ou supprimé.</p>",
+                }));
+                break;
+            }
+        }
+    }
+    ancestors.reverse();
+    for ancestor in ancestors {
+        if let Some(ancestor_id) = ancestor["id"].as_str() {
+            if seen.insert(ancestor_id.to_string()) {
+                items.push(ancestor);
+            }
+        }
+    }
+    if let Some(focus_id) = focus["id"].as_str() {
+        seen.insert(focus_id.to_string());
+    }
+    items.push(focus.clone());
+
+    let mut queue = VecDeque::from([focus]);
+    while let Some(parent) = queue.pop_front() {
+        if items.len() >= 50 {
+            break;
+        }
+        let parent_id = parent["id"].as_str().unwrap_or("").to_string();
+        let mut replies = local_replies(state, &parent_id).await;
+        replies.extend(remote_replies(state, &parent).await);
+        for reply in replies {
+            let Some(reply_id) = reply["id"].as_str().map(str::to_string) else {
+                continue;
+            };
+            if !seen.insert(reply_id) {
+                continue;
+            }
+            items.push(reply.clone());
+            queue.push_back(reply);
+            if items.len() >= 50 {
+                break;
+            }
+        }
+    }
+
+    items.sort_by(|left, right| published_key(left).cmp(published_key(right)));
+    Ok(items)
+}
+
+fn published_key(object: &Value) -> &str {
+    object
+        .get("published")
+        .and_then(Value::as_str)
+        .unwrap_or("")
 }
 
 /// Première page de l'outbox d'un acteur (local ou distant), limitée à 20 items.
@@ -306,6 +527,16 @@ pub fn parse_remote_actor(value: &Value) -> Result<RemoteActor> {
         })
         .unwrap_or_default();
 
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| value.get("preferredUsername").and_then(Value::as_str))
+        .map(str::to_string);
+    let icon = media_url(value.get("icon"));
+    let header = media_url(value.get("image"));
+    let summary = value["summary"].as_str().map(str::to_string);
+
     Ok(RemoteActor {
         id,
         inbox,
@@ -313,7 +544,23 @@ pub fn parse_remote_actor(value: &Value) -> Result<RemoteActor> {
         public_key,
         ed25519_keys,
         also_known_as,
+        name,
+        icon,
+        summary,
+        header,
     })
+}
+
+fn media_url(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(url) => Some(url.clone()),
+        Value::Array(items) => items.iter().find_map(|item| media_url(Some(item))),
+        Value::Object(map) => map
+            .get("url")
+            .and_then(|url| media_url(Some(url)))
+            .or_else(|| map.get("href").and_then(Value::as_str).map(str::to_string)),
+        _ => None,
+    }
 }
 
 fn collect_multikeys(value: &Value, out: &mut HashMap<String, VerifyingKey>) {

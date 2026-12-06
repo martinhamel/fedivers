@@ -42,6 +42,10 @@ pub struct Actor {
     pub public_pem: String,
     pub also_known_as: Vec<String>,
     pub moved_to: Option<String>,
+    pub display_name: Option<String>,
+    pub summary: Option<String>,
+    pub avatar_url: Option<String>,
+    pub header_url: Option<String>,
     pub published: DateTime<Utc>,
     pub followers: BTreeMap<String, Follower>,
     pub following: BTreeSet<String>,
@@ -59,6 +63,8 @@ impl Actor {
     }
 
     pub fn to_actor_json(&self, base_url: &str) -> Value {
+        let name = self.display_name.as_deref().unwrap_or(&self.username);
+        let summary = self.summary.as_deref().unwrap_or("Compte fedivers");
         json!({
             "@context": [
                 "https://www.w3.org/ns/activitystreams",
@@ -67,8 +73,16 @@ impl Actor {
             "id": self.id,
             "type": "Person",
             "preferredUsername": self.username,
-            "name": self.username,
-            "summary": "Compte de test fedivers (M0)",
+            "name": name,
+            "summary": summary,
+            "icon": self.avatar_url.as_ref().map(|url| json!({
+                "type": "Image",
+                "url": url,
+            })),
+            "image": self.header_url.as_ref().map(|url| json!({
+                "type": "Image",
+                "url": url,
+            })),
             "url": self.id,
             "inbox": format!("{}/inbox", self.id),
             "outbox": format!("{}/outbox", self.id),
@@ -111,6 +125,10 @@ pub struct RemoteActor {
     pub public_key: Option<PublicKey>,
     pub ed25519_keys: HashMap<String, VerifyingKey>,
     pub also_known_as: Vec<String>,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    pub summary: Option<String>,
+    pub header: Option<String>,
 }
 
 impl RemoteActor {
@@ -259,6 +277,10 @@ impl AppState {
             public_pem,
             also_known_as,
             moved_to: None,
+            display_name: None,
+            summary: None,
+            avatar_url: None,
+            header_url: None,
             published: Utc::now(),
             followers: BTreeMap::new(),
             following: BTreeSet::new(),

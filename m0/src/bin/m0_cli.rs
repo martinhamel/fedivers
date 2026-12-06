@@ -50,6 +50,12 @@ enum Command {
         content: String,
         #[arg(long)]
         in_reply_to: Option<String>,
+        /// URL d'une image à joindre (test de rendu).
+        #[arg(long)]
+        image: Option<String>,
+        /// Texte alternatif de l'image.
+        #[arg(long)]
+        alt: Option<String>,
     },
     /// Envoie un Follow signé.
     Follow {
@@ -81,6 +87,28 @@ enum Command {
         actor: String,
         #[arg(long)]
         key: PathBuf,
+    },
+    /// Affiche le profil normalisé d'un acteur.
+    Profile {
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        target: String,
+    },
+    /// Affiche le fil d'un objet ActivityPub.
+    Thread {
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        id: String,
     },
     /// Résout un handle ou une URL vers l'acteur canonique.
     Resolve {
@@ -118,7 +146,9 @@ async fn main() -> Result<()> {
             key,
             content,
             in_reply_to,
-        } => post(relay, actor, key, content, in_reply_to).await,
+            image,
+            alt,
+        } => post(relay, actor, key, content, in_reply_to, image, alt).await,
         Command::Follow {
             relay,
             actor,
@@ -132,6 +162,18 @@ async fn main() -> Result<()> {
             target,
         } => move_actor(relay, actor, key, target).await,
         Command::Inbox { relay, actor, key } => inbox(relay, actor, key).await,
+        Command::Profile {
+            relay,
+            actor,
+            key,
+            target,
+        } => profile(relay, actor, key, target).await,
+        Command::Thread {
+            relay,
+            actor,
+            key,
+            id,
+        } => thread(relay, actor, key, id).await,
         Command::Resolve {
             relay,
             actor,
@@ -186,6 +228,8 @@ async fn post(
     key_path: PathBuf,
     content: String,
     in_reply_to: Option<String>,
+    image: Option<String>,
+    alt: Option<String>,
 ) -> Result<()> {
     let relay = normalize(&relay);
     let key = load_or_create_key(&key_path)?;
@@ -194,6 +238,7 @@ async fn post(
     let identity = format!("{actor}#identity");
 
     let note_id = format!("{base}/objects/{}", ulid::Ulid::new());
+    let html = fedivers_m0::markdown::to_html(&content);
     let mut note = json!({
         "@context": [
             "https://www.w3.org/ns/activitystreams",
@@ -202,13 +247,21 @@ async fn post(
         "id": note_id,
         "type": "Note",
         "attributedTo": &actor,
-        "content": content,
+        "content": html,
         "published": &published,
         "to": ["https://www.w3.org/ns/activitystreams#Public"],
         "cc": [format!("{actor}/followers")],
     });
     if let Some(parent) = &in_reply_to {
         note["inReplyTo"] = json!(parent);
+    }
+    if let Some(image) = image {
+        note["attachment"] = json!([{
+            "type": "Document",
+            "mediaType": "image/png",
+            "url": image,
+            "name": alt.unwrap_or_default(),
+        }]);
     }
     proof::sign_document(&mut note, &key, &identity)?;
 
@@ -308,6 +361,88 @@ async fn inbox(relay: String, actor: String, key_path: PathBuf) -> Result<()> {
 
     let response = http_client()?
         .get(format!("{relay}/api/inbox"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        bail!("HTTP {status}: {text}");
+    }
+    let value: Value = serde_json::from_str(&text).context("réponse JSON invalide")?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+async fn profile(relay: String, actor: String, key_path: PathBuf, target: String) -> Result<()> {
+    let relay = normalize(&relay);
+    let key = load_or_create_key(&key_path)?;
+    let challenge = post_json(
+        &format!("{relay}/api/auth/challenge"),
+        &json!({ "actor": &actor }),
+    )
+    .await?;
+    let nonce = challenge["nonce"]
+        .as_str()
+        .ok_or_else(|| anyhow!("challenge sans nonce"))?
+        .to_string();
+    let message = format!("fedivers-auth:{actor}:{nonce}");
+    let signature = STANDARD.encode(key.sign(message.as_bytes()).to_bytes());
+    let session = post_json(
+        &format!("{relay}/api/auth/session"),
+        &json!({ "actor": &actor, "nonce": nonce, "signature": signature }),
+    )
+    .await?;
+    let token = session["token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("session sans jeton"))?;
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("actor", &target)
+        .finish();
+    let response = http_client()?
+        .get(format!("{relay}/api/profile?{query}"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        bail!("HTTP {status}: {text}");
+    }
+    let value: Value = serde_json::from_str(&text).context("réponse JSON invalide")?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+async fn thread(relay: String, actor: String, key_path: PathBuf, id: String) -> Result<()> {
+    let relay = normalize(&relay);
+    let key = load_or_create_key(&key_path)?;
+
+    let challenge = post_json(
+        &format!("{relay}/api/auth/challenge"),
+        &json!({ "actor": &actor }),
+    )
+    .await?;
+    let nonce = challenge["nonce"]
+        .as_str()
+        .ok_or_else(|| anyhow!("challenge sans nonce"))?
+        .to_string();
+    let message = format!("fedivers-auth:{actor}:{nonce}");
+    let signature = STANDARD.encode(key.sign(message.as_bytes()).to_bytes());
+    let session = post_json(
+        &format!("{relay}/api/auth/session"),
+        &json!({ "actor": &actor, "nonce": nonce, "signature": signature }),
+    )
+    .await?;
+    let token = session["token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("session sans jeton"))?;
+
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("id", &id)
+        .finish();
+    let response = http_client()?
+        .get(format!("{relay}/api/thread?{query}"))
         .bearer_auth(token)
         .send()
         .await?;
