@@ -32,7 +32,7 @@ seulement transporter, retarder ou censurer.
 
 ```
 fedivers/
-├── Cargo.toml / Cargo.lock     workspace Rust (un seul membre : m0)
+├── Cargo.toml / Cargo.lock     workspace Rust (m0 + fedivers-core)
 ├── README.md                   point d'entrée
 ├── .env.example                variables du relais M0
 ├── .gitignore / .dockerignore
@@ -42,16 +42,22 @@ fedivers/
 │   ├── ARCHITECTURE.md         ce document
 │   └── interop-report.md       résultats des scénarios Mastodon
 │
-├── m0/                         relais M0 jetable + CLI de test
+├── crates/
+│   └── fedivers-core/          cœur partagé relais + futur client
+│       ├── Cargo.toml
+│       └── src/
+│           ├── lib.rs
+│           ├── keys.rs         Ed25519 + Multikey (+ RSA transport)
+│           ├── proof.rs        FEP-8b32 / eddsa-jcs-2022
+│           └── httpsig.rs      HTTP Signatures draft-cavage
+│
+├── m0/                         relais M0 + CLI de test
 │   ├── Cargo.toml
 │   ├── Dockerfile
 │   ├── src/
-│   │   ├── lib.rs              exports
+│   │   ├── lib.rs              réexporte fedivers-core
 │   │   ├── main.rs             binaire serveur + purge périodique
 │   │   ├── config.rs           variables M0_*
-│   │   ├── keys.rs             Ed25519, RSA, Multikey
-│   │   ├── proof.rs            FEP-8b32 / eddsa-jcs-2022
-│   │   ├── httpsig.rs          HTTP Signatures draft-cavage
 │   │   ├── store.rs            cache mémoire hydraté depuis SQLite
 │   │   ├── db.rs               persistance SQLite (acteurs, abonnés, activités)
 │   │   ├── federation.rs       fetch, vérification, livraison
@@ -85,15 +91,28 @@ La spec et le compte rendu. `PROTOCOL.md` tranche les choix (clés, preuves,
 endpoints, TTL, modèle de menace). `interop-report.md` est daté et liste ce qui
 passe ou casse avec Mastodon.
 
+### `crates/fedivers-core/`
+
+Le cœur partagé entre le relais et le futur client/WASM :
+
+- `keys.rs` : identité Ed25519, Multikey, clés de transport RSA (feature
+  `transport`, désactivable pour le client) ;
+- `proof.rs` : FEP-8b32 `eddsa-jcs-2022`, vecteurs officiels ;
+- `httpsig.rs` : signature/vérification HTTP draft-cavage (RSA sous `transport`).
+
+Vérification WASM :
+
+```sh
+cargo check -p fedivers-core --no-default-features --target wasm32-unknown-unknown
+```
+
 ### `m0/`
 
-Un seul crate, volontairement. Les modules sont séparés pour être extraits vers
-les futurs crates :
+Le relais et sa CLI. Il réexporte `fedivers-core` et garde le code spécifique :
 
 | Module | Futur crate |
 |---|---|
-| `keys.rs`, `proof.rs`, `httpsig.rs` | `fedivers-core` / `fedivers-crypto` |
-| `store.rs`, `federation.rs`, `routes.rs` | `fedivers-relay` |
+| `store.rs`, `db.rs`, `federation.rs`, `routes.rs` | `fedivers-relay` |
 | `bin/m0_cli.rs` | `fedivers-client` + PWA |
 | `tests/` | `fedivers-e2e` |
 

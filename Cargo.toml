@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["m0"]
+members = ["m0", "crates/fedivers-core"]
 
 [workspace.package]
 version = "0.1.0"

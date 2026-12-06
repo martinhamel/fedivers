@@ -2,10 +2,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
+#[cfg(feature = "transport")]
 use rsa::pkcs1v15::SigningKey as RsaSigningKey;
+#[cfg(feature = "transport")]
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding};
+#[cfg(feature = "transport")]
 use rsa::signature::SignatureEncoding;
+#[cfg(feature = "transport")]
 use rsa::{RsaPrivateKey, RsaPublicKey};
+#[cfg(feature = "transport")]
 use sha2::Sha256;
 
 /// Clé d'identité de l'utilisateur. Elle vit dans le client.
@@ -82,10 +87,12 @@ pub fn parse_ed25519_multibase(value: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(&key).map_err(|e| anyhow!("multikey : clé invalide ({e})"))
 }
 
+#[cfg(feature = "transport")]
 pub fn generate_transport_key() -> Result<RsaPrivateKey> {
     RsaPrivateKey::new(&mut OsRng, 2048).context("génération de la clé RSA")
 }
 
+#[cfg(feature = "transport")]
 pub fn transport_public_pem(key: &RsaPrivateKey) -> Result<String> {
     Ok(key
         .to_public_key()
@@ -93,6 +100,7 @@ pub fn transport_public_pem(key: &RsaPrivateKey) -> Result<String> {
         .context("encodage PEM de la clé publique RSA")?)
 }
 
+#[cfg(feature = "transport")]
 pub fn transport_private_pem(key: &RsaPrivateKey) -> Result<String> {
     Ok(key
         .to_pkcs8_pem(LineEnding::LF)
@@ -100,14 +108,17 @@ pub fn transport_private_pem(key: &RsaPrivateKey) -> Result<String> {
         .to_string())
 }
 
+#[cfg(feature = "transport")]
 pub fn transport_from_private_pem(pem: &str) -> Result<RsaPrivateKey> {
     RsaPrivateKey::from_pkcs8_pem(pem).context("lecture de la clé privée RSA")
 }
 
+#[cfg(feature = "transport")]
 pub fn transport_from_public_pem(pem: &str) -> Result<RsaPublicKey> {
     RsaPublicKey::from_public_key_pem(pem).context("lecture de la clé publique RSA")
 }
 
+#[cfg(feature = "transport")]
 pub fn rsa_sign(key: &RsaPrivateKey, message: &[u8]) -> Vec<u8> {
     RsaSigningKey::<Sha256>::new(key.clone())
         .sign(message)

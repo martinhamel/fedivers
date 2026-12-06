@@ -3,6 +3,7 @@ FROM docker.io/library/rust:1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY m0 ./m0
+COPY crates ./crates
 RUN cargo build --release -p fedivers-m0 --bin fedivers-m0
 
 FROM docker.io/library/debian:bookworm-slim

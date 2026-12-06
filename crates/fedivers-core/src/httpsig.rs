@@ -1,13 +1,17 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http::HeaderMap;
+#[cfg(feature = "transport")]
 use rsa::pkcs1v15::{Signature as RsaSignature, SigningKey, VerifyingKey};
+#[cfg(feature = "transport")]
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
+#[cfg(feature = "transport")]
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 pub const SIGNATURE_ALGORITHM: &str = "rsa-sha256";
+#[cfg(feature = "transport")]
 pub const COVERED_HEADERS: &[&str] = &[
     "(request-target)",
     "host",
@@ -45,6 +49,7 @@ pub fn path_and_query(url: &Url) -> String {
 
 /// Construit l'en-tête `Signature` et les en-têtes signés pour une requête
 /// sortante. La `Date` est fournie par l'appelant pour rester maître de l'horloge.
+#[cfg(feature = "transport")]
 pub fn sign_request(
     key: &RsaPrivateKey,
     key_id: &str,
@@ -77,6 +82,7 @@ pub fn sign_request(
 }
 
 /// Signe une requête GET (fetch d'acteur en mode authorized fetch).
+#[cfg(feature = "transport")]
 pub fn sign_get_request(
     key: &RsaPrivateKey,
     key_id: &str,
@@ -101,6 +107,7 @@ pub fn sign_get_request(
 }
 
 /// Vérifie une requête entrante à partir de l'en-tête `Signature`.
+#[cfg(feature = "transport")]
 pub fn verify_request(
     public_key: &RsaPublicKey,
     method: &str,
@@ -199,6 +206,7 @@ pub fn parse_signature_header(value: &str) -> Result<ParsedSignature> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "transport")]
     use crate::keys::{generate_transport_key, transport_from_public_pem, transport_public_pem};
 
     #[test]
@@ -216,6 +224,7 @@ mod tests {
         assert_eq!(header.signature, "abc==");
     }
 
+    #[cfg(feature = "transport")]
     #[test]
     fn sign_and_verify_request() {
         let private = generate_transport_key().unwrap();
@@ -249,6 +258,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(feature = "transport")]
     #[test]
     fn verify_rejects_tampered_body() {
         let private = generate_transport_key().unwrap();
@@ -280,6 +290,7 @@ mod tests {
         )
         .is_err());
     }
+    #[cfg(feature = "transport")]
     #[test]
     fn sign_and_verify_get() {
         let private = generate_transport_key().unwrap();
