@@ -707,6 +707,91 @@ fn load_thread(
     });
 }
 
+fn quote_card(quote: Value, open_profile: Callback<String>) -> impl IntoView {
+    let author = quote
+        .get("attributedTo")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let handle = actor_handle(&author);
+    let initial = handle
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let icon = quote
+        .get("_actor")
+        .and_then(|actor| actor.get("icon"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let content_html = quote
+        .get("content")
+        .and_then(Value::as_str)
+        .map(safe_html)
+        .unwrap_or_default();
+    let images = post_images(&quote);
+    let author_for_href = author.clone();
+    let author_for_click = author.clone();
+    let profile_for_author = open_profile.clone();
+    let profile_for_content = open_profile;
+    let avatar = match icon {
+        Some(src) => view! {
+            <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+        }
+        .into_any(),
+        None => view! {
+            <span class="avatar avatar-fallback small">{initial}</span>
+        }
+        .into_any(),
+    };
+
+    view! {
+        <div class="quote-card">
+            <div class="quote-head">
+                {avatar}
+                <span class="quote-label">"Citation"</span>
+                <a
+                    class="author"
+                    href=author_for_href
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        profile_for_author.run(author_for_click.clone());
+                    }
+                >
+                    {format!("@{handle}")}
+                </a>
+            </div>
+            <div
+                class="post-content"
+                inner_html=content_html
+                on:click=move |ev| {
+                    if let Some(href) = link_from_event(&ev) {
+                        ev.stop_propagation();
+                        if is_actor_link(&href) {
+                            ev.prevent_default();
+                            profile_for_content.run(href);
+                        }
+                    }
+                }
+            ></div>
+            {(!images.is_empty()).then(|| view! {
+                <div class="media-grid">
+                    {images.into_iter().map(|(image_url, alt)| {
+                        let href = image_url.clone();
+                        view! {
+                            <a href=href target="_blank" rel="noreferrer">
+                                <img src=image_url alt=alt loading="lazy" referrerpolicy="no-referrer" />
+                            </a>
+                        }
+                    }).collect_view()}
+                </div>
+            })}
+        </div>
+    }
+}
+
 fn thread_items_view(
     items: Vec<Value>,
     focus: &str,
@@ -741,6 +826,22 @@ fn thread_items_view(
                 .unwrap_or("");
             let handle = actor_handle(author);
             let initial = handle.chars().next().unwrap_or('?').to_uppercase().to_string();
+            let icon = object
+                .get("_actor")
+                .and_then(|actor| actor.get("icon"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let avatar = match icon {
+                Some(src) => view! {
+                    <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                }
+                .into_any(),
+                None => view! {
+                    <span class="avatar avatar-fallback">{initial}</span>
+                }
+                .into_any(),
+            };
+            let quote = object.get("_quote").cloned();
             let content_html = object
                 .get("content")
                 .and_then(Value::as_str)
@@ -780,7 +881,7 @@ fn thread_items_view(
                 <article class=class style=style>
                     <header class="post-head">
                         <div class="post-author">
-                            <span class="avatar avatar-fallback">{initial}</span>
+                            {avatar}
                             <a
                                 class="author"
                                 href=author_for_href
@@ -811,6 +912,7 @@ fn thread_items_view(
                             }
                         }
                     ></div>
+                    {quote.map(|quote| quote_card(quote, open_profile.clone()))}
                     {(!images.is_empty()).then(|| view! {
                         <div class="media-grid">
                             {images.into_iter().map(|(image_url, alt)| {
@@ -1638,6 +1740,7 @@ fn App() -> impl IntoView {
                         let author_url = author.to_string();
                         let published = object.get("published").and_then(Value::as_str).unwrap_or("");
                         let images = post_images(&object);
+                        let quote = object.get("_quote").cloned();
                         let post_id = object.get("id").and_then(Value::as_str).map(str::to_string);
                         let reply_to = object.get("inReplyTo").and_then(Value::as_str).map(str::to_string);
                         let clickable = post_id.is_some();
@@ -1718,6 +1821,7 @@ fn App() -> impl IntoView {
                                         }
                                     }
                                 ></div>
+                                {quote.map(|quote| quote_card(quote, open_profile_cb))}
                                 {(!images.is_empty()).then(|| view! {
                                     <div class="media-grid">
                                         {images.into_iter().map(|(image_url, alt)| {
@@ -2025,6 +2129,12 @@ summary { cursor: pointer; }
 .post-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; margin-bottom: .45rem; }
 .post-author { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .avatar { width: 1.9rem; height: 1.9rem; border-radius: 50%; object-fit: cover; background: #e8ded2; flex: none; }
+.avatar.small { width: 1.4rem; height: 1.4rem; font-size: .65rem; }
+.quote-card { margin-top: .6rem; padding: .65rem .75rem; border: 1px solid #e4dbcf; border-left: 4px solid #c9a77e; border-radius: 10px; background: #faf6f0; }
+.quote-head { display: flex; align-items: center; gap: .45rem; margin-bottom: .4rem; }
+.quote-label { font-size: .65rem; text-transform: uppercase; letter-spacing: .07em; color: #8a4b1f; background: #f3e7da; border-radius: 999px; padding: .08rem .4rem; }
+.quote-card .post-content { font-size: .9rem; }
+.quote-card .media-grid { grid-template-columns: repeat(auto-fit, minmax(6rem, 1fr)); }
 .avatar-fallback { display: inline-flex; align-items: center; justify-content: center; color: #8a4b1f; font-weight: 700; font-size: .8rem; }
 .author { color: #8a4b1f; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
 .author:hover { text-decoration: underline; }

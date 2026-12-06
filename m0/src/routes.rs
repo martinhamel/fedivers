@@ -714,7 +714,7 @@ async fn auth_challenge(
     let nonce = uuid::Uuid::new_v4().to_string();
     let expires = Utc::now() + chrono::Duration::minutes(5);
     state.challenges.write().await.insert(
-        actor_id.clone(),
+        nonce.clone(),
         crate::store::Challenge {
             actor_id,
             nonce: nonce.clone(),
@@ -748,13 +748,16 @@ async fn auth_session(
         .challenges
         .read()
         .await
-        .get(&request.actor)
+        .get(&request.nonce)
         .cloned()
         .ok_or_else(|| AppError::unauthorized("challenge absent"))?;
-    if challenge.nonce != request.nonce || challenge.expires <= Utc::now() {
+    if challenge.actor_id != request.actor
+        || challenge.nonce != request.nonce
+        || challenge.expires <= Utc::now()
+    {
         return Err(AppError::unauthorized("challenge invalide ou expiré"));
     }
-    state.challenges.write().await.remove(&request.actor);
+    state.challenges.write().await.remove(&request.nonce);
 
     let signature_bytes = base64_decode(&request.signature)?;
     let signature: [u8; 64] = signature_bytes
@@ -854,6 +857,71 @@ fn feed_response(
     let items: Vec<Value> = records.into_iter().map(|record| record.activity).collect();
 
     Ok(Json(json!({ "items": items, "next": next })))
+}
+
+async fn actor_metadata(
+    state: &Arc<AppState>,
+    author: &str,
+    cache: &mut HashMap<String, Value>,
+) -> Option<Value> {
+    if let Some(meta) = cache.get(author) {
+        return Some(meta.clone());
+    }
+    let meta = if let Some(local) = state.actor_by_id(author).await {
+        let local = local.lock().await;
+        json!({
+            "name": local.display_name.clone().unwrap_or_else(|| local.username.clone()),
+            "icon": local.avatar_url,
+        })
+    } else if let Ok(remote) = federation::resolve_actor(state, author).await {
+        json!({ "name": remote.name, "icon": remote.icon })
+    } else {
+        return None;
+    };
+    cache.insert(author.to_string(), meta.clone());
+    Some(meta)
+}
+
+fn strip_quote_inline(html: &str) -> String {
+    const OPEN: &str = "<p class=\"quote-inline\">";
+    if let Some(start) = html.find(OPEN) {
+        if let Some(end) = html[start..].find("</p>") {
+            return format!("{}{}", &html[..start], &html[start + end + 4..]);
+        }
+    }
+    html.to_string()
+}
+
+async fn enrich_object(
+    state: &Arc<AppState>,
+    object: &mut Value,
+    actors: &mut HashMap<String, Value>,
+) {
+    if let Some(author) = object["attributedTo"].as_str().map(str::to_string) {
+        if let Some(meta) = actor_metadata(state, &author, actors).await {
+            object["_actor"] = meta;
+        }
+    }
+
+    let quote = object["quote"]
+        .as_str()
+        .or_else(|| object["quoteUri"].as_str())
+        .map(str::to_string);
+    let Some(quote_url) = quote else {
+        return;
+    };
+    let Ok(mut quoted) = federation::fetch_object(state, &quote_url).await else {
+        return;
+    };
+    if let Some(author) = quoted["attributedTo"].as_str().map(str::to_string) {
+        if let Some(meta) = actor_metadata(state, &author, actors).await {
+            quoted["_actor"] = meta;
+        }
+    }
+    if let Some(content) = object["content"].as_str() {
+        object["content"] = json!(strip_quote_inline(content));
+    }
+    object["_quote"] = quoted;
 }
 
 async fn api_timeline(
@@ -957,37 +1025,18 @@ async fn api_timeline(
     items.sort_by(|left, right| published_key(right).cmp(published_key(left)));
     items.truncate(60);
 
-    // Enrichit les posts distants avec l'avatar de leur auteur. Les acteurs
-    // locaux gardent le fallback initial côté PWA.
+    // Enrichit les posts avec l'avatar de leur auteur et, le cas échéant,
+    // la carte de citation (`quote` / `quoteUri`).
     let mut actors: HashMap<String, Value> = HashMap::new();
     for item in &mut items {
-        let author = item
-            .pointer("/object/attributedTo")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("actor").and_then(Value::as_str))
-            .map(str::to_string);
-        let Some(author) = author else {
-            continue;
+        let meta = if let Some(object) = item.get_mut("object") {
+            enrich_object(&state, object, &mut actors).await;
+            object.get("_actor").cloned()
+        } else {
+            None
         };
-        if !actors.contains_key(&author) {
-            if let Some(local) = state.actor_by_id(&author).await {
-                let local = local.lock().await;
-                actors.insert(
-                    author.clone(),
-                    json!({
-                        "name": local.display_name.clone().unwrap_or_else(|| local.username.clone()),
-                        "icon": local.avatar_url,
-                    }),
-                );
-            } else if let Ok(remote) = federation::resolve_actor(&state, &author).await {
-                actors.insert(
-                    author.clone(),
-                    json!({ "name": remote.name, "icon": remote.icon }),
-                );
-            }
-        }
-        if let Some(meta) = actors.get(&author) {
-            item["_actor"] = meta.clone();
+        if let Some(meta) = meta {
+            item["_actor"] = meta;
         }
     }
 
@@ -1145,9 +1194,14 @@ async fn api_thread(
         return Err(AppError::bad("identifiant d'objet absent"));
     }
 
-    let items = federation::fetch_thread(&state, &query.id)
+    let mut items = federation::fetch_thread(&state, &query.id)
         .await
         .map_err(|error| AppError::bad(format!("fil indisponible : {error}")))?;
+
+    let mut actors: HashMap<String, Value> = HashMap::new();
+    for item in &mut items {
+        enrich_object(&state, item, &mut actors).await;
+    }
 
     Ok(Json(json!({
         "items": items,

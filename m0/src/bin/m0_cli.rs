@@ -56,6 +56,9 @@ enum Command {
         /// Texte alternatif de l'image.
         #[arg(long)]
         alt: Option<String>,
+        /// URL de l'objet cité (quote post).
+        #[arg(long)]
+        quote: Option<String>,
     },
     /// Envoie un Follow signé.
     Follow {
@@ -148,7 +151,8 @@ async fn main() -> Result<()> {
             in_reply_to,
             image,
             alt,
-        } => post(relay, actor, key, content, in_reply_to, image, alt).await,
+            quote,
+        } => post(relay, actor, key, content, in_reply_to, image, alt, quote).await,
         Command::Follow {
             relay,
             actor,
@@ -230,6 +234,7 @@ async fn post(
     in_reply_to: Option<String>,
     image: Option<String>,
     alt: Option<String>,
+    quote: Option<String>,
 ) -> Result<()> {
     let relay = normalize(&relay);
     let key = load_or_create_key(&key_path)?;
@@ -254,6 +259,10 @@ async fn post(
     });
     if let Some(parent) = &in_reply_to {
         note["inReplyTo"] = json!(parent);
+    }
+    if let Some(quote) = quote {
+        note["quote"] = json!(quote);
+        note["quoteUri"] = json!(quote);
     }
     if let Some(image) = image {
         note["attachment"] = json!([{
