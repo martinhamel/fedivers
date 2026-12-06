@@ -1,4 +1,4 @@
-const CACHE = 'fedivers-shell-v3';
+const CACHE = 'fedivers-shell-__VERSION__';
 const BASE = '/app/';
 const ASSETS = [
   BASE,

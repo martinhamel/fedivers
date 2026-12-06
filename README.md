@@ -30,8 +30,13 @@ pour les résultats et les écarts.
 
 PWA déployée : <https://fedivers.veloinfo.quebec/app/> — onboarding,
 import d'une clé existante, publication et timeline de l'outbox.
-Build : `./scripts/build-web.sh`. La clé est stockée dans `localStorage`
-(pas encore de coffre chiffré) : c'est une démo, pas la version finale.
+Build : `./scripts/build-web.sh`.
+
+La clé d'identité est chiffrée dans **IndexedDB** par une phrase secrète
+(Argon2id + XChaCha20-Poly1305) ; elle n'est jamais stockée en clair et le
+coffre se reverrouille à chaque rechargement. Le coffre est local à ce
+navigateur : sauvegarde la clé d'identité séparément, aucune récupération
+n'est possible.
 
 ## Démarrage rapide (M0 seul)
 

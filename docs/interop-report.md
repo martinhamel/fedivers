@@ -25,6 +25,7 @@ Statut : **à remplir** après exécution du M0.
 | Post | `https://mastodon.social/@alice@fedivers.veloinfo.quebec/117741117320584040` |
 | Persistance | ✅ `docker restart` : acteur 200, `followers: 1`, outbox conservée, même clé |
 | PWA Leptos/WASM | ✅ import d’Alice, timeline, publication → Mastodon `117741237128840085` |
+| Coffre PWA | ✅ création/import, rechargement verrouillé, mauvaise phrase rejetée, déverrouillage, suppression ; clé absente du `localStorage` |
 
 Deux problèmes réels ont été corrigés pendant ce déploiement :
 

@@ -13,3 +13,4 @@ deploy/m0/postgres*/
 deploy/m0/redis/
 deploy/m0/public/
 /web-dist/pkg/
+web-dist/sw.js
