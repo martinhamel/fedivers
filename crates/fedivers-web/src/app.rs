@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use wasm_bindgen::{prelude::*, JsCast};
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 const DB_NAME: &str = "fedivers";
 const STORE: &str = "vault";
@@ -49,6 +49,18 @@ fn slugify(value: &str) -> String {
 
 fn actor_handle(actor: &str) -> String {
     actor.rsplit('/').next().unwrap_or(actor).to_string()
+}
+
+fn actor_address(actor: &str) -> String {
+    let Ok(url) = url::Url::parse(actor) else {
+        return actor.to_string();
+    };
+    let username = actor_handle(actor);
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("@{username}@{host}:{port}"),
+        (Some(host), None) => format!("@{username}@{host}"),
+        (None, _) => format!("@{username}"),
+    }
 }
 
 fn normalize_code(value: &str) -> String {
@@ -203,6 +215,25 @@ fn download_key(actor: &str, key: &str) {
     let _ = web_sys::Url::revoke_object_url(&url);
 }
 
+async fn copy_with_clipboard(code: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let clipboard = window.navigator().clipboard();
+    JsFuture::from(clipboard.write_text(code)).await.is_ok()
+}
+
+fn copy_text(text: String, set_status: WriteSignal<String>) {
+    spawn_local(async move {
+        let copied = copy_with_clipboard(&text).await;
+        set_status.set(if copied {
+            "Copié".to_string()
+        } else {
+            "Copie impossible".to_string()
+        });
+    });
+}
+
 fn html_to_text(html: &str) -> String {
     let Ok(parser) = web_sys::DomParser::new() else {
         return html.to_string();
@@ -256,6 +287,8 @@ fn App() -> impl IntoView {
     let (follow_target, set_follow_target) = signal(String::new());
     let (import_key, set_import_key) = signal(String::new());
     let (pair_code, set_pair_code) = signal(None::<String>);
+    let (pair_copy_status, set_pair_copy_status) = signal(String::new());
+    let (address_copy_status, set_address_copy_status) = signal(String::new());
     let (pair_input, set_pair_input) = signal(String::new());
 
     Effect::new(move |_| {
@@ -418,6 +451,7 @@ fn App() -> impl IntoView {
             match result {
                 Ok(()) => {
                     set_pair_code.set(Some(code));
+                    set_pair_copy_status.set(String::new());
                     set_status.set("Code généré : valable 10 minutes, usage unique.".to_string());
                 }
                 Err(error) => set_status.set(format!("Erreur : {error}")),
@@ -465,6 +499,12 @@ fn App() -> impl IntoView {
                 Err(error) => set_status.set(format!("Erreur : {error}")),
             }
         });
+    };
+
+    let on_copy_address = move |_| {
+        if let Some(stored) = session.get() {
+            copy_text(actor_address(&stored.actor), set_address_copy_status);
+        }
     };
 
     let on_post = move |_| {
@@ -592,12 +632,18 @@ fn App() -> impl IntoView {
     let signed_in = view! {
         <main class="app">
             <header class="top">
-                <div>
+                <div class="me">
                     <strong>"fedivers"</strong>
-                    <span class="muted">
-                        {move || session.get().map(|s| format!("@{}", actor_handle(&s.actor))).unwrap_or_default()}
+                    <span class="muted address">
+                        {move || session.get().map(|s| actor_address(&s.actor)).unwrap_or_default()}
                     </span>
                 </div>
+                <button on:click=on_copy_address>
+                    {move || {
+                        let status = address_copy_status.get();
+                        if status.is_empty() { "Copier l’adresse".to_string() } else { status }
+                    }}
+                </button>
             </header>
 
             <section class="card">
@@ -661,6 +707,15 @@ fn App() -> impl IntoView {
                     "La clé est stockée dans ce navigateur, sans phrase secrète.
                     Exporte-la avant de vider les données du site."
                 </p>
+                <p class="address-line">
+                    <code>{move || session.get().map(|s| actor_address(&s.actor)).unwrap_or_default()}</code>
+                    <button on:click=on_copy_address>
+                        {move || {
+                            let status = address_copy_status.get();
+                            if status.is_empty() { "Copier".to_string() } else { status }
+                        }}
+                    </button>
+                </p>
                 <button on:click=on_export>"Exporter la clé"</button>
                 <button class="danger" on:click=on_forget>"Supprimer l’identité locale"</button>
 
@@ -671,9 +726,19 @@ fn App() -> impl IntoView {
                         appareil. Le relais ne reçoit que l’identité chiffrée."
                     </p>
                     <button on:click=on_pair>"Générer un code"</button>
-                    {move || pair_code.get().map(|code| view! {
-                        <p class="pair-code">{code}</p>
-                        <p class="hint">"Valable 10 minutes, utilisable une seule fois."</p>
+                    {move || pair_code.get().map(|code| {
+                        let display = code.clone();
+                        let to_copy = code;
+                        view! {
+                            <div class="pair-row">
+                                <span class="pair-code">{display}</span>
+                                <button on:click=move |_| copy_text(to_copy.clone(), set_pair_copy_status)>
+                                    "Copier"
+                                </button>
+                            </div>
+                            <p class="hint">"Valable 10 minutes, utilisable une seule fois."</p>
+                            <p class="hint pair-copy">{move || pair_copy_status.get()}</p>
+                        }
                     })}
                 </div>
             </details>
@@ -698,9 +763,11 @@ body {
 }
 .hidden { display: none !important; }
 .app { max-width: 44rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
-.top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.2rem; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; margin-bottom: 1.2rem; }
+.me { min-width: 0; }
 .top strong { font-size: 1.35rem; letter-spacing: -.02em; }
 .muted { color: #7a6a58; font-size: .92rem; margin-left: .5rem; }
+.address { display: block; margin-left: 0; font-size: .82rem; overflow-wrap: anywhere; }
 .card, .post {
   background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px;
   padding: 1.1rem 1.2rem; margin-bottom: 1rem;
@@ -725,12 +792,16 @@ details { margin-top: 1rem; color: #5d4e3e; }
 summary { cursor: pointer; }
 .hint { color: #7a6a58; font-size: .85rem; margin: -.3rem 0 .8rem; }
 .status { min-height: 1.2rem; color: #8a4b1f; font-size: .9rem; }
+.address-line { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; margin: .4rem 0 .8rem; }
+.address-line code { font-size: .85rem; overflow-wrap: anywhere; }
 .settings { margin-top: 1.6rem; }
 .settings button { margin-right: .4rem; margin-top: .3rem; }
 .pair-box { margin-top: 1.2rem; padding-top: .8rem; border-top: 1px solid #e4dbcf; }
 .pair-box h2 { font-size: 1rem; margin: .2rem 0 .4rem; }
+.pair-row { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin: .7rem 0 .3rem; }
+.pair-row button { margin: 0; }
 .pair-code {
-  display: inline-block; margin: .7rem 0 .3rem; padding: .5rem .8rem;
+  display: inline-block; padding: .5rem .8rem;
   border: 1px dashed #c9b9a5; border-radius: 10px; background: #fff;
   font: 600 1.05rem/1 ui-monospace, SFMono-Regular, Menlo, monospace;
   letter-spacing: .12em; user-select: all;
