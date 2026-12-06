@@ -1574,7 +1574,9 @@ fn App() -> impl IntoView {
                         let actor_for_click = actor.clone();
                         let actor_for_who = actor.clone();
                         let actor_for_label = actor.clone();
+                        let actor_for_disabled = actor.clone();
                         let label = handle.clone();
+                        let is_following = item["following"].as_bool().unwrap_or(false);
                         view! {
                             <div class="search-result">
                                 {avatar}
@@ -1586,6 +1588,10 @@ fn App() -> impl IntoView {
                                     <span class="handle">{handle}</span>
                                 </div>
                                 <button
+                                    disabled=move || {
+                                        is_following
+                                            || followed.get().as_deref() == Some(actor_for_disabled.as_str())
+                                    }
                                     on:click=move |_| {
                                         follow_account(
                                             session.get(),
@@ -1598,7 +1604,11 @@ fn App() -> impl IntoView {
                                     }
                                 >
                                     {move || {
-                                        if followed.get().as_deref() == Some(actor_for_label.as_str()) {
+                                        if is_following {
+                                            "Abonné"
+                                        } else if followed.get().as_deref()
+                                            == Some(actor_for_label.as_str())
+                                        {
                                             "Demandé"
                                         } else {
                                             "Suivre"
@@ -1844,7 +1854,9 @@ fn App() -> impl IntoView {
                                     };
                                     let label = handle.clone();
                                     let followed_actor = actor.clone();
+                                    let followed_actor_disabled = actor.clone();
                                     let follow_actor = actor.clone();
+                                    let is_following = profile["following"].as_bool().unwrap_or(false);
                                     let banner_class = if image.is_some() {
                                         "profile-banner"
                                     } else {
@@ -1866,6 +1878,11 @@ fn App() -> impl IntoView {
                                         </div>
                                         <div class="profile-actions">
                                             <button
+                                                disabled=move || {
+                                                    is_following
+                                                        || followed.get().as_deref()
+                                                            == Some(followed_actor_disabled.as_str())
+                                                }
                                                 on:click=move |_| {
                                                     follow_account(
                                                         session.get(),
@@ -1878,8 +1895,12 @@ fn App() -> impl IntoView {
                                                 }
                                             >
                                                 {move || {
-                                                    if followed.get().as_deref() == Some(followed_actor.as_str()) {
-                                                        "Suivi"
+                                                    if is_following {
+                                                        "Abonné"
+                                                    } else if followed.get().as_deref()
+                                                        == Some(followed_actor.as_str())
+                                                    {
+                                                        "Demandé"
                                                     } else {
                                                         "Suivre"
                                                     }
@@ -1966,6 +1987,7 @@ button {
 button.primary { background: #8a4b1f; border-color: #8a4b1f; color: #fff; }
 button.danger { color: #9d2f2f; border-color: #e2baba; }
 button:hover { filter: brightness(.97); }
+button:disabled { opacity: .55; cursor: default; filter: none; }
 details { margin-top: 1rem; color: #5d4e3e; }
 summary { cursor: pointer; }
 .hint { color: #7a6a58; font-size: .85rem; margin: -.3rem 0 .8rem; }

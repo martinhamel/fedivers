@@ -1018,7 +1018,7 @@ async fn api_profile(
     Query(query): Query<ProfileQuery>,
 ) -> ApiResult<Json<Value>> {
     let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
-    state
+    let local = state
         .session_actor(token)
         .await
         .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
@@ -1030,6 +1030,7 @@ async fn api_profile(
     let remote = federation::resolve_actor(&state, &query.actor)
         .await
         .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?;
+    let following = local.lock().await.following.contains(&remote.id);
 
     Ok(Json(json!({
         "actor": remote.id,
@@ -1038,6 +1039,7 @@ async fn api_profile(
         "summary": remote.summary,
         "icon": remote.icon,
         "image": remote.header,
+        "following": following,
     })))
 }
 
@@ -1067,10 +1069,11 @@ async fn api_search(
     Query(query): Query<SearchQuery>,
 ) -> ApiResult<Json<Value>> {
     let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
-    state
+    let local = state
         .session_actor(token)
         .await
         .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let following = local.lock().await.following.clone();
 
     let q = query.q.trim();
     if q.is_empty() || q.chars().count() > 200 {
@@ -1092,6 +1095,7 @@ async fn api_search(
                     "handle": actor_address(&remote.id),
                     "icon": remote.icon,
                     "local": false,
+                    "following": following.contains(&remote.id),
                 }));
             }
         }
@@ -1112,6 +1116,7 @@ async fn api_search(
             "handle": actor_address(&actor.id),
             "icon": actor.avatar_url.clone(),
             "local": true,
+            "following": following.contains(&actor.id),
         }));
     }
 
