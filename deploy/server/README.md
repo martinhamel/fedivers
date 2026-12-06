@@ -51,9 +51,29 @@ Vérification locale au serveur :
 ssh fedora@veloinfo.quebec 'curl -fsS http://127.0.0.1:8443/health; echo'
 ```
 
-Le conteneur est `--read-only` avec `--tmpfs /tmp` et `M0_DATA_DIR=/tmp`.
-Il est en mémoire : un redémarrage perd acteurs, abonnés et files. C'est le
-comportement du M0 ; M2 introduira SQLite.
+Le conteneur est `--read-only` avec `--tmpfs /tmp` et `M0_DATA_DIR=/data`.
+SQLite écrit `/data/relay.db` dans le volume Docker `fedivers-m0-data` :
+acteurs, abonnés, following, outbox/inbox. Un `docker restart` conserve tout ;
+seules les sessions et challenges sont éphémères.
+
+## Persistance et sauvegarde
+
+Le volume `fedivers-m0-data` contient `/data/relay.db` (WAL) et la clé RSA de
+transport. Vérification :
+
+```sh
+ssh fedora@veloinfo.quebec 'docker restart fedivers-m0'
+curl -fsS https://fedivers.veloinfo.quebec/users/alice/followers
+curl -fsS https://fedivers.veloinfo.quebec/users/alice/outbox
+```
+
+Sauvegarde à froid :
+
+```sh
+ssh fedora@veloinfo.quebec \
+  'docker run --rm -v fedivers-m0-data:/data -v /home/fedora:/backup alpine \
+     tar czf /backup/relay-data.tgz -C /data .'
+```
 
 ## 3. nginx — bootstrap HTTP
 

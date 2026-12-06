@@ -11,7 +11,7 @@ use rsa::RsaPrivateKey;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::{config::Config, keys};
+use crate::{config::Config, db::Db, keys};
 
 #[derive(Debug, Clone)]
 pub struct Follower {
@@ -145,6 +145,7 @@ pub struct Challenge {
 pub struct AppState {
     pub config: Config,
     pub http: reqwest::Client,
+    pub db: Arc<Db>,
     pub actors: RwLock<HashMap<String, Arc<Mutex<Actor>>>>,
     pub remotes: RwLock<HashMap<String, CachedRemote>>,
     pub sessions: RwLock<HashMap<String, Session>>,
@@ -173,10 +174,18 @@ impl AppState {
 
         let http = builder.build().context("client HTTP")?;
 
+        let db = Arc::new(Db::open(&config.data_dir.join("relay.db"))?);
+        let actors: HashMap<_, _> = db
+            .load_actors()?
+            .into_iter()
+            .map(|actor| (actor.username.clone(), Arc::new(Mutex::new(actor))))
+            .collect();
+
         Ok(Arc::new(Self {
             config,
             http,
-            actors: RwLock::new(HashMap::new()),
+            db,
+            actors: RwLock::new(actors),
             remotes: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             challenges: RwLock::new(HashMap::new()),
@@ -239,6 +248,10 @@ impl AppState {
             inbox: Vec::new(),
         };
 
+        self.db
+            .upsert_actor(&actor)
+            .context("persistance de l'acteur")?;
+
         let handle = Arc::new(Mutex::new(actor));
         actors.insert(username.to_string(), handle.clone());
         Ok(handle)
@@ -291,6 +304,9 @@ impl AppState {
             .retain(|_, cached| cached.at.elapsed() < Duration::from_secs(3600));
 
         let cutoff = now - chrono::Duration::seconds(self.config.retention_secs as i64);
+        if let Err(error) = self.db.prune(cutoff) {
+            tracing::warn!(error = %error, "purge SQLite impossible");
+        }
         for actor in self.all_actors().await {
             let mut actor = actor.lock().await;
             actor.inbox.retain(|record| record.at > cutoff);
@@ -337,6 +353,52 @@ mod tests {
         assert!(state.actor_by_name("alice").await.is_some());
         assert!(state.actor_by_id(&id).await.is_some());
         assert!(state.actor_by_name("bob").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn restart_loads_actor_follower_and_activity() {
+        let config = Config::for_test("http://127.0.0.1:8080");
+        let state = AppState::new(config.clone()).unwrap();
+        let key = IdentityKey::generate();
+        let actor = state
+            .register("alice", key.verifying(), vec![])
+            .await
+            .unwrap();
+        let (id, public_pem) = {
+            let actor = actor.lock().await;
+            (actor.id.clone(), actor.public_pem.clone())
+        };
+
+        let follower = Follower {
+            actor_id: "https://remote.example/users/bob".to_string(),
+            inbox: "https://remote.example/inbox".to_string(),
+            shared_inbox: None,
+            follow_id: Some("https://remote.example/activities/1".to_string()),
+        };
+        state.db.upsert_follower(&id, &follower).unwrap();
+        state
+            .db
+            .insert_activity(
+                &id,
+                "out",
+                &ActivityRecord {
+                    id: "https://relay.example/activities/1".to_string(),
+                    at: Utc::now(),
+                    activity: json!({"type": "Create"}),
+                },
+            )
+            .unwrap();
+        drop(state);
+
+        let state = AppState::new(config).unwrap();
+        let actor = state.actor_by_name("alice").await.unwrap();
+        let actor = actor.lock().await;
+        assert_eq!(actor.id, id);
+        assert_eq!(actor.public_pem, public_pem);
+        assert!(actor
+            .followers
+            .contains_key("https://remote.example/users/bob"));
+        assert_eq!(actor.outbox.len(), 1);
     }
 
     #[tokio::test]

@@ -20,8 +20,8 @@ Ce dépôt contient pour l'instant le jalon **M0** :
 3. `Follow` / `Accept`, `Create` / `Note`, réponses, `Delete`, `Move`.
 4. Livraison sortante avec retries, vérification des signatures entrantes,
    anti-replay et protection SSRF.
-5. Aucun log d'IP, aucune base de données : le M0 est volontairement en
-   mémoire et perd son état au redémarrage.
+5. Aucun log d'IP. Les acteurs, abonnés et activités sont persistés dans
+   SQLite (WAL) et survivent aux redémarrages.
 
 Le M0 n'est **pas** le relais de production. Voir `docs/interop-report.md`
 pour les résultats et les écarts.

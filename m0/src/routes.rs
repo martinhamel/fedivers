@@ -468,19 +468,20 @@ async fn receive_follow(
         return Ok(());
     };
 
+    let follower = Follower {
+        actor_id: remote.id.clone(),
+        inbox: remote.inbox.clone(),
+        shared_inbox: remote.shared_inbox.clone(),
+        follow_id: activity["id"].as_str().map(str::to_string),
+    };
     let (transport, local_id) = {
         let mut local = local.lock().await;
-        local.followers.insert(
-            remote.id.clone(),
-            Follower {
-                actor_id: remote.id.clone(),
-                inbox: remote.inbox.clone(),
-                shared_inbox: remote.shared_inbox.clone(),
-                follow_id: activity["id"].as_str().map(str::to_string),
-            },
-        );
+        local.followers.insert(remote.id.clone(), follower.clone());
         (local.transport.clone(), local.id.clone())
     };
+    if let Err(error) = state.db.upsert_follower(&local_id, &follower) {
+        tracing::warn!(error = %error, "persistance du follower impossible");
+    }
     tracing::info!(follower = %remote.id, local = %local_id, "nouvel abonné");
 
     let accept = json!({
@@ -516,18 +517,26 @@ async fn receive_undo(
     if inner["type"].as_str() == Some("Follow") {
         if let Some(target_id) = inner["object"].as_str() {
             if let Some(local) = state.actor_by_id(target_id).await {
-                let mut local = local.lock().await;
-                // N'enlever l'abonné que si l'Undo concerne le Follow courant :
-                // un Undo d'une ancienne demande peut arriver après un nouveau
-                // Follow et ne doit pas le supprimer.
-                let should_remove = match (inner["id"].as_str(), local.followers.get(remote.id.as_str())) {
-                    (Some(undo_id), Some(follower)) => {
-                        follower.follow_id.as_deref().map_or(true, |current| current == undo_id)
+                let (local_id, removed) = {
+                    let mut local = local.lock().await;
+                    // N'enlever l'abonné que si l'Undo concerne le Follow courant :
+                    // un Undo d'une ancienne demande peut arriver après un nouveau
+                    // Follow et ne doit pas le supprimer.
+                    let should_remove = match (inner["id"].as_str(), local.followers.get(remote.id.as_str())) {
+                        (Some(undo_id), Some(follower)) => {
+                            follower.follow_id.as_deref().map_or(true, |current| current == undo_id)
+                        }
+                        _ => true,
+                    };
+                    if should_remove {
+                        local.followers.remove(remote.id.as_str());
                     }
-                    _ => true,
+                    (local.id.clone(), should_remove)
                 };
-                if should_remove {
-                    local.followers.remove(remote.id.as_str());
+                if removed {
+                    if let Err(error) = state.db.delete_follower(&local_id, remote.id.as_str()) {
+                        tracing::warn!(error = %error, "suppression du follower impossible");
+                    }
                 }
             }
         }
@@ -579,12 +588,17 @@ async fn queue_for_locals(
 
     for recipient in recipients {
         let mut actor = recipient.lock().await;
+        let actor_id = actor.id.clone();
         if !actor.inbox.iter().any(|record| record.id == id) {
-            actor.inbox.push(ActivityRecord {
+            let record = ActivityRecord {
                 id: id.clone(),
                 at: Utc::now(),
                 activity: activity.clone(),
-            });
+            };
+            actor.inbox.push(record.clone());
+            if let Err(error) = state.db.insert_activity(&actor_id, "in", &record) {
+                tracing::warn!(error = %error, "persistance de l'inbox impossible");
+            }
         }
     }
 
@@ -872,11 +886,17 @@ async fn api_create(
         if target == "Follow" {
             if let Some(object) = activity["object"].as_str() {
                 actor.following.insert(object.to_string());
+                if let Err(error) = state.db.upsert_following(&actor.id, object) {
+                    tracing::warn!(error = %error, "persistance du following impossible");
+                }
             }
         }
         if target == "Move" {
             if let Some(moved_to) = activity["target"].as_str() {
                 actor.moved_to = Some(moved_to.to_string());
+                if let Err(error) = state.db.upsert_actor(&actor) {
+                    tracing::warn!(error = %error, "persistance du Move impossible");
+                }
             }
         }
     }
@@ -896,11 +916,15 @@ async fn api_create(
         })));
     }
 
-    actor.outbox.push(ActivityRecord {
+    let outbox_record = ActivityRecord {
         id: activity_id.clone(),
         at: Utc::now(),
         activity: activity.clone(),
-    });
+    };
+    actor.outbox.push(outbox_record.clone());
+    if let Err(error) = state.db.insert_activity(&actor.id, "out", &outbox_record) {
+        tracing::warn!(error = %error, "persistance de l'outbox impossible");
+    }
 
     let transport = actor.transport.clone();
     let local_id = actor.id.clone();

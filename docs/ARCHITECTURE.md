@@ -52,7 +52,8 @@ fedivers/
 │   │   ├── keys.rs             Ed25519, RSA, Multikey
 │   │   ├── proof.rs            FEP-8b32 / eddsa-jcs-2022
 │   │   ├── httpsig.rs          HTTP Signatures draft-cavage
-│   │   ├── store.rs            état en mémoire
+│   │   ├── store.rs            cache mémoire hydraté depuis SQLite
+│   │   ├── db.rs               persistance SQLite (acteurs, abonnés, activités)
 │   │   ├── federation.rs       fetch, vérification, livraison
 │   │   ├── routes.rs           surface HTTP ActivityPub + API client
 │   │   └── bin/m0_cli.rs       simule la PWA
@@ -96,8 +97,9 @@ les futurs crates :
 | `bin/m0_cli.rs` | `fedivers-client` + PWA |
 | `tests/` | `fedivers-e2e` |
 
-`store.rs` est en mémoire : un redémarrage du conteneur perd acteurs, abonnés et
-files. C'est normal en M0 ; M2 introduit SQLite.
+`store.rs` est le cache mémoire ; `db.rs` persiste acteurs, abonnés, following
+et activités dans SQLite (WAL) sous `M0_DATA_DIR`. Au démarrage, le cache est
+hydraté depuis la base. Seules les sessions et challenges restent éphémères.
 
 ### `deploy/m0/`
 

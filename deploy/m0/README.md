@@ -121,7 +121,8 @@ Consigner les résultats dans `docs/interop-report.md`.
 
 ## Limites connues du M0
 
-- état en mémoire : un redémarrage du relais perd acteurs, abonnés et files ;
+- état persistant dans SQLite (`M0_DATA_DIR`, volume `m0_data`) ; un redémarrage
+  conserve acteurs, abonnés et activités (sessions/challenges éphémères) ;
 - pas de PoW, pas de quotas, pas de médias, pas de pagination ;
 - `Move` est émis mais la migration des abonnés n'est pas orchestrée ;
 - une seule clé de transport par acteur, générée à la volée ;

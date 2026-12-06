@@ -80,7 +80,7 @@ impl Config {
             domain: url.host_str().unwrap_or("127.0.0.1").to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
             bind: "127.0.0.1:0".parse().unwrap(),
-            data_dir: std::env::temp_dir().join("fedivers-m0-test"),
+            data_dir: std::env::temp_dir().join(format!("fedivers-m0-test-{}", uuid::Uuid::new_v4())),
             allow_private_network: true,
             allow_http: true,
             tls_insecure: true,

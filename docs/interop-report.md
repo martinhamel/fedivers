@@ -23,6 +23,7 @@ Statut : **à remplir** après exécution du M0.
 | Acteur | `@alice@fedivers.veloinfo.quebec` |
 | Abonné | `@MartinNHamel@mastodon.social` |
 | Post | `https://mastodon.social/@alice@fedivers.veloinfo.quebec/117741117320584040` |
+| Persistance | ✅ `docker restart` : acteur 200, `followers: 1`, outbox conservée, même clé |
 
 Deux problèmes réels ont été corrigés pendant ce déploiement :
 

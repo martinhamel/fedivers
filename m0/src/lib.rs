@@ -1,4 +1,5 @@
 pub mod config;
+pub mod db;
 pub mod federation;
 pub mod httpsig;
 pub mod keys;
