@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke test du spike, sans Docker : démarre le relais, crée une identité,
+# Smoke test du relais M0, sans Docker : démarre le relais, crée une identité,
 # publie une note, lit l'outbox.
 set -euo pipefail
 
@@ -12,12 +12,12 @@ KEY="$DATA/alice.key"
 RELAY="http://127.0.0.1:$PORT"
 ACTOR="$RELAY/users/alice"
 
-export SPIKE_BASE_URL="$RELAY"
-export SPIKE_DOMAIN="127.0.0.1:$PORT"
-export SPIKE_BIND="127.0.0.1:$PORT"
-export SPIKE_ALLOW_HTTP=1
-export SPIKE_ALLOW_PRIVATE_NETWORK=1
-export SPIKE_DATA_DIR="$DATA/relay"
+export M0_BASE_URL="$RELAY"
+export M0_DOMAIN="127.0.0.1:$PORT"
+export M0_BIND="127.0.0.1:$PORT"
+export M0_ALLOW_HTTP=1
+export M0_ALLOW_PRIVATE_NETWORK=1
+export M0_DATA_DIR="$DATA/relay"
 
 cleanup() {
   if [[ -n "${PID:-}" ]]; then
@@ -29,7 +29,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "→ démarrage du relais sur $RELAY"
-cargo run -q -p fedivers-spike --bin fedivers-spike &
+cargo run -q -p fedivers-m0 --bin fedivers-m0 &
 PID=$!
 
 for _ in $(seq 1 300); do
@@ -40,7 +40,7 @@ for _ in $(seq 1 300); do
 done
 curl -fsS "$RELAY/health" >/dev/null
 
-CLI=(cargo run -q -p fedivers-spike --bin fedivers-spike-cli --)
+CLI=(cargo run -q -p fedivers-m0 --bin fedivers-m0-cli --)
 
 echo "→ génération de la clé"
 "${CLI[@]}" keygen --out "$KEY" --force

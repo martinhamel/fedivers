@@ -27,35 +27,35 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let domain = env::var("SPIKE_DOMAIN").unwrap_or_else(|_| "relay.test".to_string());
-        let base_url = env::var("SPIKE_BASE_URL").unwrap_or_else(|_| format!("https://{domain}"));
+        let domain = env::var("M0_DOMAIN").unwrap_or_else(|_| "relay.test".to_string());
+        let base_url = env::var("M0_BASE_URL").unwrap_or_else(|_| format!("https://{domain}"));
         let base_url = base_url.trim_end_matches('/').to_string();
-        let bind = env::var("SPIKE_BIND")
+        let bind = env::var("M0_BIND")
             .unwrap_or_else(|_| "0.0.0.0:8080".to_string())
             .parse()
-            .context("SPIKE_BIND invalide")?;
-        let data_dir = env::var("SPIKE_DATA_DIR")
+            .context("M0_BIND invalide")?;
+        let data_dir = env::var("M0_DATA_DIR")
             .unwrap_or_else(|_| "./data".to_string())
             .into();
-        let allow_private_network = env_flag("SPIKE_ALLOW_PRIVATE_NETWORK");
-        let allow_http = env_flag("SPIKE_ALLOW_HTTP");
-        let tls_insecure = env_flag("SPIKE_TLS_INSECURE");
-        let ca_file = env::var("SPIKE_CA_FILE").ok().map(PathBuf::from);
-        let delivery_attempts = env::var("SPIKE_DELIVERY_ATTEMPTS")
+        let allow_private_network = env_flag("M0_ALLOW_PRIVATE_NETWORK");
+        let allow_http = env_flag("M0_ALLOW_HTTP");
+        let tls_insecure = env_flag("M0_TLS_INSECURE");
+        let ca_file = env::var("M0_CA_FILE").ok().map(PathBuf::from);
+        let delivery_attempts = env::var("M0_DELIVERY_ATTEMPTS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3);
-        let delivery_timeout_secs = env::var("SPIKE_DELIVERY_TIMEOUT_SECS")
+        let delivery_timeout_secs = env::var("M0_DELIVERY_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(10);
-        let retention_secs = env::var("SPIKE_RETENTION_SECS")
+        let retention_secs = env::var("M0_RETENTION_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(30 * 24 * 3600);
 
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-            anyhow::bail!("SPIKE_BASE_URL doit commencer par http:// ou https://");
+            anyhow::bail!("M0_BASE_URL doit commencer par http:// ou https://");
         }
 
         Ok(Self {
@@ -80,7 +80,7 @@ impl Config {
             domain: url.host_str().unwrap_or("127.0.0.1").to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
             bind: "127.0.0.1:0".parse().unwrap(),
-            data_dir: std::env::temp_dir().join("fedivers-spike-test"),
+            data_dir: std::env::temp_dir().join("fedivers-m0-test"),
             allow_private_network: true,
             allow_http: true,
             tls_insecure: true,

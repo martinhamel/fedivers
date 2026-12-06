@@ -1,22 +1,46 @@
 #!/usr/bin/env bash
-# Démarre l'environnement Mastodon 4.7 + relais spike.
+# Démarre l'environnement Mastodon 4.7 + relais M0 avec Compose.
+# Podman est utilisé en priorité ; Docker Compose reste supporté.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if command -v docker >/dev/null 2>&1; then
-  COMPOSE=(docker compose)
-  export HOST_GATEWAY=host-gateway
-elif command -v podman >/dev/null 2>&1; then
+if command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
   COMPOSE=(podman compose)
-  export HOST_GATEWAY=host.containers.internal
+elif command -v podman-compose >/dev/null 2>&1; then
+  COMPOSE=(podman-compose)
+elif command -v docker >/dev/null 2>&1; then
+  COMPOSE=(docker compose)
 else
-  echo "Docker ou Podman est requis." >&2
+  echo "Podman (recommandé) ou Docker est requis." >&2
   exit 1
 fi
 
-COMPOSE_FILE="$ROOT/deploy/spike/docker-compose.yml"
+# Le 443 est géré par un ingress externe. Le compose n'expose que ce port
+# interne, sur lequel l'ingress forwarde mastodon.test et relay.test.
+export INTERNAL_HTTPS_PORT="${INTERNAL_HTTPS_PORT:-8443}"
+export RELAY_DOMAIN="${RELAY_DOMAIN:-relay.test}"
+export MASTODON_DOMAIN="${MASTODON_DOMAIN:-mastodon.test}"
+export MASTODON_HOST="$MASTODON_DOMAIN"
+export RELAY_HOST="$RELAY_DOMAIN"
+
+COMPOSE_FILE="$ROOT/deploy/m0/compose.yaml"
+
+if [[ -f "$ROOT/deploy/m0/.env.production" ]] \
+   && ! grep -qx "LOCAL_DOMAIN=$MASTODON_HOST" "$ROOT/deploy/m0/.env.production"; then
+  cat >&2 <<EOF
+deploy/m0/.env.production existe avec un autre LOCAL_DOMAIN.
+Pour repartir de zéro :
+
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" down -v
+  rm deploy/m0/.env.production
+
+puis relancez ce script. (Les secrets de chiffrement Mastodon sont liés à ce
+fichier : ne le supprimez pas si vous avez des données à conserver.)
+EOF
+  exit 1
+fi
 
 "$ROOT/scripts/gen-dev-certs.sh"
 "$ROOT/scripts/gen-mastodon-env.sh"
@@ -38,29 +62,46 @@ done
 echo "→ migrations Mastodon"
 "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm web bundle exec rails db:migrate
 
+echo "→ rôles et acteur d'instance"
+"${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm web bundle exec rails db:seed
+
 echo "→ démarrage de la pile"
 "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
 
 echo "→ attente de Mastodon"
 for _ in $(seq 1 120); do
-  if curl -kfsS https://mastodon.test/health >/dev/null 2>&1; then
+  if curl -kfsS --connect-to "$MASTODON_DOMAIN:443:127.0.0.1:$INTERNAL_HTTPS_PORT" "https://$MASTODON_DOMAIN/health" >/dev/null 2>&1; then
     break
   fi
   sleep 2
 done
 
-echo "→ création de bob@mastodon.test"
+echo "→ création de bob"
 # Le mot de passe est généré aléatoirement et affiché ci-dessous.
 "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm web \
-  bin/tootctl accounts create bob --email bob@mastodon.test --confirmed --role Owner || true
+  bin/tootctl accounts create bob --email bob@mailinator.com --confirmed --approve --role Owner || true
 
-cat <<'EOF'
+cat <<EOF
 
 OK.
 
-  Mastodon : https://mastodon.test  (bob@mastodon.test, mot de passe affiché ci-dessus)
-  Relais   : https://relay.test
+  Mastodon : https://$MASTODON_HOST  (utilisateur bob, mot de passe affiché ci-dessus)
+  Relais   : https://$RELAY_HOST
 
-Pensez à ajouter « 127.0.0.1 mastodon.test relay.test » dans /etc/hosts.
-Le certificat de dev est dans deploy/spike/certs/ca.pem.
+Public (via votre ingress 443) :
+  Mastodon : https://$MASTODON_DOMAIN
+  Relais   : https://$RELAY_DOMAIN
+
+Interne (diagnostic) :
+  Mastodon : https://$MASTODON_DOMAIN:$INTERNAL_HTTPS_PORT
+  Relais   : https://$RELAY_DOMAIN:$INTERNAL_HTTPS_PORT
+
+Votre ingress doit forwarder $MASTODON_DOMAIN et $RELAY_DOMAIN (443)
+vers 127.0.0.1:$INTERNAL_HTTPS_PORT (TLS passthrough ou re-encrypt).
+Le certificat de dev est dans deploy/m0/certs/ca.pem.
+
+Pour arrêter et tout supprimer :
+
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" down -v
+  rm deploy/m0/.env.production
 EOF

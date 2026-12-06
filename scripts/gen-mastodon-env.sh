@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Génère deploy/spike/.env.production avec des secrets neufs et des clés VAPID.
+# Génère deploy/m0/.env.production avec des secrets neufs et des clés VAPID.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIR="$ROOT/deploy/spike"
+DIR="$ROOT/deploy/m0"
 TARGET="$DIR/.env.production"
 TMP="$(mktemp)"
 trap 'rm -f "$TMP" "$TMP.vapid"' EXIT
+
+mastodon_host="${MASTODON_HOST:-mastodon.test}"
 
 if [[ -f "$TARGET" ]]; then
   echo "$TARGET existe déjà (supprimez-le pour le régénérer)"
@@ -47,7 +49,7 @@ vapid_private="$(printf '%s' "$vapid_private_hex" | xxd -r -p | b64url)"
 vapid_public="$(openssl ec -in "$TMP.vapid" -pubout -outform DER 2>/dev/null | tail -c 65 | b64url)"
 
 cat > "$TARGET" <<EOF
-LOCAL_DOMAIN=mastodon.test
+LOCAL_DOMAIN=$mastodon_host
 LOCAL_HTTPS=true
 RAILS_ENV=production
 
@@ -83,7 +85,7 @@ SESSION_RETENTION_PERIOD=31556952
 SSL_CERT_FILE=/certs/ca-bundle.pem
 NODE_EXTRA_CA_CERTS=/certs/ca-bundle.pem
 
-ALLOWED_PRIVATE_ADDRESSES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128
+ALLOWED_PRIVATE_ADDRESSES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,127.0.0.1/32,::1/128
 
 RAILS_SERVE_STATIC_FILES=true
 WEB_CONCURRENCY=1

@@ -7,12 +7,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{SecondsFormat, Utc};
 use clap::{Parser, Subcommand};
-use fedivers_spike::{keys::IdentityKey, proof};
+use fedivers_m0::{keys::IdentityKey, proof};
 use serde_json::{json, Value};
 use url::Url;
 
 #[derive(Parser)]
-#[command(name = "fedivers-spike-cli", about = "Client de test pour le spike M0")]
+#[command(name = "fedivers-m0-cli", about = "Client de test pour M0")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -294,7 +294,7 @@ async fn inbox(relay: String, actor: String, key_path: PathBuf) -> Result<()> {
         .as_str()
         .ok_or_else(|| anyhow!("session sans jeton"))?;
 
-    let response = reqwest::Client::new()
+    let response = http_client()?
         .get(format!("{relay}/api/inbox"))
         .bearer_auth(token)
         .send()
@@ -311,7 +311,7 @@ async fn inbox(relay: String, actor: String, key_path: PathBuf) -> Result<()> {
 
 async fn show_actor(relay: String, username: String) -> Result<()> {
     let relay = normalize(&relay);
-    let response = reqwest::Client::new()
+    let response = http_client()?
         .get(format!("{relay}/users/{username}"))
         .header("accept", "application/activity+json")
         .send()
@@ -365,7 +365,7 @@ fn write_key(path: &Path, key: &IdentityKey) -> Result<()> {
 }
 
 async fn post_json(url: &str, body: &Value) -> Result<Value> {
-    let response = reqwest::Client::new()
+    let response = http_client()?
         .post(url)
         .header("content-type", "application/json")
         .header("accept", "application/json")
@@ -379,4 +379,35 @@ async fn post_json(url: &str, body: &Value) -> Result<Value> {
         bail!("POST {url} : HTTP {status} — {text}");
     }
     serde_json::from_str(&text).with_context(|| format!("réponse JSON invalide de {url}"))
+}
+
+fn http_client() -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+
+    if let Ok(path) = std::env::var("M0_CA_FILE") {
+        let pem = fs::read(&path).with_context(|| format!("lecture de la CA {path}"))?;
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+    }
+
+    if std::env::var("M0_TLS_INSECURE")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+    {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    // Permet de tester sans /etc/hosts : M0_RESOLVE="relay.test=127.0.0.1:8443".
+    if let Ok(resolve) = std::env::var("M0_RESOLVE") {
+        for entry in resolve.split(',') {
+            let (host, address) = entry
+                .split_once('=')
+                .ok_or_else(|| anyhow!("M0_RESOLVE attend host=ip:port"))?;
+            let address = address
+                .parse()
+                .with_context(|| format!("M0_RESOLVE invalide : {entry}"))?;
+            builder = builder.resolve(host.trim(), address);
+        }
+    }
+
+    builder.build().context("construction du client HTTP")
 }

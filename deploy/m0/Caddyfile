@@ -1,4 +1,4 @@
-mastodon.test {
+mastodon.test:{$CADDY_HTTPS_PORT:8443} {
 	tls /certs/mastodon.test.pem /certs/mastodon.test-key.pem
 
 	handle /api/v1/streaming/* {
@@ -8,7 +8,7 @@ mastodon.test {
 	reverse_proxy web:3000
 }
 
-relay.test {
+relay.test:{$CADDY_HTTPS_PORT:8443} {
 	tls /certs/relay.test.pem /certs/relay.test-key.pem
-	reverse_proxy spike:8080
+	reverse_proxy m0:8080
 }

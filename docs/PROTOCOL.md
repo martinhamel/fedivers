@@ -1,7 +1,7 @@
 # Protocole fedivers — spec de travail (M0)
 
-Statut : **brouillon de travail**, validé par le spike d'interop. Les sections
-marquées « spike » décrivent ce que le code de `spike/` implémente réellement ;
+Statut : **brouillon de travail**, validé par le jalon M0. Les sections
+marquées « M0 » décrivent ce que le code de `m0/` implémente réellement ;
 les autres sont des décisions à figer en M1/M2.
 
 ## 1. Objectifs et non-objectifs
@@ -66,12 +66,12 @@ Chaque compte possède **deux clés** :
 - L'identité est générée dans le client (WASM). Elle ne transite jamais en
   clair vers le relais.
 - La clé de transport est générée par le relais à la création du compte. Elle
-  est stockée chiffrée au repos en production (le spike la garde en mémoire).
+  est stockée chiffrée au repos en production (le relais M0 la garde en mémoire).
 - Rotation : l'ancienne clé d'identité reste listée dans `assertionMethod` avec
   une date d'expiration, le temps que les caches expirent. Une preuve peut être
   répudiée en retirant la clé.
 - Sauvegarde : export chiffré (Argon2id + XChaCha20-Poly1305) ou QR code. Le
-  format exact est défini en M3 ; le spike utilise un fichier de 32 octets en
+  format exact est défini en M3 ; le relais M0 utilise un fichier de 32 octets en
   base64 (outil de test uniquement).
 
 Encodage Multikey (FEP-521a) : préfixe multicodec `0xed01`, puis la clé
@@ -225,12 +225,12 @@ FEP-8b32 valide. Un jeton volé permet de lire la file, pas de publier.
 | `GET /api/events` | WebSocket/SSE (M2) |
 
 En production, `POST /api/accounts` exige une preuve de travail : trouver un
-nonce tel que `SHA-256(challenge || nonce)` ait 20 zéros de tête. Le spike
+nonce tel que `SHA-256(challenge || nonce)` ait 20 zéros de tête. Le relais M0
 l'omet (outil de test).
 
 ## 8. Relais
 
-- **Stockage** : SQLite en WAL (M2), un seul binaire. Le spike est en mémoire.
+- **Stockage** : SQLite en WAL (M2), un seul binaire. Le relais M0 est en mémoire.
 - **Rétention** : objets et files 30 jours par défaut ; médias 30 jours ;
   compte inactif supprimé après 90 jours avec préavis.
 - **Quotas** : 50 Mo par acteur (v1), taille d'objet 1 Mo, corps HTTP 2 Mo.
@@ -325,7 +325,11 @@ Objet opaque transporté comme n'importe quel `Create` :
 
 ## 14. Déploiement
 
-- Un binaire + SQLite + Caddy (TLS). `docker compose` fourni pour le spike.
+- Un binaire + SQLite + Caddy (TLS). `compose.yaml` fourni pour le M0
+  (Podman Compose par défaut, Docker Compose supporté).
+- Le **443 public est terminé par un ingress externe** (hors application) ; le
+  relais écoute sur un port interne (`8080`/`8443`) et `base_url` est l'URL
+  publique sans port.
 - Configuration par variables d'environnement, validée au démarrage.
 - Migrations embarquées (`sqlx::migrate!`) en M2.
 - Sauvegarde : snapshot SQLite + miroir des médias content-addressed.

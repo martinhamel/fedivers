@@ -1,21 +1,21 @@
 [package]
-name = "fedivers-spike"
+name = "fedivers-m0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Spike ActivityPub à clés côté client (M0)"
+description = "M0 : relais ActivityPub à clés côté client"
 
 [lib]
-name = "fedivers_spike"
+name = "fedivers_m0"
 path = "src/lib.rs"
 
 [[bin]]
-name = "fedivers-spike"
+name = "fedivers-m0"
 path = "src/main.rs"
 
 [[bin]]
-name = "fedivers-spike-cli"
-path = "src/bin/spike_cli.rs"
+name = "fedivers-m0-cli"
+path = "src/bin/m0_cli.rs"
 
 [dependencies]
 anyhow = "1"

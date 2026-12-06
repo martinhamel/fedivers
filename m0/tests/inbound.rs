@@ -6,7 +6,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use fedivers_spike::{
+use fedivers_m0::{
     config::Config,
     httpsig,
     keys::{self, IdentityKey},

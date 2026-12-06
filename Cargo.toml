@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["spike"]
+members = ["m0"]
 
 [workspace.package]
 version = "0.1.0"

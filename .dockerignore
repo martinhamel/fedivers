@@ -3,8 +3,8 @@ target
 .jj
 .direnv
 data
-deploy/spike/certs
-deploy/spike/.env.production
-deploy/spike/postgres*
-deploy/spike/redis
-deploy/spike/public
+deploy/m0/certs
+deploy/m0/.env.production
+deploy/m0/postgres*
+deploy/m0/redis
+deploy/m0/public

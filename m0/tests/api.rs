@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use fedivers_spike::{
+use fedivers_m0::{
     config::Config,
     httpsig,
     keys::{self, IdentityKey},

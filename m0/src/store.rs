@@ -67,7 +67,7 @@ impl Actor {
             "type": "Person",
             "preferredUsername": self.username,
             "name": self.username,
-            "summary": "Compte de test fedivers (spike M0)",
+            "summary": "Compte de test fedivers (M0)",
             "url": self.id,
             "inbox": format!("{}/inbox", self.id),
             "outbox": format!("{}/outbox", self.id),
@@ -159,7 +159,7 @@ impl AppState {
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::limited(3))
-            .user_agent(concat!("fedivers-spike/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("fedivers-m0/", env!("CARGO_PKG_VERSION")));
 
         if let Some(ca_file) = &config.ca_file {
             let pem = std::fs::read(ca_file)

@@ -253,7 +253,7 @@ async fn nodeinfo(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> 
     Ok(Json(json!({
         "version": "2.1",
         "software": {
-            "name": "fedivers-spike",
+            "name": "fedivers-m0",
             "version": env!("CARGO_PKG_VERSION"),
         },
         "protocols": ["activitypub"],

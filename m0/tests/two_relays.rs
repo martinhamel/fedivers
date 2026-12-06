@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use fedivers_spike::{config::Config, keys::IdentityKey, proof, routes, store::AppState};
+use fedivers_m0::{config::Config, keys::IdentityKey, proof, routes, store::AppState};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use url::Url;

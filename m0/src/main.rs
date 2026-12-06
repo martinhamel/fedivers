@@ -1,5 +1,5 @@
 use anyhow::Result;
-use fedivers_spike::{config::Config, routes, store::AppState};
+use fedivers_m0::{config::Config, routes, store::AppState};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[tokio::main]
@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
         bind = %config.bind,
         domain = %config.domain,
         base_url = %config.base_url,
-        "fedivers-spike à l'écoute"
+        "fedivers-m0 à l'écoute"
     );
 
     axum::serve(listener, app)
