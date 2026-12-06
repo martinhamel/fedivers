@@ -39,6 +39,24 @@ fn clear_session() {
     }
 }
 
+fn slugify(value: &str) -> String {
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for c in value.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_underscore = false;
+        } else if !last_underscore && !out.is_empty() {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out.chars().take(30).collect()
+}
+
 fn default_relay() -> String {
     web_sys::window()
         .and_then(|window| window.location().origin().ok())
@@ -85,8 +103,7 @@ fn App() -> impl IntoView {
 
     let on_create = move |_| {
         let relay = relay.get();
-        let username = username.get();
-        let username = username.trim().to_string();
+        let username = slugify(&username.get());
         if username.is_empty() {
             set_status.set("Choisis un nom d’utilisateur.".to_string());
             return;
@@ -203,10 +220,11 @@ fn App() -> impl IntoView {
                     on:input=move |ev| set_relay.set(event_target_value(&ev))
                 /></label>
                 <label>"Nom d’utilisateur" <input
-                    placeholder="pwa"
+                    placeholder="martin_hamel"
                     prop:value=move || username.get()
                     on:input=move |ev| set_username.set(event_target_value(&ev))
                 /></label>
+                <p class="hint">"Identifiant : " {move || slugify(&username.get())}</p>
                 <button class="primary" on:click=on_create>"Créer mon compte"</button>
 
                 <details>
@@ -317,6 +335,7 @@ button.primary { background: #8a4b1f; border-color: #8a4b1f; color: #fff; }
 button:hover { filter: brightness(.97); }
 details { margin-top: 1rem; color: #5d4e3e; }
 summary { cursor: pointer; }
+.hint { color: #7a6a58; font-size: .85rem; margin: -.3rem 0 .8rem; }
 .status { min-height: 1.2rem; color: #8a4b1f; font-size: .9rem; }
 .post p { margin: 0 0 .4rem; white-space: pre-wrap; }
 .post time { color: #8b7b69; font-size: .78rem; }

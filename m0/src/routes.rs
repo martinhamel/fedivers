@@ -656,6 +656,9 @@ async fn register(
         })
         .unwrap_or_default();
 
+    crate::store::validate_username(&username)
+        .map_err(|error| AppError::bad(error.to_string()))?;
+
     let actor_id = format!("{}/users/{username}", state.config.base_url);
     let key_id = format!("{actor_id}#identity");
     let verified = proof::verify_document(&request, |method| {
@@ -666,7 +669,17 @@ async fn register(
         return Err(AppError::bad("proofPurpose inattendu"));
     }
 
-    let actor = state.register(&username, identity, also_known_as).await?;
+    let actor = state
+        .register(&username, identity, also_known_as)
+        .await
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.contains("déjà pris") {
+                AppError::conflict(message)
+            } else {
+                AppError::internal(error)
+            }
+        })?;
     let json = actor.lock().await.to_actor_json(&state.config.base_url);
     Ok((StatusCode::CREATED, ap_json(json)).into_response())
 }
