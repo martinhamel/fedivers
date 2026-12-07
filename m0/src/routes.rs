@@ -1029,6 +1029,25 @@ async fn api_timeline(
     // la carte de citation (`quote` / `quoteUri`).
     let mut actors: HashMap<String, Value> = HashMap::new();
     for item in &mut items {
+        if item["type"].as_str() == Some("Announce") {
+            if let Some(actor) = item["actor"].as_str().map(str::to_string) {
+                if let Some(meta) = actor_metadata(&state, &actor, &mut actors).await {
+                    item["_actor"] = meta;
+                }
+            }
+            let target = item["object"].as_str().map(str::to_string);
+            if let Some(target) = target {
+                if let Ok(mut boosted) = federation::fetch_object(&state, &target).await {
+                    enrich_object(&state, &mut boosted, &mut actors).await;
+                    item["_object"] = boosted;
+                }
+            } else if item["object"].is_object() {
+                let mut boosted = item["object"].clone();
+                enrich_object(&state, &mut boosted, &mut actors).await;
+                item["_object"] = boosted;
+            }
+            continue;
+        }
         let meta = if let Some(object) = item.get_mut("object") {
             enrich_object(&state, object, &mut actors).await;
             object.get("_actor").cloned()

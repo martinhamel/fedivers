@@ -707,7 +707,11 @@ fn load_thread(
     });
 }
 
-fn quote_card(quote: Value, open_profile: Callback<String>) -> impl IntoView {
+fn embedded_post(
+    quote: Value,
+    label: &'static str,
+    open_profile: Callback<String>,
+) -> impl IntoView {
     let author = quote
         .get("attributedTo")
         .and_then(Value::as_str)
@@ -750,7 +754,7 @@ fn quote_card(quote: Value, open_profile: Callback<String>) -> impl IntoView {
         <div class="quote-card">
             <div class="quote-head">
                 {avatar}
-                <span class="quote-label">"Citation"</span>
+                <span class="quote-label">{label}</span>
                 <a
                     class="author"
                     href=author_for_href
@@ -781,7 +785,7 @@ fn quote_card(quote: Value, open_profile: Callback<String>) -> impl IntoView {
                     {images.into_iter().map(|(image_url, alt)| {
                         let href = image_url.clone();
                         view! {
-                            <a href=href target="_blank" rel="noreferrer">
+                            <a href=href target="_blank" rel="noreferrer" on:click=|ev| ev.stop_propagation()>
                                 <img src=image_url alt=alt loading="lazy" referrerpolicy="no-referrer" />
                             </a>
                         }
@@ -912,7 +916,7 @@ fn thread_items_view(
                             }
                         }
                     ></div>
-                    {quote.map(|quote| quote_card(quote, open_profile.clone()))}
+                    {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone()))}
                     {(!images.is_empty()).then(|| view! {
                         <div class="media-grid">
                             {images.into_iter().map(|(image_url, alt)| {
@@ -973,6 +977,8 @@ fn App() -> impl IntoView {
     let (thread_focus, set_thread_focus) = signal(None::<String>);
     let (thread_status, set_thread_status) = signal(String::new());
     let (thread_pushed, set_thread_pushed) = signal(false);
+    let (composer_open, set_composer_open) = signal(false);
+    let (search_open, set_search_open) = signal(false);
     let (view_open, set_view_open) = signal(false);
     let (_, set_view_actor) = signal(None::<String>);
     let (view_data, set_view_data) = signal(None::<Value>);
@@ -1451,6 +1457,7 @@ fn App() -> impl IntoView {
                 Ok(client) => match client.post(&text).await {
                     Ok(_) => {
                         set_content.set(String::new());
+                        set_composer_open.set(false);
                         refresh(Some(stored), set_items, set_status);
                     }
                     Err(error) => set_status.set(format!("Erreur : {error}")),
@@ -1628,6 +1635,16 @@ fn App() -> impl IntoView {
                 </details>
             </section>
 
+            <div class="toolbar">
+                <button class="primary" on:click=move |_| set_composer_open.update(|open| *open = !*open)>
+                    "Composer"
+                </button>
+                <button on:click=move |_| set_search_open.update(|open| *open = !*open)>
+                    "Chercher"
+                </button>
+            </div>
+
+            {move || composer_open.get().then(|| view! {
             <section class="card">
                 <label>"Nouveau message (Markdown)" <textarea
                     rows="3"
@@ -1636,9 +1653,12 @@ fn App() -> impl IntoView {
                     on:input=move |ev| set_content.set(event_target_value(&ev))
                 ></textarea></label>
                 <button class="primary" on:click=on_post>"Publier"</button>
+                <button on:click=move |_| set_composer_open.set(false)>"Annuler"</button>
                 <p class="status">{move || status.get()}</p>
             </section>
+            })}
 
+            {move || search_open.get().then(|| view! {
             <section class="card">
                 <label>"Rechercher un compte" <input
                     placeholder="@MartinNHamel@mastodon.social"
@@ -1722,11 +1742,82 @@ fn App() -> impl IntoView {
                     }).collect_view()}
                 </div>
             </section>
+            })}
 
             <section class="timeline">
                 {move || {
                     items.get().into_iter().filter_map(|item| {
-                        if item.get("type").and_then(Value::as_str) != Some("Create") {
+                        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        if kind == "Announce" {
+                            let booster = item.get("actor").and_then(Value::as_str).unwrap_or("");
+                            let booster_handle = actor_handle(booster);
+                            let booster_initial = booster_handle
+                                .chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string();
+                            let booster_icon = item
+                                .get("_actor")
+                                .and_then(|actor| actor.get("icon"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let booster_avatar = match booster_icon {
+                                Some(src) => view! {
+                                    <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                }
+                                .into_any(),
+                                None => view! {
+                                    <span class="avatar avatar-fallback small">{booster_initial}</span>
+                                }
+                                .into_any(),
+                            };
+                            let published = item.get("published").and_then(Value::as_str).unwrap_or("");
+                            let boosted = item.get("_object").cloned();
+                            let boosted_id = boosted
+                                .as_ref()
+                                .and_then(|object| object.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let class = if boosted_id.is_some() {
+                                "post clickable boost"
+                            } else {
+                                "post boost"
+                            };
+                            let boosted_view = boosted.map(|object| {
+                                embedded_post(object, "Partagé", open_profile_cb).into_any()
+                            });
+                            return Some(view! {
+                                <article
+                                    class=class
+                                    title="Ouvrir la discussion"
+                                    on:click=move |_| {
+                                        if let Some(id) = boosted_id.clone() {
+                                            load_thread(
+                                                session.get(),
+                                                id,
+                                                true,
+                                                set_thread_open,
+                                                set_thread_items,
+                                                set_thread_focus,
+                                                set_thread_status,
+                                                set_thread_pushed,
+                                            );
+                                        }
+                                    }
+                                >
+                                    <p class="boost-context">
+                                        {booster_avatar}
+                                        <strong>{format!("@{booster_handle}")}</strong>
+                                        <span>" a partagé"</span>
+                                        <time>{published.to_string()}</time>
+                                    </p>
+                                    {boosted_view}
+                                </article>
+                            }
+                            .into_any());
+                        }
+                        if kind != "Create" {
                             return None;
                         }
                         let object = item.get("object")?;
@@ -1821,7 +1912,7 @@ fn App() -> impl IntoView {
                                         }
                                     }
                                 ></div>
-                                {quote.map(|quote| quote_card(quote, open_profile_cb))}
+                                {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb))}
                                 {(!images.is_empty()).then(|| view! {
                                     <div class="media-grid">
                                         {images.into_iter().map(|(image_url, alt)| {
@@ -1840,7 +1931,8 @@ fn App() -> impl IntoView {
                                     </div>
                                 })}
                             </article>
-                        })
+                        }
+                        .into_any())
                     }).collect_view()
                 }}
             </section>
@@ -2059,6 +2151,8 @@ body {
 .top strong { font-size: 1.35rem; letter-spacing: -.02em; }
 .muted { color: #7a6a58; font-size: .92rem; margin-left: .5rem; }
 .address { display: block; margin-left: 0; font-size: .82rem; overflow-wrap: anywhere; }
+.toolbar { display: flex; gap: .6rem; margin-bottom: 1rem; }
+.toolbar button { padding: .6rem 1rem; }
 .profile-card { background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px; overflow: hidden; margin-bottom: 1rem; box-shadow: 0 10px 30px rgb(60 40 20 / 5%); }
 .profile-banner { height: 9rem; background-size: cover; background-position: center; background-color: #d8c7b4; }
 .profile-banner.placeholder { background-image: linear-gradient(120deg, #e8d8c4, #c9a77e); }
@@ -2130,6 +2224,9 @@ summary { cursor: pointer; }
 .post-author { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .avatar { width: 1.9rem; height: 1.9rem; border-radius: 50%; object-fit: cover; background: #e8ded2; flex: none; }
 .avatar.small { width: 1.4rem; height: 1.4rem; font-size: .65rem; }
+.boost-context { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; margin: 0 0 .55rem; color: #7a6a58; font-size: .85rem; }
+.boost-context strong { color: #8a4b1f; }
+.boost-context time { margin-left: auto; color: #8b7b69; font-size: .75rem; }
 .quote-card { margin-top: .6rem; padding: .65rem .75rem; border: 1px solid #e4dbcf; border-left: 4px solid #c9a77e; border-radius: 10px; background: #faf6f0; }
 .quote-head { display: flex; align-items: center; gap: .45rem; margin-bottom: .4rem; }
 .quote-label { font-size: .65rem; text-transform: uppercase; letter-spacing: .07em; color: #8a4b1f; background: #f3e7da; border-radius: 999px; padding: .08rem .4rem; }
