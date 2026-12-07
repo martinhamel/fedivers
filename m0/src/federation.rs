@@ -20,14 +20,22 @@ use crate::{
     store::{AppState, CachedRemote, PublicKey, RemoteActor},
 };
 
-/// Choisit une clé de transport locale pour signer un fetch sortant.
-async fn local_signer(state: &AppState) -> Option<(String, Arc<RsaPrivateKey>)> {
+/// Clés de transport locales utilisables pour signer un fetch sortant.
+/// Les comptes les plus actifs passent d'abord : leurs clés sont les plus
+/// susceptibles d'être déjà connues du serveur distant.
+async fn local_signers(state: &AppState) -> Vec<(String, Arc<RsaPrivateKey>)> {
     let actors: Vec<_> = state.actors.read().await.values().cloned().collect();
-    for actor in actors {
-        let actor = actor.lock().await;
-        return Some((actor.id.clone(), actor.transport.clone()));
+    let mut signers = Vec::new();
+    for handle in actors {
+        let actor = handle.lock().await;
+        let score = actor.followers.len() + actor.outbox.len() + actor.inbox.len();
+        signers.push((score, actor.id.clone(), actor.transport.clone()));
     }
-    None
+    signers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    signers
+        .into_iter()
+        .map(|(_, id, transport)| (id, transport))
+        .collect()
 }
 
 /// Récupère (avec cache) le document d'un acteur distant.
@@ -68,51 +76,51 @@ pub async fn fetch_remote_actor(state: &AppState, actor_id: &str) -> Result<Remo
 async fn signed_get(state: &AppState, url: &Url, accept: &str) -> Result<Vec<u8>> {
     check_url(state, url).await?;
 
-    let mut request = state
-        .http
-        .get(url.clone())
-        .header(reqwest::header::ACCEPT, accept);
-    let mut signed = false;
-
-    // Mastodon.social (authorized fetch) exige une signature HTTP même pour
-    // les GET publics. On signe avec la clé de transport d'un acteur local.
-    if let Some((signer_id, transport)) = local_signer(state).await {
+    // Mastodon (authorized fetch) exige une signature HTTP même pour les GET
+    // publics. Si une clé locale est inconnue ou en cache négatif chez le
+    // serveur distant, on essaie les autres comptes avant de renoncer.
+    for (signer_id, transport) in local_signers(state).await.into_iter().take(4) {
         let headers = httpsig::sign_get_request(
             &transport,
             &format!("{signer_id}#main-key"),
             url,
             &httpsig::http_date_now(),
         )?;
-        request = request.headers(headers);
-        signed = true;
-    }
-
-    let mut response = request.send().await.with_context(|| format!("GET {url}"))?;
-
-    // Un cache de clé côté Mastodon peut refuser une signature pourtant
-    // valide. Les ressources publiques restent accessibles sans signature :
-    // on retente dans ce cas.
-    if signed && matches!(response.status().as_u16(), 401 | 403) {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(300).collect();
-        tracing::warn!(%url, %status, %snippet, "GET signé refusé, nouvel essai sans signature");
-        response = state
+        let response = state
             .http
             .get(url.clone())
             .header(reqwest::header::ACCEPT, accept)
+            .headers(headers)
             .send()
             .await
-            .with_context(|| format!("GET {url} (sans signature)"))?;
+            .with_context(|| format!("GET {url}"))?;
+        if response.status().is_success() {
+            return read_limited(response).await;
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        tracing::warn!(%url, %status, %snippet, signer = %signer_id, "GET signé refusé");
     }
 
+    // Certaines ressources publiques restent accessibles sans signature.
+    let response = state
+        .http
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT, accept)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} (sans signature)"))?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(300).collect();
         bail!("HTTP {status} — {snippet}");
     }
+    read_limited(response).await
+}
 
+async fn read_limited(response: reqwest::Response) -> Result<Vec<u8>> {
     let bytes = response.bytes().await.context("lecture de la réponse")?;
     if bytes.len() > 1_048_576 {
         bail!("réponse trop volumineuse");
