@@ -100,7 +100,13 @@ async fn signed_get(state: &AppState, url: &Url, accept: &str) -> Result<Vec<u8>
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(300).collect();
-        tracing::warn!(%url, %status, %snippet, signer = %signer_id, "GET signé refusé");
+        // Seuls 401/403 dépendent de la clé choisie. Les autres refus sont
+        // propres à la requête : inutile d'essayer les comptes suivants.
+        if matches!(status.as_u16(), 401 | 403) {
+            tracing::warn!(%url, %status, %snippet, signer = %signer_id, "GET signé refusé");
+            continue;
+        }
+        break;
     }
 
     // Certaines ressources publiques restent accessibles sans signature.
