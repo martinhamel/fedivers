@@ -1381,11 +1381,12 @@ fn thread_branch(
         .get(&id)
         .map(|items| items.len() as u64)
         .filter(|count| *count > 0);
-    let class = if id == focus {
-        "post thread-post focus"
-    } else {
-        "post thread-post"
-    };
+    let has_children = children.get(&id).is_some();
+    let class = format!(
+        "post thread-post{}{}",
+        if id == focus { " focus" } else { "" },
+        if has_children { " has-children" } else { "" },
+    );
     let element_id = if id == focus { "thread-focus" } else { "" };
     let author_for_href = author.to_string();
     let author_for_click = author_for_href.clone();
@@ -1483,6 +1484,7 @@ fn thread_branch(
                     reply_count=direct_replies
                 />
             </article>
+            {has_children.then(|| view! { <div class="thread-fork"></div> })}
             {child_views}
         </div>
     }
@@ -2994,29 +2996,6 @@ fn App() -> impl IntoView {
                     "Accueil"
                 </button>
                 <button
-                    on:click=move |_| {
-                        sync_state(
-                            session.get(),
-                            set_items,
-                            set_status,
-                            set_profile_name,
-                            set_profile_summary_html,
-                            set_profile_summary_text,
-                            set_profile_avatar,
-                            set_profile_header,
-                            set_profile_status,
-                        );
-                        scroll_to_top();
-                    }
-                >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M21 12a9 9 0 1 1-3-6.7"></path>
-                        <path d="M21 3v6h-6"></path>
-                    </svg>
-                    "Actualiser"
-                </button>
-                <button
                     class="profile-tab"
                     class:active=move || view_open.get()
                     on:click=move |_| {
@@ -3273,6 +3252,7 @@ summary { cursor: pointer; }
   background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
 }
 .thread-node { position: relative; }
+.thread-fork { height: .9rem; margin-left: .85rem; border-left: 2px solid var(--thread-line); }
 .thread-children {
   position: relative;
   margin-left: .85rem; padding-left: .85rem;
@@ -3284,6 +3264,12 @@ summary { cursor: pointer; }
 .thread-children > .thread-node:last-child::before {
   content: ""; position: absolute; left: -.85rem; top: -.9rem; height: 2.35rem;
   width: 2px; background: var(--thread-line);
+}
+.thread-children > .thread-node:first-child::before {
+  top: -.9rem; bottom: -.9rem; height: auto;
+}
+.thread-children > .thread-node:first-child:last-child::before {
+  top: -.9rem; bottom: auto; height: 2.35rem;
 }
 .thread-children .thread-node::after {
   content: ""; position: absolute; left: -.85rem; top: 1.45rem;

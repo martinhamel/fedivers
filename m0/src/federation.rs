@@ -72,6 +72,7 @@ async fn signed_get(state: &AppState, url: &Url, accept: &str) -> Result<Vec<u8>
         .http
         .get(url.clone())
         .header(reqwest::header::ACCEPT, accept);
+    let mut signed = false;
 
     // Mastodon.social (authorized fetch) exige une signature HTTP même pour
     // les GET publics. On signe avec la clé de transport d'un acteur local.
@@ -83,9 +84,24 @@ async fn signed_get(state: &AppState, url: &Url, accept: &str) -> Result<Vec<u8>
             &httpsig::http_date_now(),
         )?;
         request = request.headers(headers);
+        signed = true;
     }
 
-    let response = request.send().await.with_context(|| format!("GET {url}"))?;
+    let mut response = request.send().await.with_context(|| format!("GET {url}"))?;
+
+    // Un cache de clé côté Mastodon peut refuser une signature pourtant
+    // valide. Les ressources publiques restent accessibles sans signature :
+    // on retente dans ce cas.
+    if signed && matches!(response.status().as_u16(), 401 | 403) {
+        response = state
+            .http
+            .get(url.clone())
+            .header(reqwest::header::ACCEPT, accept)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} (sans signature)"))?;
+    }
+
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
