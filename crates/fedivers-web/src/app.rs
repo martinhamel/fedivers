@@ -1849,7 +1849,7 @@ fn App() -> impl IntoView {
         });
         let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
             poll.as_ref().unchecked_ref(),
-            60_000,
+            30_000,
         );
         poll.forget();
     });
@@ -2992,6 +2992,29 @@ fn App() -> impl IntoView {
                         <path d="m3 11 9-8 9 8v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path>
                     </svg>
                     "Accueil"
+                </button>
+                <button
+                    on:click=move |_| {
+                        sync_state(
+                            session.get(),
+                            set_items,
+                            set_status,
+                            set_profile_name,
+                            set_profile_summary_html,
+                            set_profile_summary_text,
+                            set_profile_avatar,
+                            set_profile_header,
+                            set_profile_status,
+                        );
+                        scroll_to_top();
+                    }
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 12a9 9 0 1 1-3-6.7"></path>
+                        <path d="M21 3v6h-6"></path>
+                    </svg>
+                    "Actualiser"
                 </button>
                 <button
                     class="profile-tab"
