@@ -273,7 +273,9 @@ impl Client {
         header_url: Option<&str>,
     ) -> Result<Value> {
         let base = self.origin()?;
+        let username = self.username()?;
         let identity = format!("{}#identity", self.actor);
+        let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         let mut person = json!({
             "@context": [
                 "https://www.w3.org/ns/activitystreams",
@@ -281,8 +283,19 @@ impl Client {
             ],
             "id": &self.actor,
             "type": "Person",
+            "preferredUsername": username,
             "name": display_name,
             "summary": summary,
+            "url": &self.actor,
+            "inbox": format!("{}/inbox", self.actor),
+            "outbox": format!("{}/outbox", self.actor),
+            "followers": format!("{}/followers", self.actor),
+            "following": format!("{}/following", self.actor),
+            "discoverable": true,
+            "manuallyApprovesFollowers": false,
+            "endpoints": {
+                "sharedInbox": format!("{base}/inbox"),
+            },
             "icon": avatar_url.map(|url| json!({ "type": "Image", "url": url })),
             "image": header_url.map(|url| json!({ "type": "Image", "url": url })),
         });
@@ -297,6 +310,7 @@ impl Client {
             "type": "Update",
             "actor": &self.actor,
             "object": person,
+            "published": published,
             "to": [PUBLIC],
             "cc": [format!("{}/followers", self.actor)],
         });
@@ -349,6 +363,32 @@ impl Client {
             .finish();
         self.get_json(&format!("/api/profile?{query}"), self.token.as_deref())
             .await
+    }
+
+    pub async fn profile_posts(&mut self, actor: &str) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("actor", actor)
+            .finish();
+        let value = self
+            .get_json(
+                &format!("/api/profile/posts?{query}"),
+                self.token.as_deref(),
+            )
+            .await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn reactions(&mut self, object: &str, kind: &str) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("object", object)
+            .append_pair("kind", kind)
+            .finish();
+        let value = self
+            .get_json(&format!("/api/reactions?{query}"), self.token.as_deref())
+            .await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
     }
 
     pub async fn search(&mut self, query: &str) -> Result<Vec<Value>> {

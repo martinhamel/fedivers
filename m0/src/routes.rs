@@ -20,7 +20,10 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
     federation, keys, proof,
-    store::{ActivityRecord, AppState, CachedTimeline, Follower, Pairing, RemoteActor, Session},
+    store::{
+        ActivityRecord, AppState, CachedPreview, CachedTimeline, Follower, Pairing, RemoteActor,
+        Session,
+    },
 };
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -48,6 +51,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(api_search))
         .route("/api/media", post(api_media))
         .route("/api/profile", get(api_profile))
+        .route("/api/profile/posts", get(api_profile_posts))
+        .route("/api/reactions", get(api_reactions))
+        .route("/api/preview", get(api_preview))
         .route("/media/{id}", get(media_document))
         .route("/api/pair/offer", post(api_pair_offer))
         .route("/api/pair/{id}", get(api_pair_get))
@@ -892,6 +898,184 @@ fn strip_quote_inline(html: &str) -> String {
     html.to_string()
 }
 
+fn meta_attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_lowercase();
+    let needle = format!("{name}=");
+    let position = lower.find(&needle)?;
+    let rest = tag[position + needle.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        let end = rest
+            .find(|character: char| character.is_whitespace() || character == '>')
+            .unwrap_or(rest.len());
+        return Some(rest[..end].to_string());
+    }
+    let rest = &rest[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
+}
+
+fn meta_tag(html: &str, property: &str) -> Option<String> {
+    for chunk in html.split("<meta").skip(1) {
+        let tag = chunk.split('>').next().unwrap_or("");
+        for key in ["property", "name"] {
+            if let Some(value) = meta_attribute(tag, key) {
+                if value.eq_ignore_ascii_case(property) {
+                    return meta_attribute(tag, "content");
+                }
+            }
+        }
+    }
+    None
+}
+
+fn html_unescape(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn extract_href(content: &str) -> Option<String> {
+    let position = content.find("href=\"")?;
+    let rest = &content[position + 6..];
+    let end = rest.find('"')?;
+    let href = &rest[..end];
+    (href.starts_with("http://") || href.starts_with("https://")).then(|| href.to_string())
+}
+
+fn has_media(object: &Value) -> bool {
+    object
+        .get("attachment")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items.iter().any(|item| {
+                item["type"].as_str() == Some("Image")
+                    || item["mediaType"]
+                        .as_str()
+                        .map(|kind| kind.starts_with("image/"))
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+async fn fetch_preview(state: &AppState, link: &str) -> Option<Value> {
+    let url = url::Url::parse(link).ok()?;
+    federation::check_url(state, &url).await.ok()?;
+    let request = state
+        .http
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml");
+    let response = tokio::time::timeout(Duration::from_secs(6), request.send())
+        .await
+        .ok()?
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if !response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.contains("html"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(6), response.bytes())
+        .await
+        .ok()?
+        .ok()?;
+    if bytes.len() > 524_288 {
+        return None;
+    }
+    let html = String::from_utf8_lossy(&bytes);
+    let title = meta_tag(&html, "og:title")
+        .or_else(|| meta_tag(&html, "twitter:title"))
+        .or_else(|| {
+            let start = html.find("<title")?;
+            let text = &html[start..];
+            let start = text.find('>')? + 1;
+            let end = text[start..].find("</title>")?;
+            Some(text[start..start + end].trim().to_string())
+        })
+        .map(|value| html_unescape(value.trim()))
+        .filter(|value| !value.is_empty());
+    let description = meta_tag(&html, "og:description")
+        .or_else(|| meta_tag(&html, "twitter:description"))
+        .or_else(|| meta_tag(&html, "description"))
+        .map(|value| html_unescape(value.trim()))
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(300).collect::<String>());
+    let image = meta_tag(&html, "og:image")
+        .or_else(|| meta_tag(&html, "twitter:image"))
+        .and_then(|value| {
+            let image = url.join(&value).ok()?;
+            (image.scheme() == "http" || image.scheme() == "https").then(|| image.to_string())
+        });
+    let site = meta_tag(&html, "og:site_name")
+        .or_else(|| url.host_str().map(str::to_string))
+        .map(|value| html_unescape(value.trim()));
+
+    (title.is_some() || description.is_some() || image.is_some()).then(|| {
+        json!({
+            "url": link,
+            "title": title,
+            "description": description,
+            "image": image,
+            "site": site,
+        })
+    })
+}
+
+async fn enrich_preview(state: &AppState, object: &mut Value) {
+    if object.get("_quote").is_some() || has_media(object) {
+        return;
+    }
+    let link = object
+        .get("attachment")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items.iter().find_map(|item| {
+                (item["type"].as_str() == Some("Link"))
+                    .then(|| item["href"].as_str().map(str::to_string))
+                    .flatten()
+            })
+        })
+        .or_else(|| {
+            object
+                .get("content")
+                .and_then(Value::as_str)
+                .and_then(extract_href)
+        });
+    let Some(link) = link else {
+        return;
+    };
+    if let Some(cached) = state.previews.read().await.get(&link).cloned() {
+        if cached.at.elapsed() < Duration::from_secs(3600) {
+            if let Some(value) = cached.value {
+                object["_preview"] = value;
+            }
+            return;
+        }
+    }
+    let preview = fetch_preview(state, &link).await;
+    state.previews.write().await.insert(
+        link,
+        CachedPreview {
+            at: Instant::now(),
+            value: preview.clone(),
+        },
+    );
+    if let Some(preview) = preview {
+        object["_preview"] = preview;
+    }
+}
+
 async fn enrich_object(
     state: &Arc<AppState>,
     object: &mut Value,
@@ -908,6 +1092,7 @@ async fn enrich_object(
         .or_else(|| object["quoteUri"].as_str())
         .map(str::to_string);
     let Some(quote_url) = quote else {
+        enrich_preview(state, object).await;
         return;
     };
     let Ok(mut quoted) = federation::fetch_object(state, &quote_url).await else {
@@ -918,10 +1103,12 @@ async fn enrich_object(
             quoted["_actor"] = meta;
         }
     }
+    enrich_preview(state, &mut quoted).await;
     if let Some(content) = object["content"].as_str() {
         object["content"] = json!(strip_quote_inline(content));
     }
     object["_quote"] = quoted;
+    enrich_preview(state, object).await;
 }
 
 async fn api_timeline(
@@ -1075,6 +1262,109 @@ fn published_key(activity: &Value) -> &str {
 }
 
 #[derive(Deserialize)]
+struct PreviewQuery {
+    url: String,
+}
+
+async fn api_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<PreviewQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let preview = fetch_preview(&state, &query.url).await;
+    Ok(Json(json!({ "preview": preview })))
+}
+
+#[derive(Deserialize)]
+struct ReactionsQuery {
+    object: String,
+    kind: String,
+}
+
+/// Liste les comptes ayant aimé (`likes`) ou partagé (`shares`) un objet.
+async fn api_reactions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ReactionsQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    if query.kind != "likes" && query.kind != "shares" {
+        return Err(AppError::bad("type de réaction invalide"));
+    }
+
+    let object = federation::fetch_object(&state, &query.object)
+        .await
+        .map_err(|error| AppError::bad(format!("objet indisponible : {error}")))?;
+
+    let local_prefix = format!("{}/", state.config.base_url);
+    let mut actors = Vec::new();
+    if query.object.starts_with(&local_prefix) {
+        for actor in state.all_actors().await {
+            let actor = actor.lock().await;
+            for record in actor.outbox.iter().chain(actor.inbox.iter()) {
+                let activity = &record.activity;
+                let matches = if query.kind == "likes" {
+                    activity["type"].as_str() == Some("Like")
+                } else {
+                    activity["type"].as_str() == Some("Announce")
+                };
+                if matches && activity["object"].as_str() == Some(query.object.as_str()) {
+                    if let Some(actor_id) = activity["actor"].as_str() {
+                        actors.push(actor_id.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        let key = if query.kind == "likes" {
+            "likes"
+        } else {
+            "shares"
+        };
+        if let Some(collection) = object.get(key) {
+            for item in federation::fetch_collection(&state, collection).await? {
+                let actor_id = item
+                    .as_str()
+                    .or_else(|| item["actor"].as_str())
+                    .or_else(|| item["id"].as_str())
+                    .map(str::to_string);
+                if let Some(actor_id) = actor_id {
+                    actors.push(actor_id);
+                }
+            }
+        }
+    }
+
+    actors.sort();
+    actors.dedup();
+    actors.truncate(100);
+
+    let mut cache: HashMap<String, Value> = HashMap::new();
+    let mut items = Vec::new();
+    for actor_id in actors {
+        let meta = actor_metadata(&state, &actor_id, &mut cache).await;
+        items.push(json!({
+            "actor": actor_id,
+            "handle": actor_address(&actor_id),
+            "name": meta.as_ref().and_then(|meta| meta.get("name")).cloned(),
+            "icon": meta.as_ref().and_then(|meta| meta.get("icon")).cloned(),
+        }));
+    }
+
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
 struct ProfileQuery {
     actor: String,
 }
@@ -1100,6 +1390,41 @@ async fn api_profile(
         .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?;
     let following = local.lock().await.following.contains(&remote.id);
 
+    let (posts, followers, following_count) =
+        if let Some(handle) = state.actor_by_id(&remote.id).await {
+            let handle = handle.lock().await;
+            let posts = handle
+                .outbox
+                .iter()
+                .filter(|record| record.activity["type"].as_str() == Some("Create"))
+                .count() as u64;
+            (
+                posts,
+                handle.followers.len() as u64,
+                handle.following.len() as u64,
+            )
+        } else {
+            let posts = match remote.outbox.as_ref() {
+                Some(url) => federation::collection_total(&state, &json!(url))
+                    .await
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let followers = match remote.followers.as_ref() {
+                Some(url) => federation::collection_total(&state, &json!(url))
+                    .await
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let following_count = match remote.following.as_ref() {
+                Some(url) => federation::collection_total(&state, &json!(url))
+                    .await
+                    .unwrap_or(0),
+                None => 0,
+            };
+            (posts, followers, following_count)
+        };
+
     Ok(Json(json!({
         "actor": remote.id,
         "name": remote.name,
@@ -1108,7 +1433,57 @@ async fn api_profile(
         "icon": remote.icon,
         "image": remote.header,
         "following": following,
+        "counts": {
+            "posts": posts,
+            "followers": followers,
+            "following": following_count,
+        },
     })))
+}
+
+async fn api_profile_posts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ProfileQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    let remote = federation::resolve_actor(&state, &query.actor)
+        .await
+        .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?;
+    let mut items = federation::fetch_outbox(&state, &remote.id)
+        .await
+        .map_err(|error| AppError::bad(format!("publications indisponibles : {error}")))?;
+
+    let mut actors: HashMap<String, Value> = HashMap::new();
+    for item in &mut items {
+        if item["type"].as_str() == Some("Announce") {
+            if let Some(actor) = item["actor"].as_str().map(str::to_string) {
+                if let Some(meta) = actor_metadata(&state, &actor, &mut actors).await {
+                    item["_actor"] = meta;
+                }
+            }
+            let target = item["object"].as_str().map(str::to_string);
+            if let Some(target) = target {
+                if let Ok(mut boosted) = federation::fetch_object(&state, &target).await {
+                    enrich_object(&state, &mut boosted, &mut actors).await;
+                    item["_object"] = boosted;
+                }
+            }
+            continue;
+        }
+        if item["type"].as_str() == Some("Create") {
+            if let Some(object) = item.get_mut("object") {
+                enrich_object(&state, object, &mut actors).await;
+            }
+        }
+    }
+
+    Ok(Json(json!({ "items": items })))
 }
 
 #[derive(Deserialize)]

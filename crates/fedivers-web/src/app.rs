@@ -333,6 +333,76 @@ fn safe_html(html: &str) -> String {
     ammonia::clean(html)
 }
 
+fn shorten_url(raw: &str) -> String {
+    let Ok(url) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let host = url.host_str().unwrap_or(raw);
+    let path = url.path().trim_end_matches('/');
+    let mut text = format!("{host}{path}");
+    if text.chars().count() > 48 {
+        text = text.chars().take(45).collect::<String>() + "…";
+    }
+    text
+}
+
+fn shorten_links(html: &str) -> String {
+    let Ok(parser) = web_sys::DomParser::new() else {
+        return html.to_string();
+    };
+    let Ok(document) = parser.parse_from_string(html, web_sys::SupportedType::TextHtml) else {
+        return html.to_string();
+    };
+    let Ok(anchors) = document.query_selector_all("a") else {
+        return html.to_string();
+    };
+    for index in 0..anchors.length() {
+        let Some(node) = anchors.item(index) else {
+            continue;
+        };
+        let Ok(anchor) = node.dyn_into::<web_sys::HtmlAnchorElement>() else {
+            continue;
+        };
+        let href = anchor.get_attribute("href").unwrap_or_default();
+        let text = anchor.text_content().unwrap_or_default();
+        let looks_like_url = text.trim_start().starts_with("http://")
+            || text.trim_start().starts_with("https://")
+            || text.trim_start().starts_with("www.");
+        if looks_like_url && !href.is_empty() {
+            anchor.set_text_content(Some(&shorten_url(&href)));
+            let _ = anchor.set_attribute("title", &href);
+        }
+    }
+    document
+        .body()
+        .map(|body| body.inner_html())
+        .unwrap_or_else(|| html.to_string())
+}
+
+fn display_html(html: &str) -> String {
+    shorten_links(&safe_html(html))
+}
+
+fn link_preview(preview: Value) -> impl IntoView {
+    let url = preview["url"].as_str().unwrap_or("").to_string();
+    let title = preview["title"].as_str().map(str::to_string);
+    let description = preview["description"].as_str().map(str::to_string);
+    let image = preview["image"].as_str().map(str::to_string);
+    let site = preview["site"].as_str().map(str::to_string);
+    view! {
+        <a class="link-preview" href=url target="_blank" rel="noreferrer" on:click=|ev| ev.stop_propagation()>
+            {image.map(|src| view! {
+                <img src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+            })}
+            <span class="link-preview-body">
+                {site.map(|site| view! { <span class="site">{site}</span> })}
+                {title.map(|title| view! { <strong>{title}</strong> })}
+                {description.map(|description| view! { <span class="description">{description}</span> })}
+            </span>
+        </a>
+    }
+}
+
 fn html_to_text(html: &str) -> String {
     let Ok(parser) = web_sys::DomParser::new() else {
         return html.to_string();
@@ -748,7 +818,7 @@ fn embedded_post(
     let content_html = quote
         .get("content")
         .and_then(Value::as_str)
-        .map(safe_html)
+        .map(display_html)
         .unwrap_or_default();
     let images = post_images(&quote);
     let author_for_href = author.clone();
@@ -796,6 +866,7 @@ fn embedded_post(
                     }
                 }
             ></div>
+            {quote.get("_preview").cloned().map(link_preview)}
             {(!images.is_empty()).then(|| {
                 let gallery = images.clone();
                 view! {
@@ -856,11 +927,66 @@ fn post_visibility(object: &Value) -> &'static str {
     }
 }
 
+fn show_meta_detail(
+    title: &str,
+    text: String,
+    set_open: WriteSignal<bool>,
+    set_title: WriteSignal<String>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_status: WriteSignal<String>,
+) {
+    set_title.set(title.to_string());
+    set_items.set(Vec::new());
+    set_status.set(text);
+    set_open.set(true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_reactions(
+    session: RwSignal<Option<Session>>,
+    object: String,
+    kind: &'static str,
+    title: &'static str,
+    set_open: WriteSignal<bool>,
+    set_title: WriteSignal<String>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_status: WriteSignal<String>,
+) {
+    let Some(stored) = session.get() else {
+        return;
+    };
+    set_title.set(title.to_string());
+    set_items.set(Vec::new());
+    set_status.set("Chargement…".to_string());
+    set_open.set(true);
+    spawn_local(async move {
+        let result = async {
+            let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+            client.reactions(&object, kind).await
+        }
+        .await;
+        match result {
+            Ok(items) => {
+                let empty = items.is_empty();
+                set_items.set(items);
+                set_status.set(if empty {
+                    "Aucun résultat.".to_string()
+                } else {
+                    String::new()
+                });
+            }
+            Err(error) => set_status.set(format!("Erreur : {error}")),
+        }
+    });
+}
+
 #[component]
 fn PostMeta(
     object: Value,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
+    open_profile: Callback<String>,
+    open_thread: Callback<String>,
 ) -> impl IntoView {
     let object_id = object
         .get("id")
@@ -899,6 +1025,10 @@ fn PostMeta(
     let (liked, set_liked) = signal(false);
     let (boosted, set_boosted) = signal(false);
     let (status, set_status) = signal(String::new());
+    let (detail_open, set_detail_open) = signal(false);
+    let (detail_title, set_detail_title) = signal(String::new());
+    let (detail_items, set_detail_items) = signal(Vec::<Value>::new());
+    let (detail_status, set_detail_status) = signal(String::new());
 
     let like_object = object_id.clone();
     let like_author = author.clone();
@@ -954,21 +1084,110 @@ fn PostMeta(
         });
     };
 
+    let replies_object = object_id.clone();
+    let shares_object = object_id.clone();
+    let likes_object = object_id.clone();
+    let visibility_detail = format!("Visibilité : {visibility}");
+    let share_title = "Partages";
+    let like_title = "Favoris";
+
     view! {
         <div class="post-stats" on:click=|ev| ev.stop_propagation()>
-            <span class="stat-visibility">{visibility}</span>
-            <span>{format!("{replies} réponse{}", if replies > 1 { "s" } else { "" })}</span>
-            <span>{move || {
-                let value = shares + u64::from(boosted.get());
-                format!("{value} partage{}", if value > 1 { "s" } else { "" })
-            }}</span>
-            <span>{move || {
-                let value = likes + u64::from(liked.get());
-                format!("{value} favori{}", if value > 1 { "s" } else { "" })
-            }}</span>
-            {language.map(|language| view! { <span class="stat-language">{language}</span> })}
-            {edited.map(|updated| view! {
-                <span title=updated>"modifié"</span>
+            <button
+                class="stat-button"
+                title="Détails de la visibilité"
+                on:click=move |_| show_meta_detail(
+                    "Visibilité",
+                    visibility_detail.clone(),
+                    set_detail_open,
+                    set_detail_title,
+                    set_detail_items,
+                    set_detail_status,
+                )
+            >
+                {visibility}
+            </button>
+            <button
+                class="stat-button"
+                on:click=move |_| open_thread.run(replies_object.clone())
+            >
+                {move || {
+                    let value = replies + 0;
+                    format!("{value} réponse{}", if value > 1 { "s" } else { "" })
+                }}
+            </button>
+            <button
+                class="stat-button"
+                on:click=move |_| load_reactions(
+                    session,
+                    shares_object.clone(),
+                    "shares",
+                    share_title,
+                    set_detail_open,
+                    set_detail_title,
+                    set_detail_items,
+                    set_detail_status,
+                )
+            >
+                {move || {
+                    let value = shares + u64::from(boosted.get());
+                    format!("{value} partage{}", if value > 1 { "s" } else { "" })
+                }}
+            </button>
+            <button
+                class="stat-button"
+                on:click=move |_| load_reactions(
+                    session,
+                    likes_object.clone(),
+                    "likes",
+                    like_title,
+                    set_detail_open,
+                    set_detail_title,
+                    set_detail_items,
+                    set_detail_status,
+                )
+            >
+                {move || {
+                    let value = likes + u64::from(liked.get());
+                    format!("{value} favori{}", if value > 1 { "s" } else { "" })
+                }}
+            </button>
+            {language.map(|language| {
+                let text = format!("Langue du message : {language}");
+                view! {
+                    <button
+                        class="stat-button stat-language"
+                        on:click=move |_| show_meta_detail(
+                            "Langue",
+                            text.clone(),
+                            set_detail_open,
+                            set_detail_title,
+                            set_detail_items,
+                            set_detail_status,
+                        )
+                    >
+                        {language}
+                    </button>
+                }
+            })}
+            {edited.map(|updated| {
+                let text = format!("Modifié le {updated}");
+                view! {
+                    <button
+                        class="stat-button"
+                        title=updated
+                        on:click=move |_| show_meta_detail(
+                            "Message modifié",
+                            text.clone(),
+                            set_detail_open,
+                            set_detail_title,
+                            set_detail_items,
+                            set_detail_status,
+                        )
+                    >
+                        "modifié"
+                    </button>
+                }
             })}
             <span class="stat-spacer"></span>
             <button
@@ -1002,6 +1221,62 @@ fn PostMeta(
             </button>
             <span class="action-status">{move || status.get()}</span>
         </div>
+        {move || detail_open.get().then(|| {
+            let items = detail_items.get();
+            view! {
+                <div class="meta-overlay" on:click=move |_| set_detail_open.set(false)>
+                    <section class="meta-panel" on:click=|ev| ev.stop_propagation()>
+                        <header class="thread-head">
+                            <h2>{move || detail_title.get()}</h2>
+                            <button on:click=move |_| set_detail_open.set(false)>"Fermer"</button>
+                        </header>
+                        <p class="status">{move || detail_status.get()}</p>
+                        <div class="reaction-list">
+                            {items.into_iter().map(|item| {
+                                let actor = item["actor"].as_str().unwrap_or("").to_string();
+                                let name = item["name"].as_str().unwrap_or("").to_string();
+                                let handle = item["handle"].as_str().unwrap_or("").to_string();
+                                let icon = item["icon"].as_str().map(str::to_string);
+                                let initial = handle
+                                    .trim_start_matches('@')
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('?')
+                                    .to_uppercase()
+                                    .to_string();
+                                let avatar = match icon {
+                                    Some(src) => view! {
+                                        <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                    }
+                                    .into_any(),
+                                    None => view! {
+                                        <span class="avatar avatar-fallback">{initial}</span>
+                                    }
+                                    .into_any(),
+                                };
+                                let actor_for_click = actor.clone();
+                                let open_profile = open_profile.clone();
+                                view! {
+                                    <button
+                                        class="reaction-row"
+                                        on:click=move |_| {
+                                            set_detail_open.set(false);
+                                            open_profile.run(actor_for_click.clone());
+                                        }
+                                    >
+                                        {avatar}
+                                        <span class="who">
+                                            <span class="name">{name}</span>
+                                            <span class="handle">{handle}</span>
+                                        </span>
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                    </section>
+                </div>
+            }
+        })}
     }
 }
 
@@ -1009,6 +1284,7 @@ fn thread_items_view(
     items: Vec<Value>,
     focus: &str,
     open_profile: Callback<String>,
+    open_thread: Callback<String>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
@@ -1062,7 +1338,7 @@ fn thread_items_view(
             let content_html = object
                 .get("content")
                 .and_then(Value::as_str)
-                .map(safe_html)
+                .map(display_html)
                 .unwrap_or_default();
             let published = object.get("published").and_then(Value::as_str).unwrap_or("");
             let images = post_images(&object);
@@ -1130,6 +1406,7 @@ fn thread_items_view(
                         }
                     ></div>
                     {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), set_lightbox_images, set_lightbox_index))}
+                    {object.get("_preview").cloned().map(link_preview)}
                     {(!images.is_empty()).then(|| {
                         let gallery = images.clone();
                         view! {
@@ -1153,7 +1430,13 @@ fn thread_items_view(
                         </div>
                         }
                     })}
-                    <PostMeta object=object.clone() session=session set_items=set_items />
+                    <PostMeta
+                        object=object.clone()
+                        session=session
+                        set_items=set_items
+                        open_profile=open_profile.clone()
+                        open_thread=open_thread.clone()
+                    />
                 </article>
             }
             .into_any())
@@ -1187,6 +1470,12 @@ fn refresh(
     });
 }
 
+fn scroll_to_top() {
+    if let Some(window) = web_sys::window() {
+        let _ = window.scroll_to_with_x_and_y(0.0, 0.0);
+    }
+}
+
 #[component]
 fn App() -> impl IntoView {
     let screen = RwSignal::new(Screen::Loading);
@@ -1204,13 +1493,17 @@ fn App() -> impl IntoView {
     let (thread_pushed, set_thread_pushed) = signal(false);
     let (composer_open, set_composer_open) = signal(false);
     let (search_open, set_search_open) = signal(false);
+    let (profile_open, set_profile_open) = signal(false);
     let (lightbox_images, set_lightbox_images) = signal(Vec::<(String, String)>::new());
     let (lightbox_index, set_lightbox_index) = signal(0usize);
     let (view_open, set_view_open) = signal(false);
-    let (_, set_view_actor) = signal(None::<String>);
+    let (view_actor, set_view_actor) = signal(None::<String>);
     let (view_data, set_view_data) = signal(None::<Value>);
     let (view_status, set_view_status) = signal(String::new());
     let (view_pushed, set_view_pushed) = signal(false);
+    let (view_posts, set_view_posts) = signal(Vec::<Value>::new());
+    let (view_posts_status, set_view_posts_status) = signal(String::new());
+    let (view_tab, set_view_tab) = signal("posts".to_string());
 
     let open_profile_cb = Callback::new(move |actor: String| {
         open_profile(
@@ -1223,6 +1516,47 @@ fn App() -> impl IntoView {
             set_view_status,
             set_view_pushed,
         );
+    });
+
+    let open_thread_cb = Callback::new(move |id: String| {
+        load_thread(
+            session.get(),
+            id,
+            true,
+            set_thread_open,
+            set_thread_items,
+            set_thread_focus,
+            set_thread_status,
+            set_thread_pushed,
+        );
+    });
+
+    Effect::new(move |_| {
+        if !view_open.get() {
+            return;
+        }
+        let Some(actor) = view_actor.get() else {
+            return;
+        };
+        let Some(stored) = session.get() else {
+            return;
+        };
+        set_view_posts.set(Vec::new());
+        set_view_posts_status.set("Chargement des publications…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+                client.profile_posts(&actor).await
+            }
+            .await;
+            match result {
+                Ok(items) => {
+                    set_view_posts.set(items);
+                    set_view_posts_status.set(String::new());
+                }
+                Err(error) => set_view_posts_status.set(format!("Erreur : {error}")),
+            }
+        });
     });
     let (import_actor, set_import_actor) = signal(String::new());
     let (search_query, set_search_query) = signal(String::new());
@@ -1794,7 +2128,8 @@ fn App() -> impl IntoView {
                 </button>
             </header>
 
-            <section class="profile-card">
+            {move || profile_open.get().then(|| view! {
+            <section class="profile-card" id="my-profile">
                 <div
                     class="profile-banner"
                     class:placeholder=move || profile_header.get().is_none()
@@ -1862,27 +2197,11 @@ fn App() -> impl IntoView {
                 </details>
             </section>
 
-            <div class="toolbar">
-                <button class="primary" on:click=move |_| set_composer_open.update(|open| *open = !*open)>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M12 20h9"></path>
-                        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
-                    </svg>
-                    "Composer"
-                </button>
-                <button on:click=move |_| set_search_open.update(|open| *open = !*open)>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <circle cx="11" cy="11" r="7"></circle>
-                        <path d="m20 20-3.5-3.5"></path>
-                    </svg>
-                    "Chercher"
-                </button>
-            </div>
+            <button class="profile-close" on:click=move |_| set_profile_open.set(false)>"Fermer"</button>
+            })}
 
             {move || composer_open.get().then(|| view! {
-            <section class="card">
+            <section class="card sheet" id="composer-sheet">
                 <label>"Nouveau message (Markdown)" <textarea
                     rows="3"
                     placeholder="Quoi de neuf ? **gras**, *italique*, [lien](https://…)"
@@ -1896,7 +2215,7 @@ fn App() -> impl IntoView {
             })}
 
             {move || search_open.get().then(|| view! {
-            <section class="card">
+            <section class="card sheet" id="search-sheet">
                 <label>"Rechercher un compte" <input
                     placeholder="@MartinNHamel@mastodon.social"
                     prop:value=move || search_query.get()
@@ -1981,7 +2300,7 @@ fn App() -> impl IntoView {
             </section>
             })}
 
-            <section class="timeline">
+            <section class="timeline" id="timeline">
                 {move || {
                     items.get().into_iter().filter_map(|item| {
                         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -2052,7 +2371,13 @@ fn App() -> impl IntoView {
                                     </p>
                                     {boosted_view}
                                     {boosted_meta.map(|object| view! {
-                                        <PostMeta object=object session=session set_items=set_items />
+                                        <PostMeta
+                                            object=object
+                                            session=session
+                                            set_items=set_items
+                                            open_profile=open_profile_cb
+                                            open_thread=open_thread_cb
+                                        />
                                     })}
                                 </article>
                             }
@@ -2063,7 +2388,7 @@ fn App() -> impl IntoView {
                         }
                         let object = item.get("object")?;
                         let raw = object.get("content").and_then(Value::as_str).unwrap_or("");
-                        let content_html = safe_html(raw);
+                        let content_html = display_html(raw);
                         let author = object
                             .get("attributedTo")
                             .and_then(Value::as_str)
@@ -2154,6 +2479,7 @@ fn App() -> impl IntoView {
                                     }
                                 ></div>
                                 {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb, set_lightbox_images, set_lightbox_index))}
+                                {object.get("_preview").cloned().map(link_preview)}
                                 {(!images.is_empty()).then(|| {
                                     let gallery = images.clone();
                                     view! {
@@ -2177,7 +2503,13 @@ fn App() -> impl IntoView {
                                     </div>
                                     }
                                 })}
-                                <PostMeta object=object.clone() session=session set_items=set_items />
+                                <PostMeta
+                                    object=object.clone()
+                                    session=session
+                                    set_items=set_items
+                                    open_profile=open_profile_cb
+                                    open_thread=open_thread_cb
+                                />
                             </article>
                         }
                         .into_any())
@@ -2248,7 +2580,7 @@ fn App() -> impl IntoView {
                                 <h2>"Discussion"</h2>
                             </header>
                             <p class="status">{move || thread_status.get()}</p>
-                            {thread_items_view(items, &focus, open_profile_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
+                            {thread_items_view(items, &focus, open_profile_cb, open_thread_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
                         </section>
                         <button
                             class="thread-close"
@@ -2310,6 +2642,60 @@ fn App() -> impl IntoView {
                                         .as_ref()
                                         .map(|url| format!("background-image:url(\"{url}\")"))
                                         .unwrap_or_default();
+                                    let posts_count = profile.pointer("/counts/posts").and_then(Value::as_u64).unwrap_or(0);
+                                    let followers_count = profile.pointer("/counts/followers").and_then(Value::as_u64).unwrap_or(0);
+                                    let following_count = profile.pointer("/counts/following").and_then(Value::as_u64).unwrap_or(0);
+                                    let is_own = session
+                                        .get()
+                                        .map(|stored| stored.actor == actor)
+                                        .unwrap_or(false);
+                                    let tab = view_tab.get();
+                                    let mut notes: Vec<Value> = view_posts
+                                        .get()
+                                        .into_iter()
+                                        .filter_map(|item| {
+                                            let object = match item["type"].as_str() {
+                                                Some("Create") => item.get("object").cloned(),
+                                                Some("Announce") => item.get("_object").cloned(),
+                                                _ => None,
+                                            }?;
+                                            if tab == "media" && post_images(&object).is_empty() {
+                                                return None;
+                                            }
+                                            Some(object)
+                                        })
+                                        .collect();
+                                    notes.sort_by(|left, right| {
+                                        right["published"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .cmp(left["published"].as_str().unwrap_or(""))
+                                    });
+                                    let posts_status = view_posts_status.get();
+                                    let posts_view = if notes.is_empty() {
+                                        view! {
+                                            <p class="status">
+                                                {if posts_status.is_empty() {
+                                                    if tab == "media" { "Aucun média." } else { "Aucune publication." }
+                                                } else {
+                                                    posts_status.as_str()
+                                                }}
+                                            </p>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        thread_items_view(
+                                            notes,
+                                            "",
+                                            open_profile_cb,
+                                            open_thread_cb,
+                                            session,
+                                            set_items,
+                                            set_lightbox_images,
+                                            set_lightbox_index,
+                                        )
+                                        .into_any()
+                                    };
                                     view! {
                                         <div class=banner_class style=banner_style></div>
                                         <div class="profile-body">
@@ -2320,38 +2706,75 @@ fn App() -> impl IntoView {
                                                 <div class="profile-bio" inner_html=move || safe_html(&summary)></div>
                                             </div>
                                         </div>
+                                        <div class="profile-stats">
+                                            <span><strong>{posts_count}</strong>" publications"</span>
+                                            <span><strong>{following_count}</strong>" abonnements"</span>
+                                            <span><strong>{followers_count}</strong>" abonnés"</span>
+                                        </div>
                                         <div class="profile-actions">
-                                            <button
-                                                disabled=move || {
-                                                    is_following
-                                                        || followed.get().as_deref()
-                                                            == Some(followed_actor_disabled.as_str())
+                                            {if is_own {
+                                                view! {
+                                                    <button on:click=move |_| {
+                                                        set_view_open.set(false);
+                                                        set_profile_open.set(true);
+                                                        replace_app_url();
+                                                        scroll_to_top();
+                                                    }>
+                                                        "Modifier le profil"
+                                                    </button>
                                                 }
-                                                on:click=move |_| {
-                                                    follow_account(
-                                                        session.get(),
-                                                        follow_actor.clone(),
-                                                        label.clone(),
-                                                        set_view_status,
-                                                        set_items,
-                                                        set_followed,
-                                                    );
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <button
+                                                        disabled=move || {
+                                                            is_following
+                                                                || followed.get().as_deref()
+                                                                    == Some(followed_actor_disabled.as_str())
+                                                        }
+                                                        on:click=move |_| {
+                                                            follow_account(
+                                                                session.get(),
+                                                                follow_actor.clone(),
+                                                                label.clone(),
+                                                                set_view_status,
+                                                                set_items,
+                                                                set_followed,
+                                                            );
+                                                        }
+                                                    >
+                                                        {move || {
+                                                            if is_following {
+                                                                "Abonné"
+                                                            } else if followed.get().as_deref()
+                                                                == Some(followed_actor.as_str())
+                                                            {
+                                                                "Demandé"
+                                                            } else {
+                                                                "Suivre"
+                                                            }
+                                                        }}
+                                                    </button>
                                                 }
-                                            >
-                                                {move || {
-                                                    if is_following {
-                                                        "Abonné"
-                                                    } else if followed.get().as_deref()
-                                                        == Some(followed_actor.as_str())
-                                                    {
-                                                        "Demandé"
-                                                    } else {
-                                                        "Suivre"
-                                                    }
-                                                }}
-                                            </button>
+                                                .into_any()
+                                            }}
                                             <p class="status">{move || view_status.get()}</p>
                                         </div>
+                                        <div class="profile-tabs">
+                                            <button
+                                                class:active=move || view_tab.get() == "posts"
+                                                on:click=move |_| set_view_tab.set("posts".to_string())
+                                            >
+                                                "Publications"
+                                            </button>
+                                            <button
+                                                class:active=move || view_tab.get() == "media"
+                                                on:click=move |_| set_view_tab.set("media".to_string())
+                                            >
+                                                "Médias"
+                                            </button>
+                                        </div>
+                                        <div class="profile-posts">{posts_view}</div>
                                     }
                                     .into_any()
                                 }
@@ -2439,6 +2862,103 @@ fn App() -> impl IntoView {
                     </div>
                 })
             }}
+
+            <div class="composer-fab-wrap">
+                <button
+                    class="composer-fab"
+                    class:active=move || composer_open.get()
+                    title="Composer"
+                    aria-label="Composer"
+                    on:click=move |_| {
+                        set_composer_open.update(|open| *open = !*open);
+                        set_search_open.set(false);
+                    }
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 20h9"></path>
+                        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+                    </svg>
+                </button>
+            </div>
+
+            <nav class="bottom-nav">
+                <button on:click=move |_| scroll_to_top()>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m3 11 9-8 9 8v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path>
+                    </svg>
+                    "Accueil"
+                </button>
+                <button
+                    class="profile-tab"
+                    class:active=move || view_open.get()
+                    on:click=move |_| {
+                        if let Some(stored) = session.get() {
+                            open_profile(
+                                Some(stored.clone()),
+                                stored.actor.clone(),
+                                true,
+                                set_view_open,
+                                set_view_actor,
+                                set_view_data,
+                                set_view_status,
+                                set_view_pushed,
+                            );
+                        }
+                        set_profile_open.set(false);
+                        set_composer_open.set(false);
+                        set_search_open.set(false);
+                    }
+                >
+                    {move || {
+                        let initial = session
+                            .get()
+                            .map(|stored| actor_handle(&stored.actor))
+                            .and_then(|handle| handle.chars().next())
+                            .unwrap_or('?')
+                            .to_uppercase()
+                            .to_string();
+                        match profile_avatar.get() {
+                            Some(src) => view! {
+                                <img class="avatar nav-avatar" src=src alt="" referrerpolicy="no-referrer" />
+                            }
+                            .into_any(),
+                            None => view! {
+                                <span class="avatar avatar-fallback nav-avatar">{initial}</span>
+                            }
+                            .into_any(),
+                        }
+                    }}
+                    <span class="nav-name">
+                        {move || {
+                            let name = profile_name.get();
+                            if name.trim().is_empty() {
+                                session
+                                    .get()
+                                    .map(|stored| actor_handle(&stored.actor))
+                                    .unwrap_or_default()
+                            } else {
+                                name
+                            }
+                        }}
+                    </span>
+                </button>
+                <button
+                    class:active=move || search_open.get()
+                    on:click=move |_| {
+                        set_search_open.update(|open| *open = !*open);
+                        set_composer_open.set(false);
+                    }
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="11" cy="11" r="7"></circle>
+                        <path d="m20 20-3.5-3.5"></path>
+                    </svg>
+                    "Chercher"
+                </button>
+            </nav>
         </main>
     }
     .into_any();
@@ -2465,9 +2985,18 @@ body {
 .top strong { font-size: 1.35rem; letter-spacing: -.02em; }
 .muted { color: #7a6a58; font-size: .92rem; margin-left: .5rem; }
 .address { display: block; margin-left: 0; font-size: .82rem; overflow-wrap: anywhere; }
-.toolbar { display: flex; gap: .6rem; margin-bottom: 1rem; }
-.toolbar button { display: inline-flex; align-items: center; gap: .45rem; padding: .6rem 1rem; }
-.toolbar button svg { width: 1.05rem; height: 1.05rem; flex: none; }
+.app { padding-bottom: 7.5rem; }
+.composer-fab-wrap { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.8rem; z-index: 31; width: min(44rem, 100vw); padding: 0 1rem; display: flex; justify-content: flex-end; pointer-events: none; box-sizing: border-box; }
+.composer-fab { position: static; pointer-events: auto; width: 3.5rem; height: 3.5rem; border-radius: 50%; border: 0; background: #8a4b1f; color: #fff; display: flex; align-items: center; justify-content: center; box-shadow: 0 10px 28px rgb(0 0 0 / 28%); }
+.composer-fab svg { width: 1.5rem; height: 1.5rem; }
+.composer-fab.active { background: #6f3b18; }
+.bottom-nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: flex; justify-content: center; gap: .2rem; padding: .4rem .5rem calc(.4rem + env(safe-area-inset-bottom)); background: rgb(246 243 238 / 96%); border-top: 1px solid #e4dbcf; backdrop-filter: blur(10px); }
+.bottom-nav button { flex: 1; max-width: 11rem; border: 0; background: transparent; display: flex; flex-direction: column; align-items: center; gap: .15rem; padding: .35rem .2rem; font-size: .7rem; color: #5d4e3e; }
+.bottom-nav button.active { color: #8a4b1f; }
+.bottom-nav svg { width: 1.25rem; height: 1.25rem; }
+.nav-avatar { width: 1.45rem; height: 1.45rem; font-size: .65rem; }
+.nav-name { max-width: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .7rem; }
+.sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-height: 65vh; overflow: auto; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 .profile-card { background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px; overflow: hidden; margin-bottom: 1rem; box-shadow: 0 10px 30px rgb(60 40 20 / 5%); }
 .profile-banner { height: 9rem; background-size: cover; background-position: center; background-color: #d8c7b4; }
 .profile-banner.placeholder { background-image: linear-gradient(120deg, #e8d8c4, #c9a77e); }
@@ -2541,6 +3070,15 @@ summary { cursor: pointer; }
 .avatar.small { width: 1.4rem; height: 1.4rem; font-size: .65rem; }
 .post-stats { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; margin-top: .7rem; padding-top: .5rem; border-top: 1px solid #efe7dc; color: #7a6a58; font-size: .78rem; }
 .post-stats button { padding: .25rem .55rem; font-size: .78rem; }
+.post-stats .stat-button { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.post-stats .stat-button:hover { color: #8a4b1f; text-decoration: underline; }
+.meta-overlay { position: fixed; inset: 0; z-index: 35; display: flex; align-items: center; justify-content: center; padding: 1rem; background: rgb(31 27 22 / 45%); }
+.meta-panel { width: 100%; max-width: 32rem; max-height: calc(100vh - 2rem); overflow: auto; padding: 1rem 1.1rem 1.4rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.reaction-list { margin-top: .5rem; }
+.reaction-row { display: flex; align-items: center; gap: .65rem; width: 100%; padding: .55rem 0; border: 0; border-top: 1px solid #e4dbcf; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.reaction-row .who { display: flex; flex-direction: column; min-width: 0; }
+.reaction-row .name { font-weight: 600; }
+.reaction-row .handle { color: #7a6a58; font-size: .82rem; }
 .post-stats button.post-action { width: 2rem; height: 2rem; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
 .post-action svg { width: 1.05rem; height: 1.05rem; }
 .post-action.like.active svg { fill: currentColor; }
@@ -2551,6 +3089,12 @@ summary { cursor: pointer; }
 .boost-context { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; margin: 0 0 .55rem; color: #7a6a58; font-size: .85rem; }
 .boost-context strong { color: #8a4b1f; }
 .boost-context time { margin-left: auto; color: #8b7b69; font-size: .75rem; }
+.link-preview { display: flex; gap: .7rem; margin-top: .65rem; padding: .6rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #faf6f0; color: inherit; text-decoration: none; }
+.link-preview img { width: 7rem; height: 7rem; object-fit: cover; border-radius: 8px; flex: none; }
+.link-preview-body { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+.link-preview .site { color: #8a4b1f; font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; }
+.link-preview strong { overflow-wrap: anywhere; }
+.link-preview .description { color: #6b5a48; font-size: .85rem; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .quote-card { margin-top: .6rem; padding: .65rem .75rem; border: 1px solid #e4dbcf; border-left: 4px solid #c9a77e; border-radius: 10px; background: #faf6f0; }
 .quote-head { display: flex; align-items: center; gap: .45rem; margin-bottom: .4rem; }
 .quote-label { font-size: .65rem; text-transform: uppercase; letter-spacing: .07em; color: #8a4b1f; background: #f3e7da; border-radius: 999px; padding: .08rem .4rem; }
@@ -2582,7 +3126,15 @@ summary { cursor: pointer; }
 .lightbox .thread-close { z-index: 41; }
 .profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem; overflow: auto; background: rgb(31 27 22 / 45%); }
 .profile-view-card { width: 100%; max-width: 44rem; max-height: calc(100vh - 2rem); overflow: auto; margin: 0; }
-.profile-actions { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; padding: .2rem 1.1rem 1.2rem; }
+.profile-close { margin: 0 1.1rem 1rem; }
+.profile-stats { display: flex; gap: 1rem; flex-wrap: wrap; padding: 0 1.1rem .6rem; color: #7a6a58; font-size: .82rem; }
+.profile-stats strong { color: #1f1b16; }
+.profile-actions { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; padding: .2rem 1.1rem .7rem; }
+.profile-tabs { display: flex; gap: .3rem; padding: 0 1.1rem; border-bottom: 1px solid #e4dbcf; }
+.profile-tabs button { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: .55rem .7rem; color: #7a6a58; }
+.profile-tabs button.active { color: #8a4b1f; border-bottom-color: #8a4b1f; }
+.profile-posts { padding: .7rem 1.1rem 1.3rem; }
+.profile-posts .post { margin-bottom: .7rem; }
 .search-result .who { cursor: pointer; }
 .thread-close {
   position: fixed; right: 1.2rem; bottom: 1.2rem; z-index: 30;
@@ -2593,8 +3145,47 @@ summary { cursor: pointer; }
 .thread-post.focus { border-color: #8a4b1f; box-shadow: 0 0 0 1px #8a4b1f inset; }
 .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); align-items: start; gap: .45rem; margin-top: .65rem; }
 .media-grid a { display: block; }
-.media-grid img { display: block; width: 100%; height: auto; object-fit: contain; border-radius: 10px; border: 1px solid #e4dbcf; background: #f0ebe4; }
+.media-grid a { display: flex; justify-content: center; }
+.media-grid img { display: block; width: auto; max-width: 100%; max-height: 22rem; height: auto; object-fit: contain; border-radius: 10px; border: 1px solid #e4dbcf; background: #f0ebe4; }
 .post time { color: #8b7b69; font-size: .78rem; white-space: nowrap; }
+
+@media (prefers-color-scheme: dark) {
+  body { background: #12100e; color: #f0e9df; }
+  .card, .post, .profile-card, .profile-view-card, .sheet, .meta-panel, .thread-panel {
+    background: #1c1916; border-color: #3a332c;
+    box-shadow: 0 10px 30px rgb(0 0 0 / 35%);
+  }
+  h1, .post-stats strong, .profile-stats strong { color: #f0e9df; }
+  .muted, .hint, .post time, .post-stats, .profile-stats, .search-result .handle,
+  .reaction-row .handle, .link-preview .description, .post-content, .profile-bio {
+    color: #c9b8a4;
+  }
+  input, textarea {
+    background: #24201b; border-color: #4a4036; color: #f0e9df;
+  }
+  input::placeholder, textarea::placeholder { color: #8f8070; }
+  button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
+  button.primary { background: #a8582a; border-color: #a8582a; color: #fff; }
+  button.danger { color: #f0a0a0; border-color: #6a3a3a; }
+  .author, .post-content a, .profile-tabs button.active, .stat-button:hover,
+  .bottom-nav button.active, .icon-button.copied { color: #e2a36e; }
+  .bottom-nav { background: rgb(18 16 14 / 96%); border-color: #3a332c; }
+  .bottom-nav button { color: #c9b8a4; }
+  .profile-banner.placeholder { background-image: linear-gradient(120deg, #2a241e, #45372a); }
+  .quote-card, .link-preview, .pair-code { background: #24201b; border-color: #3a332c; }
+  .media-grid img { border-color: #3a332c; background: #0d0c0b; }
+  .reply-context, .quote-label, .thread-badge { color: #e2a36e; background: #332820; }
+  .profile-tabs, .search-result, .post-stats, .reaction-row, .address-line {
+    border-color: #3a332c;
+  }
+  .post.clickable:hover { border-color: #6b5a48; }
+  .avatar, .avatar-fallback { background: #332a23; color: #e2a36e; }
+  .status, .action-status { color: #e2a36e; }
+  .thread-overlay, .profile-overlay, .meta-overlay { background: rgb(0 0 0 / 70%); }
+  .thread-post.focus { border-color: #8a4b1f; box-shadow: 0 0 0 1px #8a4b1f inset; }
+  .search-result button, .profile-actions button, .settings button { color: #f0e9df; }
+  .search-result button:disabled, .profile-actions button:disabled { opacity: .5; }
+}
 "#;
 
 #[wasm_bindgen(start)]

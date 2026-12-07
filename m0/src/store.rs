@@ -129,6 +129,9 @@ pub struct RemoteActor {
     pub icon: Option<String>,
     pub summary: Option<String>,
     pub header: Option<String>,
+    pub outbox: Option<String>,
+    pub followers: Option<String>,
+    pub following: Option<String>,
 }
 
 impl RemoteActor {
@@ -153,6 +156,12 @@ pub struct Pairing {
     pub salt: String,
     pub nonce: String,
     pub ciphertext: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedPreview {
+    pub at: Instant,
+    pub value: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +191,7 @@ pub struct AppState {
     pub remotes: RwLock<HashMap<String, CachedRemote>>,
     pub timelines: RwLock<HashMap<String, CachedTimeline>>,
     pub pairings: RwLock<HashMap<String, Pairing>>,
+    pub previews: RwLock<HashMap<String, CachedPreview>>,
     pub sessions: RwLock<HashMap<String, Session>>,
     pub challenges: RwLock<HashMap<String, Challenge>>,
     pub replays: RwLock<HashMap<String, Instant>>,
@@ -223,6 +233,7 @@ impl AppState {
             remotes: RwLock::new(HashMap::new()),
             timelines: RwLock::new(HashMap::new()),
             pairings: RwLock::new(HashMap::new()),
+            previews: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             challenges: RwLock::new(HashMap::new()),
             replays: RwLock::new(HashMap::new()),
@@ -343,6 +354,10 @@ impl AppState {
             .write()
             .await
             .retain(|_, pairing| pairing.at.elapsed() < Duration::from_secs(600));
+        self.previews
+            .write()
+            .await
+            .retain(|_, preview| preview.at.elapsed() < Duration::from_secs(3600));
 
         let cutoff = now - chrono::Duration::seconds(self.config.retention_secs as i64);
         if let Err(error) = self.db.prune(cutoff) {

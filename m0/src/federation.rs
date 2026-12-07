@@ -172,6 +172,9 @@ fn local_remote_actor(state: &AppState, actor: &crate::store::Actor) -> RemoteAc
             .clone()
             .or_else(|| Some("Compte fedivers".to_string())),
         header: actor.header_url.clone(),
+        outbox: Some(format!("{}/outbox", actor.id)),
+        followers: Some(format!("{}/followers", actor.id)),
+        following: Some(format!("{}/following", actor.id)),
     }
 }
 
@@ -350,6 +353,62 @@ async fn remote_replies(state: &AppState, object: &Value) -> Vec<Value> {
     }
     result.truncate(500);
     result
+}
+
+/// Nombre d'éléments d'une collection ActivityPub (sans charger les pages).
+pub async fn collection_total(state: &AppState, value: &Value) -> Option<u64> {
+    if let Some(total) = value.get("totalItems").and_then(Value::as_u64) {
+        return Some(total);
+    }
+    let url = value.as_str()?;
+    let page = fetch_json_url(state, url).await.ok()?;
+    if let Some(total) = page.get("totalItems").and_then(Value::as_u64) {
+        return Some(total);
+    }
+    page.get("first")
+        .and_then(|first| first.get("totalItems"))
+        .and_then(Value::as_u64)
+}
+
+/// Première(s) page(s) d'une collection ActivityPub (likes, shares…).
+pub async fn fetch_collection(state: &AppState, value: &Value) -> Result<Vec<Value>> {
+    let mut page = match value {
+        Value::String(url) => fetch_json_url(state, url).await?,
+        Value::Object(map) => {
+            if map.contains_key("orderedItems") || map.contains_key("items") {
+                value.clone()
+            } else if let Some(first) = map.get("first") {
+                match first {
+                    Value::String(url) => fetch_json_url(state, url).await?,
+                    _ => first.clone(),
+                }
+            } else {
+                return Ok(Vec::new());
+            }
+        }
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut items = Vec::new();
+    for _ in 0..10 {
+        let batch = page
+            .get("orderedItems")
+            .or_else(|| page.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        items.extend(batch);
+        if items.len() >= 200 {
+            break;
+        }
+        if let Some(next) = page.get("next").and_then(Value::as_str) {
+            page = fetch_json_url(state, next).await?;
+        } else {
+            break;
+        }
+    }
+    items.truncate(200);
+    Ok(items)
 }
 
 /// Construit un fil : ancêtres, objet demandé, puis réponses descendantes.
@@ -536,6 +595,9 @@ pub fn parse_remote_actor(value: &Value) -> Result<RemoteActor> {
     let icon = media_url(value.get("icon"));
     let header = media_url(value.get("image"));
     let summary = value["summary"].as_str().map(str::to_string);
+    let outbox = value["outbox"].as_str().map(str::to_string);
+    let followers = value["followers"].as_str().map(str::to_string);
+    let following = value["following"].as_str().map(str::to_string);
 
     Ok(RemoteActor {
         id,
@@ -548,6 +610,9 @@ pub fn parse_remote_actor(value: &Value) -> Result<RemoteActor> {
         icon,
         summary,
         header,
+        outbox,
+        followers,
+        following,
     })
 }
 
