@@ -3274,10 +3274,18 @@ summary { cursor: pointer; }
 }
 .thread-node { position: relative; }
 .thread-children {
+  position: relative;
   margin-left: .85rem; padding-left: .85rem;
-  border-left: 2px solid var(--thread-line);
 }
-.thread-children .thread-node::before {
+.thread-children > .thread-node:not(:last-child)::before {
+  content: ""; position: absolute; left: -.85rem; top: 1.45rem; bottom: -.9rem;
+  width: 2px; background: var(--thread-line);
+}
+.thread-children > .thread-node:last-child::before {
+  content: ""; position: absolute; left: -.85rem; top: -.9rem; height: 2.35rem;
+  width: 2px; background: var(--thread-line);
+}
+.thread-children .thread-node::after {
   content: ""; position: absolute; left: -.85rem; top: 1.45rem;
   width: .7rem; height: 2px; background: var(--thread-line);
 }
