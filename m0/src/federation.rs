@@ -454,7 +454,10 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
     }
     items.push(focus.clone());
 
-    let mut queue = VecDeque::from([focus]);
+    // On parcourt les réponses de tous les messages connus du fil, pas
+    // seulement celles du message cliqué : sinon les branches sœurs
+    // (réponses à un ancêtre) sont oubliées.
+    let mut queue = VecDeque::from(items.clone());
     while let Some(parent) = queue.pop_front() {
         if items.len() >= 500 {
             break;
