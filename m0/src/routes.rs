@@ -6,8 +6,9 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -59,8 +60,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/pair/{id}", get(api_pair_get))
         .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
         .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn(no_store_api))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Les réponses d'API changent à chaque action : on interdit leur mise en
+/// cache par le navigateur, sinon un appareil peut garder une timeline
+/// incomplète après un correctif fédéré.
+async fn no_store_api(request: Request, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    if is_api {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 // ---------------------------------------------------------------------------

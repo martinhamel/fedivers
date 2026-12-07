@@ -446,8 +446,9 @@ impl Client {
 
     pub async fn timeline(&mut self) -> Result<Vec<Value>> {
         self.ensure_token().await?;
+        let stamp = Utc::now().timestamp_millis();
         let value = self
-            .get_json("/api/timeline", self.token.as_deref())
+            .get_json(&format!("/api/timeline?ts={stamp}"), self.token.as_deref())
             .await?;
         Ok(value["items"].as_array().cloned().unwrap_or_default())
     }

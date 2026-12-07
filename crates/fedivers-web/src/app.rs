@@ -1417,12 +1417,12 @@ fn thread_branch(
         .and_then(Value::as_str)
         .unwrap_or("");
     let images = post_images(&object);
-    let reply_to = object.get("inReplyTo").and_then(Value::as_str);
     let direct_replies = children
         .get(&id)
         .map(|items| items.len() as u64)
         .filter(|count| *count > 0);
     let has_children = children.get(&id).is_some();
+    let (collapsed, set_collapsed) = signal(false);
     let class = format!(
         "post thread-post{}{}",
         if id == focus { " focus" } else { "" },
@@ -1453,15 +1453,38 @@ fn thread_branch(
                 )
             })
             .collect_view();
-        view! { <div class="thread-children">{views}</div> }.into_any()
+        view! {
+            <div class="thread-children" class:collapsed=move || collapsed.get()>{views}</div>
+        }
+        .into_any()
     });
 
     view! {
-        <div class="thread-node" class:root=depth == 0 class:has-children=has_children>
+        <div
+            class="thread-node"
+            class:root=depth == 0
+            class:has-children=has_children
+            class:collapsed=move || collapsed.get()
+        >
+            {has_children.then(|| view! {
+                <button
+                    class="thread-collapse"
+                    title=move || if collapsed.get() { "Déplier les réponses" } else { "Replier les réponses" }
+                    aria-label=move || if collapsed.get() { "Déplier les réponses" } else { "Replier les réponses" }
+                    aria-expanded=move || (!collapsed.get()).to_string()
+                    on:click=move |ev| {
+                        ev.stop_propagation();
+                        set_collapsed.update(|value| *value = !*value);
+                    }
+                >
+                    {move || if collapsed.get() { "+" } else { "−" }}
+                </button>
+            })}
             <article id=element_id class=class>
+                <div class="thread-avatar">{avatar}</div>
+                <div class="thread-body">
                 <header class="post-head">
                     <div class="post-author">
-                        {avatar}
                         <a
                             class="author"
                             href=author_for_href
@@ -1476,9 +1499,6 @@ fn thread_branch(
                     </div>
                     <time>{relative_time(published)}</time>
                 </header>
-                {reply_to.map(|_| view! {
-                    <p class="reply-context">"↳ En réponse"</p>
-                })}
                 <div
                     class="post-content"
                     inner_html=content_html
@@ -1526,6 +1546,7 @@ fn thread_branch(
                     open_reply=open_reply.clone()
                     reply_count=direct_replies
                 />
+                </div>
             </article>
             {child_views}
         </div>
@@ -3367,21 +3388,36 @@ summary { cursor: pointer; }
   padding: .7rem 1.15rem; border-radius: 999px; border: 1px solid #8a4b1f;
   background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
 }
-.thread-node { position: relative; padding-left: 1.1rem; }
+.thread-post {
+  display: grid; grid-template-columns: 2.4rem minmax(0, 1fr); column-gap: .55rem;
+  background: transparent; border: 0; border-radius: 0; box-shadow: none;
+  padding: .25rem 0 .55rem; margin: 0;
+}
+.thread-avatar { grid-column: 1; padding-top: .15rem; }
+.thread-avatar .avatar { width: 2rem; height: 2rem; }
+.thread-body { grid-column: 2; min-width: 0; }
+.thread-post .post-head { margin-bottom: .2rem; }
+.thread-node { position: relative; }
 .thread-node.has-children::before {
-  content: ""; position: absolute; left: .35rem; top: 1.45rem; bottom: .2rem;
+  content: ""; position: absolute; left: 1rem; top: 2.95rem; bottom: .55rem;
   width: 2px; background: var(--thread-line);
 }
-.thread-node.has-children > .post::before {
-  content: ""; position: absolute; left: -.75rem; top: 1.45rem;
-  width: .75rem; height: 2px; background: var(--thread-line);
+.thread-node.collapsed.has-children::before { display: none; }
+.thread-collapse {
+  position: absolute; left: .45rem; top: 2.4rem; z-index: 1;
+  width: 1.1rem; height: 1.1rem; padding: 0; display: flex;
+  align-items: center; justify-content: center; line-height: 1;
+  border: 2px solid var(--thread-line); border-radius: 50%;
+  background: #fffdf9; color: #8a4b1f; font-size: .8rem; cursor: pointer;
 }
-.thread-children { margin-left: .9rem; }
-.thread-children > .thread-node::after {
-  content: ""; position: absolute; left: -1.65rem; top: 1.45rem;
-  width: 1.65rem; height: 2px; background: var(--thread-line);
+.thread-collapse:hover { border-color: #8a4b1f; }
+.thread-children { margin-left: 2.4rem; }
+.thread-children.collapsed { display: none; }
+.thread-children > .thread-node::before {
+  content: ""; position: absolute; left: -1.4rem; top: 1.15rem;
+  width: 1.4rem; height: 2px; background: var(--thread-line);
 }
-.thread-post.focus { border-color: #8a4b1f; box-shadow: 0 0 0 1px #8a4b1f inset; }
+.thread-post.focus { background: #f7eadc; border-radius: 10px; box-shadow: none; }
 .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); align-items: start; gap: .45rem; margin-top: .65rem; }
 .media-grid a { display: block; }
 .media-grid a { display: flex; justify-content: center; }
@@ -3423,7 +3459,9 @@ summary { cursor: pointer; }
   .avatar, .avatar-fallback { background: #332a23; color: #e2a36e; }
   .status, .action-status { color: #e2a36e; }
   .thread-overlay, .profile-overlay, .meta-overlay { background: rgb(0 0 0 / 70%); }
-  .thread-post.focus { border-color: #8a4b1f; box-shadow: 0 0 0 1px #8a4b1f inset; }
+  .thread-post { background: transparent; border-color: transparent; box-shadow: none; }
+  .thread-post.focus { background: #2a221b; border-color: transparent; box-shadow: none; }
+  .thread-collapse { background: #1c1916; color: #e2a36e; }
   .search-result button, .profile-actions button, .settings button { color: #f0e9df; }
   .search-result button:disabled, .profile-actions button:disabled { opacity: .5; }
 }

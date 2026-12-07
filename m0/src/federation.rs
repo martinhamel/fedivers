@@ -93,6 +93,10 @@ async fn signed_get(state: &AppState, url: &Url, accept: &str) -> Result<Vec<u8>
     // valide. Les ressources publiques restent accessibles sans signature :
     // on retente dans ce cas.
     if signed && matches!(response.status().as_u16(), 401 | 403) {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        tracing::warn!(%url, %status, %snippet, "GET signé refusé, nouvel essai sans signature");
         response = state
             .http
             .get(url.clone())

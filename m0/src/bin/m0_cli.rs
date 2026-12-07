@@ -91,6 +91,15 @@ enum Command {
         #[arg(long)]
         key: PathBuf,
     },
+    /// Affiche la timeline (messages locaux et abonnements distants).
+    Timeline {
+        #[arg(long)]
+        relay: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
     /// Affiche l'aperçu OpenGraph d'une URL.
     Preview {
         #[arg(long)]
@@ -177,6 +186,7 @@ async fn main() -> Result<()> {
             target,
         } => move_actor(relay, actor, key, target).await,
         Command::Inbox { relay, actor, key } => inbox(relay, actor, key).await,
+        Command::Timeline { relay, actor, key } => timeline(relay, actor, key).await,
         Command::Preview {
             relay,
             actor,
@@ -361,6 +371,44 @@ async fn move_actor(relay: String, actor: String, key_path: PathBuf, target: Str
 
     let response = post_json(&format!("{relay}/api/outbox"), &activity).await?;
     println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
+
+async fn timeline(relay: String, actor: String, key_path: PathBuf) -> Result<()> {
+    let relay = normalize(&relay);
+    let key = load_or_create_key(&key_path)?;
+    let challenge = post_json(
+        &format!("{relay}/api/auth/challenge"),
+        &json!({ "actor": &actor }),
+    )
+    .await?;
+    let nonce = challenge["nonce"]
+        .as_str()
+        .ok_or_else(|| anyhow!("challenge sans nonce"))?;
+    let message = format!("fedivers-auth:{actor}:{nonce}");
+    let signature = STANDARD.encode(key.sign(message.as_bytes()).to_bytes());
+    let session = post_json(
+        &format!("{relay}/api/auth/session"),
+        &json!({ "actor": &actor, "nonce": nonce, "signature": signature }),
+    )
+    .await?;
+    let token = session["token"]
+        .as_str()
+        .ok_or_else(|| anyhow!("session sans jeton"))?;
+    let response = http_client()?
+        .get(format!("{relay}/api/timeline"))
+        .bearer_auth(token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .with_context(|| format!("GET {relay}/api/timeline"))?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        bail!("timeline : HTTP {status} — {text}");
+    }
+    let value: Value = serde_json::from_str(&text).context("timeline : JSON invalide")?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
 
