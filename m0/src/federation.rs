@@ -320,7 +320,7 @@ async fn remote_replies(state: &AppState, object: &Value) -> Vec<Value> {
     };
 
     let mut result = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..20 {
         let items = page
             .get("orderedItems")
             .or_else(|| page.get("items"))
@@ -348,7 +348,7 @@ async fn remote_replies(state: &AppState, object: &Value) -> Vec<Value> {
             break;
         }
     }
-    result.truncate(20);
+    result.truncate(500);
     result
 }
 
@@ -362,7 +362,7 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
     let mut visited = HashSet::new();
     let mut current = focus.clone();
     while let Some(parent_id) = current["inReplyTo"].as_str() {
-        if ancestors.len() >= 8 || !visited.insert(parent_id.to_string()) {
+        if ancestors.len() >= 30 || !visited.insert(parent_id.to_string()) {
             break;
         }
         match fetch_object(state, parent_id).await {
@@ -397,7 +397,7 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
 
     let mut queue = VecDeque::from([focus]);
     while let Some(parent) = queue.pop_front() {
-        if items.len() >= 50 {
+        if items.len() >= 500 {
             break;
         }
         let parent_id = parent["id"].as_str().unwrap_or("").to_string();
@@ -412,7 +412,7 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
             }
             items.push(reply.clone());
             queue.push_back(reply);
-            if items.len() >= 50 {
+            if items.len() >= 500 {
                 break;
             }
         }

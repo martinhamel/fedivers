@@ -50,9 +50,9 @@ enum Command {
         content: String,
         #[arg(long)]
         in_reply_to: Option<String>,
-        /// URL d'une image à joindre (test de rendu).
+        /// URL d'une image à joindre (répétable).
         #[arg(long)]
-        image: Option<String>,
+        image: Vec<String>,
         /// Texte alternatif de l'image.
         #[arg(long)]
         alt: Option<String>,
@@ -232,7 +232,7 @@ async fn post(
     key_path: PathBuf,
     content: String,
     in_reply_to: Option<String>,
-    image: Option<String>,
+    image: Vec<String>,
     alt: Option<String>,
     quote: Option<String>,
 ) -> Result<()> {
@@ -264,13 +264,17 @@ async fn post(
         note["quote"] = json!(quote);
         note["quoteUri"] = json!(quote);
     }
-    if let Some(image) = image {
-        note["attachment"] = json!([{
-            "type": "Document",
-            "mediaType": "image/png",
-            "url": image,
-            "name": alt.unwrap_or_default(),
-        }]);
+    if !image.is_empty() {
+        let name = alt.unwrap_or_default();
+        note["attachment"] = json!(image
+            .into_iter()
+            .map(|url| json!({
+                "type": "Document",
+                "mediaType": "image/png",
+                "url": url,
+                "name": name,
+            }))
+            .collect::<Vec<_>>());
     }
     proof::sign_document(&mut note, &key, &identity)?;
 
@@ -580,7 +584,7 @@ async fn post_json(url: &str, body: &Value) -> Result<Value> {
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
 
     if let Ok(path) = std::env::var("M0_CA_FILE") {
         let pem = fs::read(&path).with_context(|| format!("lecture de la CA {path}"))?;

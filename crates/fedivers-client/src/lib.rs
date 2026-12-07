@@ -304,6 +304,44 @@ impl Client {
         self.post_activity(&update).await
     }
 
+    pub async fn like(&self, object: &str, author: &str) -> Result<Value> {
+        let base = self.origin()?;
+        let identity = format!("{}#identity", self.actor);
+        let mut like = json!({
+            "@context": [
+                "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/data-integrity/v2"
+            ],
+            "id": format!("{base}/activities/{}", new_id()),
+            "type": "Like",
+            "actor": &self.actor,
+            "object": object,
+            "to": [author],
+            "cc": [format!("{}/followers", self.actor)],
+        });
+        proof::sign_document(&mut like, &self.identity, &identity)?;
+        self.post_activity(&like).await
+    }
+
+    pub async fn boost(&self, object: &str, author: &str) -> Result<Value> {
+        let base = self.origin()?;
+        let identity = format!("{}#identity", self.actor);
+        let mut announce = json!({
+            "@context": [
+                "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/data-integrity/v2"
+            ],
+            "id": format!("{base}/activities/{}", new_id()),
+            "type": "Announce",
+            "actor": &self.actor,
+            "object": object,
+            "to": [PUBLIC],
+            "cc": [format!("{}/followers", self.actor), author],
+        });
+        proof::sign_document(&mut announce, &self.identity, &identity)?;
+        self.post_activity(&announce).await
+    }
+
     pub async fn profile(&mut self, actor: &str) -> Result<Value> {
         self.ensure_token().await?;
         let query = url::form_urlencoded::Serializer::new(String::new())

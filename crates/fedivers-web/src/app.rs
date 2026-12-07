@@ -707,10 +707,26 @@ fn load_thread(
     });
 }
 
+fn open_lightbox(
+    images: Vec<(String, String)>,
+    index: usize,
+    set_images: WriteSignal<Vec<(String, String)>>,
+    set_index: WriteSignal<usize>,
+) {
+    if images.is_empty() {
+        return;
+    }
+    let index = index.min(images.len() - 1);
+    set_images.set(images);
+    set_index.set(index);
+}
+
 fn embedded_post(
     quote: Value,
     label: &'static str,
     open_profile: Callback<String>,
+    set_lightbox_images: WriteSignal<Vec<(String, String)>>,
+    set_lightbox_index: WriteSignal<usize>,
 ) -> impl IntoView {
     let author = quote
         .get("attributedTo")
@@ -780,18 +796,211 @@ fn embedded_post(
                     }
                 }
             ></div>
-            {(!images.is_empty()).then(|| view! {
+            {(!images.is_empty()).then(|| {
+                let gallery = images.clone();
+                view! {
                 <div class="media-grid">
-                    {images.into_iter().map(|(image_url, alt)| {
+                    {images.into_iter().enumerate().map(|(index, (image_url, alt))| {
                         let href = image_url.clone();
+                        let gallery = gallery.clone();
                         view! {
-                            <a href=href target="_blank" rel="noreferrer" on:click=|ev| ev.stop_propagation()>
+                            <a
+                                href=href
+                                on:click=move |ev| {
+                                    ev.prevent_default();
+                                    ev.stop_propagation();
+                                    open_lightbox(gallery.clone(), index, set_lightbox_images, set_lightbox_index);
+                                }
+                            >
                                 <img src=image_url alt=alt loading="lazy" referrerpolicy="no-referrer" />
                             </a>
                         }
                     }).collect_view()}
                 </div>
+                }
             })}
+        </div>
+    }
+}
+
+fn post_visibility(object: &Value) -> &'static str {
+    const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+    fn has(value: &Value, needle: &str) -> bool {
+        value
+            .as_array()
+            .map(|items| items.iter().any(|item| item.as_str() == Some(needle)))
+            .unwrap_or(false)
+    }
+    let to = object.get("to").unwrap_or(&Value::Null);
+    let cc = object.get("cc").unwrap_or(&Value::Null);
+    if has(to, PUBLIC) {
+        "Public"
+    } else if has(cc, PUBLIC) {
+        "Non listé"
+    } else if has(
+        to,
+        &format!(
+            "{}/followers",
+            object["attributedTo"].as_str().unwrap_or("")
+        ),
+    ) || has(
+        cc,
+        &format!(
+            "{}/followers",
+            object["attributedTo"].as_str().unwrap_or("")
+        ),
+    ) {
+        "Abonnés"
+    } else {
+        "Direct"
+    }
+}
+
+#[component]
+fn PostMeta(
+    object: Value,
+    session: RwSignal<Option<Session>>,
+    set_items: WriteSignal<Vec<Value>>,
+) -> impl IntoView {
+    let object_id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let author = object
+        .get("attributedTo")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let replies = object
+        .pointer("/replies/totalItems")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let shares = object
+        .pointer("/shares/totalItems")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let likes = object
+        .pointer("/likes/totalItems")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let visibility = post_visibility(&object);
+    let language = object
+        .get("contentMap")
+        .and_then(Value::as_object)
+        .and_then(|map| map.keys().next())
+        .cloned();
+    let edited = object
+        .get("updated")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|updated| object.get("published").and_then(Value::as_str) != Some(updated));
+
+    let (liked, set_liked) = signal(false);
+    let (boosted, set_boosted) = signal(false);
+    let (status, set_status) = signal(String::new());
+
+    let like_object = object_id.clone();
+    let like_author = author.clone();
+    let boost_object = object_id.clone();
+    let boost_author = author.clone();
+    let can_act = !object_id.is_empty() && !author.is_empty();
+
+    let on_like = move |_| {
+        let Some(stored) = session.get() else {
+            return;
+        };
+        let object = like_object.clone();
+        let author = like_author.clone();
+        set_status.set("Envoi…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+                client.like(&object, &author).await
+            }
+            .await;
+            match result {
+                Ok(_) => {
+                    set_liked.set(true);
+                    set_status.set("Aimé".to_string());
+                }
+                Err(error) => set_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+
+    let on_boost = move |_| {
+        let Some(stored) = session.get() else {
+            return;
+        };
+        let object = boost_object.clone();
+        let author = boost_author.clone();
+        set_status.set("Partage…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+                client.boost(&object, &author).await?;
+                client.timeline().await
+            }
+            .await;
+            match result {
+                Ok(items) => {
+                    set_items.set(items);
+                    set_boosted.set(true);
+                    set_status.set("Partagé".to_string());
+                }
+                Err(error) => set_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+
+    view! {
+        <div class="post-stats" on:click=|ev| ev.stop_propagation()>
+            <span class="stat-visibility">{visibility}</span>
+            <span>{format!("{replies} réponse{}", if replies > 1 { "s" } else { "" })}</span>
+            <span>{move || {
+                let value = shares + u64::from(boosted.get());
+                format!("{value} partage{}", if value > 1 { "s" } else { "" })
+            }}</span>
+            <span>{move || {
+                let value = likes + u64::from(liked.get());
+                format!("{value} favori{}", if value > 1 { "s" } else { "" })
+            }}</span>
+            {language.map(|language| view! { <span class="stat-language">{language}</span> })}
+            {edited.map(|updated| view! {
+                <span title=updated>"modifié"</span>
+            })}
+            <span class="stat-spacer"></span>
+            <button
+                class="post-action like"
+                class:active=move || liked.get()
+                disabled=!can_act
+                title=move || if liked.get() { "Aimé" } else { "Aimer" }
+                aria-label=move || if liked.get() { "Aimé" } else { "Aimer" }
+                on:click=on_like
+            >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z"></path>
+                </svg>
+            </button>
+            <button
+                class="post-action boost"
+                class:active=move || boosted.get()
+                disabled=!can_act
+                title=move || if boosted.get() { "Partagé" } else { "Partager" }
+                aria-label=move || if boosted.get() { "Partagé" } else { "Partager" }
+                on:click=on_boost
+            >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m17 1 4 4-4 4"></path>
+                    <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                    <path d="m7 23-4-4 4-4"></path>
+                    <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                </svg>
+            </button>
+            <span class="action-status">{move || status.get()}</span>
         </div>
     }
 }
@@ -800,6 +1009,10 @@ fn thread_items_view(
     items: Vec<Value>,
     focus: &str,
     open_profile: Callback<String>,
+    session: RwSignal<Option<Session>>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_lightbox_images: WriteSignal<Vec<(String, String)>>,
+    set_lightbox_index: WriteSignal<usize>,
 ) -> impl IntoView {
     let by_id: HashMap<String, Value> = items
         .iter()
@@ -916,19 +1129,31 @@ fn thread_items_view(
                             }
                         }
                     ></div>
-                    {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone()))}
-                    {(!images.is_empty()).then(|| view! {
+                    {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), set_lightbox_images, set_lightbox_index))}
+                    {(!images.is_empty()).then(|| {
+                        let gallery = images.clone();
+                        view! {
                         <div class="media-grid">
-                            {images.into_iter().map(|(image_url, alt)| {
+                            {images.into_iter().enumerate().map(|(index, (image_url, alt))| {
                                 let href = image_url.clone();
+                                let gallery = gallery.clone();
                                 view! {
-                                    <a href=href target="_blank" rel="noreferrer">
+                                    <a
+                                        href=href
+                                        on:click=move |ev| {
+                                            ev.prevent_default();
+                                            ev.stop_propagation();
+                                            open_lightbox(gallery.clone(), index, set_lightbox_images, set_lightbox_index);
+                                        }
+                                    >
                                         <img src=image_url alt=alt loading="lazy" referrerpolicy="no-referrer" />
                                     </a>
                                 }
                             }).collect_view()}
                         </div>
+                        }
                     })}
+                    <PostMeta object=object.clone() session=session set_items=set_items />
                 </article>
             }
             .into_any())
@@ -979,6 +1204,8 @@ fn App() -> impl IntoView {
     let (thread_pushed, set_thread_pushed) = signal(false);
     let (composer_open, set_composer_open) = signal(false);
     let (search_open, set_search_open) = signal(false);
+    let (lightbox_images, set_lightbox_images) = signal(Vec::<(String, String)>::new());
+    let (lightbox_index, set_lightbox_index) = signal(0usize);
     let (view_open, set_view_open) = signal(false);
     let (_, set_view_actor) = signal(None::<String>);
     let (view_data, set_view_data) = signal(None::<Value>);
@@ -1637,9 +1864,19 @@ fn App() -> impl IntoView {
 
             <div class="toolbar">
                 <button class="primary" on:click=move |_| set_composer_open.update(|open| *open = !*open)>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 20h9"></path>
+                        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+                    </svg>
                     "Composer"
                 </button>
                 <button on:click=move |_| set_search_open.update(|open| *open = !*open)>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="11" cy="11" r="7"></circle>
+                        <path d="m20 20-3.5-3.5"></path>
+                    </svg>
                     "Chercher"
                 </button>
             </div>
@@ -1784,8 +2021,9 @@ fn App() -> impl IntoView {
                             } else {
                                 "post boost"
                             };
+                            let boosted_meta = boosted.clone();
                             let boosted_view = boosted.map(|object| {
-                                embedded_post(object, "Partagé", open_profile_cb).into_any()
+                                embedded_post(object, "Partagé", open_profile_cb, set_lightbox_images, set_lightbox_index).into_any()
                             });
                             return Some(view! {
                                 <article
@@ -1813,6 +2051,9 @@ fn App() -> impl IntoView {
                                         <time>{published.to_string()}</time>
                                     </p>
                                     {boosted_view}
+                                    {boosted_meta.map(|object| view! {
+                                        <PostMeta object=object session=session set_items=set_items />
+                                    })}
                                 </article>
                             }
                             .into_any());
@@ -1912,24 +2153,31 @@ fn App() -> impl IntoView {
                                         }
                                     }
                                 ></div>
-                                {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb))}
-                                {(!images.is_empty()).then(|| view! {
+                                {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb, set_lightbox_images, set_lightbox_index))}
+                                {(!images.is_empty()).then(|| {
+                                    let gallery = images.clone();
+                                    view! {
                                     <div class="media-grid">
-                                        {images.into_iter().map(|(image_url, alt)| {
+                                        {images.into_iter().enumerate().map(|(index, (image_url, alt))| {
                                             let href = image_url.clone();
+                                            let gallery = gallery.clone();
                                             view! {
                                                 <a
                                                     href=href
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    on:click=|ev| ev.stop_propagation()
+                                                    on:click=move |ev| {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        open_lightbox(gallery.clone(), index, set_lightbox_images, set_lightbox_index);
+                                                    }
                                                 >
                                                     <img src=image_url alt=alt loading="lazy" referrerpolicy="no-referrer" />
                                                 </a>
                                             }
                                         }).collect_view()}
                                     </div>
+                                    }
                                 })}
+                                <PostMeta object=object.clone() session=session set_items=set_items />
                             </article>
                         }
                         .into_any())
@@ -2000,7 +2248,7 @@ fn App() -> impl IntoView {
                                 <h2>"Discussion"</h2>
                             </header>
                             <p class="status">{move || thread_status.get()}</p>
-                            {thread_items_view(items, &focus, open_profile_cb)}
+                            {thread_items_view(items, &focus, open_profile_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
                         </section>
                         <button
                             class="thread-close"
@@ -2125,6 +2373,72 @@ fn App() -> impl IntoView {
                     </div>
                 }
             })}
+
+            {move || {
+                let images = lightbox_images.get();
+                if images.is_empty() {
+                    return None;
+                }
+                let index = lightbox_index.get().min(images.len() - 1);
+                let total = images.len();
+                let (url, alt) = images[index].clone();
+                let caption = if alt.is_empty() { "Image".to_string() } else { alt.clone() };
+                let prev_total = total;
+                let next_total = total;
+                Some(view! {
+                    <div class="lightbox" on:click=move |_| set_lightbox_images.set(Vec::new())>
+                        {if total > 1 {
+                            Some(view! {
+                                <button
+                                    class="lightbox-nav prev"
+                                    aria-label="Image précédente"
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        set_lightbox_index.update(|index| {
+                                            *index = if *index == 0 { prev_total - 1 } else { *index - 1 };
+                                        });
+                                    }
+                                >
+                                    "‹"
+                                </button>
+                            })
+                        } else {
+                            None
+                        }}
+                        <figure on:click=|ev| ev.stop_propagation()>
+                            <img src=url alt=alt />
+                            <figcaption>{format!("{caption} — {} / {total}", index + 1)}</figcaption>
+                        </figure>
+                        {if total > 1 {
+                            Some(view! {
+                                <button
+                                    class="lightbox-nav next"
+                                    aria-label="Image suivante"
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        set_lightbox_index.update(|index| {
+                                            *index = if *index + 1 >= next_total { 0 } else { *index + 1 };
+                                        });
+                                    }
+                                >
+                                    "›"
+                                </button>
+                            })
+                        } else {
+                            None
+                        }}
+                        <button
+                            class="thread-close"
+                            on:click=move |ev| {
+                                ev.stop_propagation();
+                                set_lightbox_images.set(Vec::new());
+                            }
+                        >
+                            "Fermer"
+                        </button>
+                    </div>
+                })
+            }}
         </main>
     }
     .into_any();
@@ -2152,7 +2466,8 @@ body {
 .muted { color: #7a6a58; font-size: .92rem; margin-left: .5rem; }
 .address { display: block; margin-left: 0; font-size: .82rem; overflow-wrap: anywhere; }
 .toolbar { display: flex; gap: .6rem; margin-bottom: 1rem; }
-.toolbar button { padding: .6rem 1rem; }
+.toolbar button { display: inline-flex; align-items: center; gap: .45rem; padding: .6rem 1rem; }
+.toolbar button svg { width: 1.05rem; height: 1.05rem; flex: none; }
 .profile-card { background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px; overflow: hidden; margin-bottom: 1rem; box-shadow: 0 10px 30px rgb(60 40 20 / 5%); }
 .profile-banner { height: 9rem; background-size: cover; background-position: center; background-color: #d8c7b4; }
 .profile-banner.placeholder { background-image: linear-gradient(120deg, #e8d8c4, #c9a77e); }
@@ -2224,6 +2539,15 @@ summary { cursor: pointer; }
 .post-author { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .avatar { width: 1.9rem; height: 1.9rem; border-radius: 50%; object-fit: cover; background: #e8ded2; flex: none; }
 .avatar.small { width: 1.4rem; height: 1.4rem; font-size: .65rem; }
+.post-stats { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; margin-top: .7rem; padding-top: .5rem; border-top: 1px solid #efe7dc; color: #7a6a58; font-size: .78rem; }
+.post-stats button { padding: .25rem .55rem; font-size: .78rem; }
+.post-stats button.post-action { width: 2rem; height: 2rem; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
+.post-action svg { width: 1.05rem; height: 1.05rem; }
+.post-action.like.active svg { fill: currentColor; }
+.post-stats button.active { color: #8a4b1f; border-color: #c9a77e; background: #f8efe5; }
+.post-stats .stat-spacer { flex: 1; }
+.post-stats .action-status { color: #8a4b1f; }
+.stat-language { text-transform: uppercase; font-size: .68rem; border: 1px solid #e4dbcf; border-radius: 4px; padding: 0 .25rem; }
 .boost-context { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; margin: 0 0 .55rem; color: #7a6a58; font-size: .85rem; }
 .boost-context strong { color: #8a4b1f; }
 .boost-context time { margin-left: auto; color: #8b7b69; font-size: .75rem; }
@@ -2248,6 +2572,14 @@ summary { cursor: pointer; }
 .thread-panel { width: 100%; max-width: 44rem; max-height: calc(100vh - 2rem); overflow: auto; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .thread-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
 .thread-head h2 { margin: 0; font-size: 1.25rem; }
+.lightbox { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 2.5rem 3.5rem; background: rgb(0 0 0 / 88%); }
+.lightbox figure { margin: 0; max-width: 94vw; max-height: 90vh; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
+.lightbox img { max-width: 100%; max-height: 82vh; width: auto; height: auto; object-fit: contain; border-radius: 8px; background: #111; }
+.lightbox figcaption { color: #f0e8dc; font-size: .85rem; text-align: center; }
+.lightbox-nav { position: fixed; top: 50%; transform: translateY(-50%); z-index: 41; width: 2.8rem; height: 2.8rem; border-radius: 50%; border: 0; background: rgb(255 255 255 / 18%); color: #fff; font-size: 1.9rem; line-height: 1; }
+.lightbox-nav.prev { left: 1rem; }
+.lightbox-nav.next { right: 1rem; }
+.lightbox .thread-close { z-index: 41; }
 .profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem; overflow: auto; background: rgb(31 27 22 / 45%); }
 .profile-view-card { width: 100%; max-width: 44rem; max-height: calc(100vh - 2rem); overflow: auto; margin: 0; }
 .profile-actions { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; padding: .2rem 1.1rem 1.2rem; }
