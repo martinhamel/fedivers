@@ -1237,14 +1237,17 @@ async fn api_timeline(
             }
 
             let mut remote = Vec::new();
+            let mut complete = true;
             let collected = tokio::time::timeout(Duration::from_secs(20), async {
                 while let Some(result) = tasks.join_next().await {
                     match result {
                         Ok((_target, Ok(mut fetched))) => remote.append(&mut fetched),
                         Ok((target, Err(error))) => {
+                            complete = false;
                             tracing::warn!(%target, %error, "timeline : outbox distante illisible");
                         }
                         Err(error) => {
+                            complete = false;
                             tracing::warn!(%error, "timeline : tâche de récupération interrompue");
                         }
                     }
@@ -1252,17 +1255,22 @@ async fn api_timeline(
             })
             .await;
             if collected.is_err() {
+                complete = false;
                 tasks.abort_all();
                 tracing::warn!("timeline : délai de récupération dépassé");
             }
 
-            state.timelines.write().await.insert(
-                local_id.clone(),
-                CachedTimeline {
-                    at: Instant::now(),
-                    items: remote.clone(),
-                },
-            );
+            // Ne pas figer pendant 60 s une timeline incomplète : un compte
+            // dont l'outbox a échoué doit être retenté au prochain rafraîchissement.
+            if complete {
+                state.timelines.write().await.insert(
+                    local_id.clone(),
+                    CachedTimeline {
+                        at: Instant::now(),
+                        items: remote.clone(),
+                    },
+                );
+            }
             remote
         }
     };
