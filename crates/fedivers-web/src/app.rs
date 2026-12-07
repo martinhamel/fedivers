@@ -3291,7 +3291,8 @@ summary { cursor: pointer; }
   .profile-banner.placeholder { background-image: linear-gradient(120deg, #2a241e, #45372a); }
   .quote-card, .link-preview, .pair-code { background: #24201b; border-color: #3a332c; }
   .media-grid img { border-color: #3a332c; background: #0d0c0b; }
-  .reply-context, .quote-label, .thread-badge { color: #e2a36e; background: #332820; }
+  .reply-context { color: #e2a36e; }
+  .quote-label, .thread-badge { color: #e2a36e; background: #332820; }
   .profile-tabs, .search-result, .post-stats, .reaction-row, .address-line {
     border-color: #3a332c;
   }
