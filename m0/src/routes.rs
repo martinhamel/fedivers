@@ -1286,6 +1286,64 @@ struct ReactionsQuery {
     kind: String,
 }
 
+/// Mastodon n'expose pas les éléments de ses collections AP `likes`/`shares`
+/// (seulement `totalItems`). On utilise son API REST publique quand c'est un
+/// statut Mastodon.
+async fn mastodon_reactions(state: &AppState, object: &Value, kind: &str) -> Option<Vec<Value>> {
+    let url = object["url"].as_str().or_else(|| object["id"].as_str())?;
+    let parsed = url::Url::parse(url).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    let status_id = parsed.path_segments()?.next_back()?.to_string();
+    if status_id.is_empty() || !status_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let endpoint = if kind == "likes" {
+        "favourited_by"
+    } else {
+        "reblogged_by"
+    };
+    let api = url::Url::parse(&format!(
+        "{origin}/api/v1/statuses/{status_id}/{endpoint}?limit=80"
+    ))
+    .ok()?;
+    federation::check_url(state, &api).await.ok()?;
+    let response = state
+        .http
+        .get(api)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response.bytes().await.ok()?;
+    let accounts: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    let host = parsed.host_str().unwrap_or("");
+    Some(
+        accounts
+            .iter()
+            .filter_map(|account| {
+                let actor = account["url"].as_str()?.to_string();
+                let acct = account["acct"].as_str().unwrap_or("");
+                let handle = if acct.contains('@') {
+                    format!("@{acct}")
+                } else if host.is_empty() {
+                    format!("@{acct}")
+                } else {
+                    format!("@{acct}@{host}")
+                };
+                Some(json!({
+                    "actor": actor,
+                    "handle": handle,
+                    "name": account["display_name"].as_str(),
+                    "icon": account["avatar"].as_str(),
+                }))
+            })
+            .collect(),
+    )
+}
+
 /// Liste les comptes ayant aimé (`likes`) ou partagé (`shares`) un objet.
 async fn api_reactions(
     State(state): State<Arc<AppState>>,
@@ -1305,6 +1363,10 @@ async fn api_reactions(
     let object = federation::fetch_object(&state, &query.object)
         .await
         .map_err(|error| AppError::bad(format!("objet indisponible : {error}")))?;
+
+    if let Some(items) = mastodon_reactions(&state, &object, &query.kind).await {
+        return Ok(Json(json!({ "items": items })));
+    }
 
     let local_prefix = format!("{}/", state.config.base_url);
     let mut actors = Vec::new();

@@ -6,7 +6,7 @@ use rexie::{ObjectStore, Rexie, TransactionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
@@ -1311,6 +1311,184 @@ fn PostMeta(
     }
 }
 
+fn thread_branch(
+    object: Value,
+    children: &HashMap<String, Vec<Value>>,
+    focus: &str,
+    open_profile: Callback<String>,
+    open_thread: Callback<String>,
+    session: RwSignal<Option<Session>>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_lightbox_images: WriteSignal<Vec<(String, String)>>,
+    set_lightbox_index: WriteSignal<usize>,
+    depth: usize,
+) -> AnyView {
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if object.get("_missing").and_then(Value::as_bool) == Some(true) {
+        return view! {
+            <div class="thread-node root">
+                <article class="post thread-post missing">
+                    <p class="reply-context">"Message parent introuvable ou supprimé."</p>
+                </article>
+            </div>
+        }
+        .into_any();
+    }
+
+    let author = object
+        .get("attributedTo")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let handle = actor_handle(author);
+    let initial = handle
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let icon = object
+        .get("_actor")
+        .and_then(|actor| actor.get("icon"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let avatar = match icon {
+        Some(src) => view! {
+            <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+        }
+        .into_any(),
+        None => view! {
+            <span class="avatar avatar-fallback">{initial}</span>
+        }
+        .into_any(),
+    };
+    let quote = object.get("_quote").cloned();
+    let content_html = object
+        .get("content")
+        .and_then(Value::as_str)
+        .map(display_html)
+        .unwrap_or_default();
+    let published = object
+        .get("published")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let images = post_images(&object);
+    let reply_to = object.get("inReplyTo").and_then(Value::as_str);
+    let direct_replies = children
+        .get(&id)
+        .map(|items| items.len() as u64)
+        .filter(|count| *count > 0);
+    let class = if id == focus {
+        "post thread-post focus"
+    } else {
+        "post thread-post"
+    };
+    let element_id = if id == focus { "thread-focus" } else { "" };
+    let author_for_href = author.to_string();
+    let author_for_click = author_for_href.clone();
+    let profile_for_content = open_profile.clone();
+    let profile_for_author = open_profile.clone();
+    let child_views = children.get(&id).map(|kids| {
+        let views = kids
+            .iter()
+            .cloned()
+            .map(|child| {
+                thread_branch(
+                    child,
+                    children,
+                    focus,
+                    open_profile.clone(),
+                    open_thread.clone(),
+                    session,
+                    set_items,
+                    set_lightbox_images,
+                    set_lightbox_index,
+                    depth + 1,
+                )
+            })
+            .collect_view();
+        view! { <div class="thread-children">{views}</div> }.into_any()
+    });
+
+    view! {
+        <div class="thread-node" class:root=depth == 0>
+            <article id=element_id class=class>
+                <header class="post-head">
+                    <div class="post-author">
+                        {avatar}
+                        <a
+                            class="author"
+                            href=author_for_href
+                            on:click=move |ev| {
+                                ev.prevent_default();
+                                ev.stop_propagation();
+                                profile_for_author.run(author_for_click.clone());
+                            }
+                        >
+                            {format!("@{handle}")}
+                        </a>
+                    </div>
+                    <time>{relative_time(published)}</time>
+                </header>
+                {reply_to.map(|_| view! {
+                    <p class="reply-context">"↳ En réponse"</p>
+                })}
+                <div
+                    class="post-content"
+                    inner_html=content_html
+                    on:click=move |ev| {
+                        if let Some(href) = link_from_event(&ev) {
+                            ev.stop_propagation();
+                            if is_actor_link(&href) {
+                                ev.prevent_default();
+                                profile_for_content.run(href);
+                            }
+                        }
+                    }
+                ></div>
+                {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), set_lightbox_images, set_lightbox_index))}
+                {object.get("_preview").cloned().map(link_preview)}
+                {(!images.is_empty()).then(|| {
+                    let gallery = images.clone();
+                    view! {
+                    <div class="media-grid">
+                        {images.into_iter().enumerate().map(|(index, (image_url, alt))| {
+                            let href = image_url.clone();
+                            let gallery = gallery.clone();
+                            view! {
+                                <a
+                                    href=href
+                                    on:click=move |ev| {
+                                        ev.prevent_default();
+                                        ev.stop_propagation();
+                                        open_lightbox(gallery.clone(), index, set_lightbox_images, set_lightbox_index);
+                                    }
+                                >
+                                    <img src=image_url alt=alt loading="lazy" referrerpolicy="no-referrer" />
+                                </a>
+                            }
+                        }).collect_view()}
+                    </div>
+                    }
+                })}
+                <PostMeta
+                    object=object.clone()
+                    session=session
+                    set_items=set_items
+                    open_profile=open_profile.clone()
+                    open_thread=open_thread.clone()
+                    reply_count=direct_replies
+                />
+            </article>
+            {child_views}
+        </div>
+    }
+    .into_any()
+}
+
 fn thread_items_view(
     items: Vec<Value>,
     focus: &str,
@@ -1321,166 +1499,37 @@ fn thread_items_view(
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
     set_lightbox_index: WriteSignal<usize>,
 ) -> impl IntoView {
-    let by_id: HashMap<String, Value> = items
+    let ids: HashSet<String> = items
         .iter()
-        .filter_map(|item| {
-            item.get("id")
-                .and_then(Value::as_str)
-                .map(|id| (id.to_string(), item.clone()))
-        })
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
         .collect();
-    let mut reply_counts: HashMap<String, u64> = HashMap::new();
-    for item in &items {
-        if let Some(parent) = item.get("inReplyTo").and_then(Value::as_str) {
-            *reply_counts.entry(parent.to_string()).or_default() += 1;
+    let mut children: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut roots = Vec::new();
+    for item in items {
+        let parent = item.get("inReplyTo").and_then(Value::as_str);
+        match parent {
+            Some(parent) if ids.contains(parent) => {
+                children.entry(parent.to_string()).or_default().push(item);
+            }
+            _ => roots.push(item),
         }
     }
 
-    items
+    roots
         .into_iter()
-        .filter_map(|object| {
-            let id = object.get("id").and_then(Value::as_str)?.to_string();
-            if object.get("_missing").and_then(Value::as_bool) == Some(true) {
-                return Some(
-                    view! {
-                        <article class="post thread-post missing">
-                            <p class="reply-context">"Message parent introuvable ou supprimé."</p>
-                        </article>
-                    }
-                    .into_any(),
-                );
-            }
-            let author = object
-                .get("attributedTo")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let handle = actor_handle(author);
-            let initial = handle.chars().next().unwrap_or('?').to_uppercase().to_string();
-            let icon = object
-                .get("_actor")
-                .and_then(|actor| actor.get("icon"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let avatar = match icon {
-                Some(src) => view! {
-                    <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
-                }
-                .into_any(),
-                None => view! {
-                    <span class="avatar avatar-fallback">{initial}</span>
-                }
-                .into_any(),
-            };
-            let quote = object.get("_quote").cloned();
-            let direct_replies = reply_counts.get(&id).copied().filter(|count| *count > 0);
-            let content_html = object
-                .get("content")
-                .and_then(Value::as_str)
-                .map(display_html)
-                .unwrap_or_default();
-            let published = object.get("published").and_then(Value::as_str).unwrap_or("");
-            let images = post_images(&object);
-            let reply_to = object.get("inReplyTo").and_then(Value::as_str);
-
-            let mut depth = 0usize;
-            let mut parent = reply_to;
-            while let Some(parent_id) = parent {
-                if depth >= 5 {
-                    break;
-                }
-                match by_id.get(parent_id) {
-                    Some(parent_object) => {
-                        depth += 1;
-                        parent = parent_object.get("inReplyTo").and_then(Value::as_str);
-                    }
-                    None => break,
-                }
-            }
-
-            let class = match (id == focus, depth == 0) {
-                (true, true) => "post thread-post focus root",
-                (true, false) => "post thread-post focus",
-                (false, true) => "post thread-post root",
-                (false, false) => "post thread-post",
-            };
-            let element_id = if id == focus { "thread-focus" } else { "" };
-            let style = format!("margin-left: {}rem", depth.min(5));
-            let author_for_href = author.to_string();
-            let author_for_click = author_for_href.clone();
-            let profile_for_content = open_profile.clone();
-            let profile_for_author = open_profile.clone();
-
-            Some(view! {
-                <article id=element_id class=class style=style>
-                    <header class="post-head">
-                        <div class="post-author">
-                            {avatar}
-                            <a
-                                class="author"
-                                href=author_for_href
-                                on:click=move |ev| {
-                                    ev.prevent_default();
-                                    ev.stop_propagation();
-                                    profile_for_author.run(author_for_click.clone());
-                                }
-                            >
-                                {format!("@{handle}")}
-                            </a>
-                        </div>
-                        <time>{relative_time(published)}</time>
-                    </header>
-                    {reply_to.map(|_| view! {
-                        <p class="reply-context">"↳ En réponse"</p>
-                    })}
-                    <div
-                        class="post-content"
-                        inner_html=content_html
-                        on:click=move |ev| {
-                            if let Some(href) = link_from_event(&ev) {
-                                ev.stop_propagation();
-                                if is_actor_link(&href) {
-                                    ev.prevent_default();
-                                    profile_for_content.run(href);
-                                }
-                            }
-                        }
-                    ></div>
-                    {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), set_lightbox_images, set_lightbox_index))}
-                    {object.get("_preview").cloned().map(link_preview)}
-                    {(!images.is_empty()).then(|| {
-                        let gallery = images.clone();
-                        view! {
-                        <div class="media-grid">
-                            {images.into_iter().enumerate().map(|(index, (image_url, alt))| {
-                                let href = image_url.clone();
-                                let gallery = gallery.clone();
-                                view! {
-                                    <a
-                                        href=href
-                                        on:click=move |ev| {
-                                            ev.prevent_default();
-                                            ev.stop_propagation();
-                                            open_lightbox(gallery.clone(), index, set_lightbox_images, set_lightbox_index);
-                                        }
-                                    >
-                                        <img src=image_url alt=alt loading="lazy" referrerpolicy="no-referrer" />
-                                    </a>
-                                }
-                            }).collect_view()}
-                        </div>
-                        }
-                    })}
-                    <PostMeta
-                        object=object.clone()
-                        session=session
-                        set_items=set_items
-                        open_profile=open_profile.clone()
-                        open_thread=open_thread.clone()
-                        reply_count=direct_replies
-                    />
-                </article>
-            }
-            .into_any())
+        .map(|root| {
+            thread_branch(
+                root,
+                &children,
+                focus,
+                open_profile.clone(),
+                open_thread.clone(),
+                session,
+                set_items,
+                set_lightbox_images,
+                set_lightbox_index,
+                0,
+            )
         })
         .collect_view()
 }
@@ -3127,7 +3176,12 @@ summary { cursor: pointer; }
 .post-stats .stat-button { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
 .post-stats .stat-button:hover { color: #8a4b1f; text-decoration: underline; }
 .meta-overlay { position: fixed; inset: 0; z-index: 35; display: flex; align-items: center; justify-content: center; padding: 1rem; background: rgb(31 27 22 / 45%); }
-.meta-panel { width: 100%; max-width: 32rem; max-height: calc(100vh - 2rem); overflow: auto; padding: 1rem 1.1rem 1.4rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.meta-panel { width: 100%; max-width: 26rem; max-height: 55vh; overflow: auto; padding: .8rem .9rem 1rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.meta-panel .thread-head h2 { font-size: 1.05rem; }
+.meta-panel .reaction-row { padding: .35rem 0; }
+.meta-panel .reaction-row .avatar { width: 1.6rem; height: 1.6rem; }
+.meta-panel .reaction-row .name { font-size: .9rem; }
+.meta-panel .reaction-row .handle { font-size: .75rem; }
 .reaction-list { margin-top: .5rem; }
 .reaction-row { display: flex; align-items: center; gap: .65rem; width: 100%; padding: .55rem 0; border: 0; border-top: 1px solid #e4dbcf; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .reaction-row .who { display: flex; flex-direction: column; min-width: 0; }
@@ -3195,13 +3249,13 @@ summary { cursor: pointer; }
   padding: .7rem 1.15rem; border-radius: 999px; border: 1px solid #8a4b1f;
   background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
 }
-.thread-post { position: relative; }
-.thread-post:not(.root)::before {
-  content: ""; position: absolute; left: -.75rem; top: -1.1rem; bottom: -1.1rem;
-  width: 2px; background: var(--thread-line);
+.thread-node { position: relative; }
+.thread-children {
+  margin-left: .85rem; padding-left: .85rem;
+  border-left: 2px solid var(--thread-line);
 }
-.thread-post:not(.root)::after {
-  content: ""; position: absolute; left: -.75rem; top: 1.45rem;
+.thread-children .thread-node::before {
+  content: ""; position: absolute; left: -.85rem; top: 1.45rem;
   width: .7rem; height: 2px; background: var(--thread-line);
 }
 .thread-post.focus { border-color: #8a4b1f; box-shadow: 0 0 0 1px #8a4b1f inset; }
