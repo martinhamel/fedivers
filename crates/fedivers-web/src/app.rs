@@ -1015,6 +1015,7 @@ fn PostMeta(
     set_items: WriteSignal<Vec<Value>>,
     open_profile: Callback<String>,
     open_thread: Callback<String>,
+    open_reply: Callback<(String, String)>,
     reply_count: Option<u64>,
 ) -> impl IntoView {
     let object_id = object
@@ -1066,6 +1067,11 @@ fn PostMeta(
     let boost_object = object_id.clone();
     let boost_author = author.clone();
     let can_act = !object_id.is_empty() && !author.is_empty();
+    let reply_object = object_id.clone();
+    let reply_author = author.clone();
+    let on_reply = move |_| {
+        open_reply.run((reply_object.clone(), reply_author.clone()));
+    };
 
     let on_like = move |_| {
         let Some(stored) = session.get() else {
@@ -1222,6 +1228,19 @@ fn PostMeta(
             })}
             <span class="stat-spacer"></span>
             <button
+                class="post-action reply"
+                disabled=!can_act
+                title="Répondre"
+                aria-label="Répondre"
+                on:click=on_reply
+            >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 17 4 12l5-5"></path>
+                    <path d="M4 12h10a6 6 0 0 1 6 6v1"></path>
+                </svg>
+            </button>
+            <button
                 class="post-action like"
                 class:active=move || liked.get()
                 disabled=!can_act
@@ -1311,12 +1330,34 @@ fn PostMeta(
     }
 }
 
+fn popularity(object: &Value, loaded_replies: &HashMap<String, u64>) -> u64 {
+    let likes = object
+        .pointer("/likes/totalItems")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let shares = object
+        .pointer("/shares/totalItems")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let declared_replies = object
+        .pointer("/replies/totalItems")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let replies = object
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| loaded_replies.get(id).copied())
+        .unwrap_or(0);
+    likes + shares + replies.max(declared_replies)
+}
+
 fn thread_branch(
     object: Value,
     children: &HashMap<String, Vec<Value>>,
     focus: &str,
     open_profile: Callback<String>,
     open_thread: Callback<String>,
+    open_reply: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
@@ -1403,6 +1444,7 @@ fn thread_branch(
                     focus,
                     open_profile.clone(),
                     open_thread.clone(),
+                    open_reply.clone(),
                     session,
                     set_items,
                     set_lightbox_images,
@@ -1415,7 +1457,7 @@ fn thread_branch(
     });
 
     view! {
-        <div class="thread-node" class:root=depth == 0>
+        <div class="thread-node" class:root=depth == 0 class:has-children=has_children>
             <article id=element_id class=class>
                 <header class="post-head">
                     <div class="post-author">
@@ -1481,10 +1523,10 @@ fn thread_branch(
                     set_items=set_items
                     open_profile=open_profile.clone()
                     open_thread=open_thread.clone()
+                    open_reply=open_reply.clone()
                     reply_count=direct_replies
                 />
             </article>
-            {has_children.then(|| view! { <div class="thread-fork"></div> })}
             {child_views}
         </div>
     }
@@ -1496,6 +1538,7 @@ fn thread_items_view(
     focus: &str,
     open_profile: Callback<String>,
     open_thread: Callback<String>,
+    open_reply: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
@@ -1517,6 +1560,25 @@ fn thread_items_view(
         }
     }
 
+    // Réponses triées par popularité : mentions J'aime + partages +
+    // réponses directes. À score égal, la plus ancienne passe d'abord pour
+    // garder un fil stable entre deux chargements.
+    let loaded_replies: HashMap<String, u64> = children
+        .iter()
+        .map(|(id, items)| (id.clone(), items.len() as u64))
+        .collect();
+    for items in children.values_mut() {
+        items.sort_by(|a, b| {
+            popularity(b, &loaded_replies)
+                .cmp(&popularity(a, &loaded_replies))
+                .then_with(|| {
+                    let published_a = a.get("published").and_then(Value::as_str).unwrap_or("");
+                    let published_b = b.get("published").and_then(Value::as_str).unwrap_or("");
+                    published_a.cmp(published_b)
+                })
+        });
+    }
+
     roots
         .into_iter()
         .map(|root| {
@@ -1526,6 +1588,7 @@ fn thread_items_view(
                 focus,
                 open_profile.clone(),
                 open_thread.clone(),
+                open_reply.clone(),
                 session,
                 set_items,
                 set_lightbox_images,
@@ -1576,6 +1639,9 @@ fn App() -> impl IntoView {
     let (relay, set_relay) = signal(default_relay());
     let (username, set_username) = signal(String::new());
     let (content, set_content) = signal(String::new());
+    let (reply_to, set_reply_to) = signal(None::<String>);
+    let (reply_actor, set_reply_actor) = signal(None::<String>);
+    let (reply_handle, set_reply_handle) = signal(None::<String>);
     let (status, set_status) = signal(String::new());
     let (items, set_items) = signal(Vec::<Value>::new());
     let (thread_open, set_thread_open) = signal(false);
@@ -1621,6 +1687,25 @@ fn App() -> impl IntoView {
             set_thread_status,
             set_thread_pushed,
         );
+    });
+
+    let open_reply_cb = Callback::new(move |(id, actor): (String, String)| {
+        let handle = actor_address(&actor);
+        let existing = content.get();
+        let text = if existing.trim().is_empty() {
+            format!("{handle} ")
+        } else if existing.contains(&handle) {
+            existing
+        } else {
+            format!("{handle} {existing}")
+        };
+        set_content.set(text);
+        set_reply_to.set(Some(id));
+        set_reply_actor.set(Some(actor));
+        set_reply_handle.set(Some(handle));
+        set_composer_open.set(true);
+        set_search_open.set(false);
+        scroll_to_top();
     });
 
     // Après chargement du fil, amène le message cliqué dans la vue.
@@ -2115,17 +2200,28 @@ fn App() -> impl IntoView {
         if text.is_empty() {
             return;
         }
+        let parent = reply_to.get();
+        let parent_actor = reply_actor.get();
         set_status.set("Publication…".to_string());
         spawn_local(async move {
             match Client::from_stored(&stored.relay, &stored.actor, &stored.key) {
-                Ok(client) => match client.post(&text).await {
-                    Ok(_) => {
-                        set_content.set(String::new());
-                        set_composer_open.set(false);
-                        refresh(Some(stored), set_items, set_status);
+                Ok(client) => {
+                    let result = match (parent, parent_actor) {
+                        (Some(parent), Some(actor)) => client.reply(&text, &parent, &actor).await,
+                        _ => client.post(&text).await,
+                    };
+                    match result {
+                        Ok(_) => {
+                            set_content.set(String::new());
+                            set_reply_to.set(None);
+                            set_reply_actor.set(None);
+                            set_reply_handle.set(None);
+                            set_composer_open.set(false);
+                            refresh(Some(stored), set_items, set_status);
+                        }
+                        Err(error) => set_status.set(format!("Erreur : {error}")),
                     }
-                    Err(error) => set_status.set(format!("Erreur : {error}")),
-                },
+                }
                 Err(error) => set_status.set(format!("Erreur : {error}")),
             }
         });
@@ -2305,6 +2401,16 @@ fn App() -> impl IntoView {
 
             {move || composer_open.get().then(|| view! {
             <section class="card sheet" id="composer-sheet">
+                {move || reply_handle.get().map(|handle| view! {
+                    <div class="reply-target">
+                        <span>"En réponse à " <strong>{handle}</strong></span>
+                        <button on:click=move |_| {
+                            set_reply_to.set(None);
+                            set_reply_actor.set(None);
+                            set_reply_handle.set(None);
+                        }>"Annuler la réponse"</button>
+                    </div>
+                })}
                 <label>"Nouveau message (Markdown)" <textarea
                     rows="3"
                     placeholder="Quoi de neuf ? **gras**, *italique*, [lien](https://…)"
@@ -2312,7 +2418,12 @@ fn App() -> impl IntoView {
                     on:input=move |ev| set_content.set(event_target_value(&ev))
                 ></textarea></label>
                 <button class="primary" on:click=on_post>"Publier"</button>
-                <button on:click=move |_| set_composer_open.set(false)>"Annuler"</button>
+                <button on:click=move |_| {
+                    set_composer_open.set(false);
+                    set_reply_to.set(None);
+                    set_reply_actor.set(None);
+                    set_reply_handle.set(None);
+                }>"Annuler"</button>
                 <p class="status">{move || status.get()}</p>
             </section>
             })}
@@ -2480,6 +2591,7 @@ fn App() -> impl IntoView {
                                             set_items=set_items
                                             open_profile=open_profile_cb
                                             open_thread=open_thread_cb
+                                            open_reply=open_reply_cb
                                             reply_count=None
                                         />
                                     })}
@@ -2613,6 +2725,7 @@ fn App() -> impl IntoView {
                                     set_items=set_items
                                     open_profile=open_profile_cb
                                     open_thread=open_thread_cb
+                                    open_reply=open_reply_cb
                                     reply_count=None
                                 />
                             </article>
@@ -2685,7 +2798,7 @@ fn App() -> impl IntoView {
                                 <h2>"Discussion"</h2>
                             </header>
                             <p class="status">{move || thread_status.get()}</p>
-                            {thread_items_view(items, &focus, open_profile_cb, open_thread_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
+                            {thread_items_view(items, &focus, open_profile_cb, open_thread_cb, open_reply_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
                         </section>
                         <button
                             class="thread-close"
@@ -2794,6 +2907,7 @@ fn App() -> impl IntoView {
                                             "",
                                             open_profile_cb,
                                             open_thread_cb,
+                                            open_reply_cb,
                                             session,
                                             set_items,
                                             set_lightbox_images,
@@ -3077,7 +3191,7 @@ fn App() -> impl IntoView {
 }
 
 const CSS: &str = r#"
-:root { color-scheme: light dark; --thread-line: #d8c7b4; }
+:root { color-scheme: light dark; --thread-line: #c2ad95; }
 * { box-sizing: border-box; }
 body {
   margin: 0; min-height: 100vh; background: #f6f3ee; color: #1f1b16;
@@ -3101,6 +3215,8 @@ body {
 .bottom-nav svg { width: 1.25rem; height: 1.25rem; }
 .nav-avatar { width: 1.45rem; height: 1.45rem; font-size: .65rem; }
 .nav-name { max-width: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .7rem; }
+.reply-target { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; padding: .45rem .6rem; margin-bottom: .6rem; border-radius: 8px; background: #f3e7da; color: #8a4b1f; font-size: .82rem; }
+.reply-target button { padding: .2rem .45rem; font-size: .75rem; }
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-height: 65vh; overflow: auto; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 .profile-card { background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px; overflow: hidden; margin-bottom: 1rem; box-shadow: 0 10px 30px rgb(60 40 20 / 5%); }
 .profile-banner { height: 9rem; background-size: cover; background-position: center; background-color: #d8c7b4; }
@@ -3251,29 +3367,19 @@ summary { cursor: pointer; }
   padding: .7rem 1.15rem; border-radius: 999px; border: 1px solid #8a4b1f;
   background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
 }
-.thread-node { position: relative; }
-.thread-fork { height: .9rem; margin-left: .85rem; border-left: 2px solid var(--thread-line); }
-.thread-children {
-  position: relative;
-  margin-left: .85rem; padding-left: .85rem;
-}
-.thread-children > .thread-node:not(:last-child)::before {
-  content: ""; position: absolute; left: -.85rem; top: 1.45rem; bottom: -.9rem;
+.thread-node { position: relative; padding-left: 1.1rem; }
+.thread-node.has-children::before {
+  content: ""; position: absolute; left: .35rem; top: 1.45rem; bottom: .2rem;
   width: 2px; background: var(--thread-line);
 }
-.thread-children > .thread-node:last-child::before {
-  content: ""; position: absolute; left: -.85rem; top: -.9rem; height: 2.35rem;
-  width: 2px; background: var(--thread-line);
+.thread-node.has-children > .post::before {
+  content: ""; position: absolute; left: -.75rem; top: 1.45rem;
+  width: .75rem; height: 2px; background: var(--thread-line);
 }
-.thread-children > .thread-node:first-child::before {
-  top: -.9rem; bottom: -.9rem; height: auto;
-}
-.thread-children > .thread-node:first-child:last-child::before {
-  top: -.9rem; bottom: auto; height: 2.35rem;
-}
-.thread-children .thread-node::after {
-  content: ""; position: absolute; left: -.85rem; top: 1.45rem;
-  width: .7rem; height: 2px; background: var(--thread-line);
+.thread-children { margin-left: .9rem; }
+.thread-children > .thread-node::after {
+  content: ""; position: absolute; left: -1.65rem; top: 1.45rem;
+  width: 1.65rem; height: 2px; background: var(--thread-line);
 }
 .thread-post.focus { border-color: #8a4b1f; box-shadow: 0 0 0 1px #8a4b1f inset; }
 .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); align-items: start; gap: .45rem; margin-top: .65rem; }
@@ -3283,7 +3389,7 @@ summary { cursor: pointer; }
 .post time { color: #8b7b69; font-size: .78rem; white-space: nowrap; }
 
 @media (prefers-color-scheme: dark) {
-  :root { --thread-line: #4a4036; }
+  :root { --thread-line: #7a5f47; }
   body { background: #12100e; color: #f0e9df; }
   .card, .post, .profile-card, .profile-view-card, .sheet, .meta-panel, .thread-panel {
     background: #1c1916; border-color: #3a332c;

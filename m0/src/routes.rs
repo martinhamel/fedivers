@@ -1076,6 +1076,47 @@ async fn enrich_preview(state: &AppState, object: &mut Value) {
     }
 }
 
+/// Compte les `Like`, `Announce` et réponses connus du relais pour un objet.
+async fn engagement_totals(state: &Arc<AppState>, object_id: &str) -> (u64, u64, u64) {
+    let mut likes = 0;
+    let mut shares = 0;
+    let mut replies = 0;
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        for record in actor.outbox.iter().chain(actor.inbox.iter()) {
+            let activity = &record.activity;
+            let target = activity["object"]
+                .as_str()
+                .or_else(|| activity["object"]["id"].as_str());
+            if target == Some(object_id) {
+                match activity["type"].as_str() {
+                    Some("Like") => likes += 1,
+                    Some("Announce") => shares += 1,
+                    _ => {}
+                }
+            }
+            if activity["object"]["inReplyTo"].as_str() == Some(object_id) {
+                replies += 1;
+            }
+        }
+    }
+    (likes, shares, replies)
+}
+
+/// Conserve le total distant s'il est plus complet que le décompte local.
+fn merge_total(object: &mut Value, field: &str, count: u64) {
+    if count == 0 {
+        return;
+    }
+    let current = object
+        .pointer(&format!("/{field}/totalItems"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if count > current {
+        object[field] = json!({ "totalItems": count });
+    }
+}
+
 async fn enrich_object(
     state: &Arc<AppState>,
     object: &mut Value,
@@ -1085,6 +1126,16 @@ async fn enrich_object(
         if let Some(meta) = actor_metadata(state, &author, actors).await {
             object["_actor"] = meta;
         }
+    }
+
+    // Les objets locaux ne portent pas de collections `likes`/`shares` : on
+    // recompte les activités reçues et envoyées pour que l'affichage et le
+    // tri par popularité disposent des mêmes totaux que sur Mastodon.
+    if let Some(object_id) = object["id"].as_str().map(str::to_string) {
+        let (likes, shares, replies) = engagement_totals(state, &object_id).await;
+        merge_total(object, "likes", likes);
+        merge_total(object, "shares", shares);
+        merge_total(object, "replies", replies);
     }
 
     let quote = object["quote"]

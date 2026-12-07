@@ -68,6 +68,7 @@ impl Actor {
         json!({
             "@context": [
                 "https://www.w3.org/ns/activitystreams",
+                "https://w3id.org/security/v1",
                 "https://www.w3.org/ns/cid/v1"
             ],
             "id": self.id,

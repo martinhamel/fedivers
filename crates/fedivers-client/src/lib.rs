@@ -114,11 +114,34 @@ impl Client {
     }
 
     pub async fn post(&self, content: &str) -> Result<Value> {
+        self.post_note(content, None, None).await
+    }
+
+    pub async fn reply(&self, content: &str, parent: &str, parent_actor: &str) -> Result<Value> {
+        self.post_note(content, Some(parent), Some(parent_actor))
+            .await
+    }
+
+    async fn post_note(
+        &self,
+        content: &str,
+        parent: Option<&str>,
+        parent_actor: Option<&str>,
+    ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
         let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mention = parent_actor.map(actor_address);
+        let body = match &mention {
+            Some(handle) if !content.contains(handle.as_str()) => format!("{handle} {content}"),
+            _ => content.to_string(),
+        };
+        let html = fedivers_core::markdown::to_html(&body);
 
-        let html = fedivers_core::markdown::to_html(content);
+        let mut cc = vec![format!("{}/followers", self.actor)];
+        if let Some(parent_actor) = parent_actor {
+            cc.push(parent_actor.to_string());
+        }
         let mut note = json!({
             "@context": [
                 "https://www.w3.org/ns/activitystreams",
@@ -130,8 +153,16 @@ impl Client {
             "content": html,
             "published": &published,
             "to": [PUBLIC],
-            "cc": [format!("{}/followers", self.actor)],
+            "cc": cc,
         });
+        if let (Some(parent), Some(parent_actor), Some(mention)) = (parent, parent_actor, mention) {
+            note["inReplyTo"] = json!(parent);
+            note["tag"] = json!([{
+                "type": "Mention",
+                "href": parent_actor,
+                "name": mention,
+            }]);
+        }
         proof::sign_document(&mut note, &self.identity, &identity)?;
 
         let mut create = json!({
@@ -530,6 +561,20 @@ impl Client {
             .get(index + 1)
             .map(|value| value.to_string())
             .ok_or_else(|| anyhow!("nom d'utilisateur absent de l'acteur"))
+    }
+}
+
+fn actor_address(actor: &str) -> String {
+    let Ok(url) = Url::parse(actor) else {
+        return actor.to_string();
+    };
+    let user = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or(actor);
+    match url.host_str() {
+        Some(host) => format!("@{user}@{host}"),
+        None => format!("@{user}"),
     }
 }
 
