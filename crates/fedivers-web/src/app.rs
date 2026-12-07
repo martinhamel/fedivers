@@ -1397,10 +1397,11 @@ fn thread_items_view(
                 }
             }
 
-            let class = if id == focus {
-                "post thread-post focus"
-            } else {
-                "post thread-post"
+            let class = match (id == focus, depth == 0) {
+                (true, true) => "post thread-post focus root",
+                (true, false) => "post thread-post focus",
+                (false, true) => "post thread-post root",
+                (false, false) => "post thread-post",
             };
             let element_id = if id == focus { "thread-focus" } else { "" };
             let style = format!("margin-left: {}rem", depth.min(5));
@@ -3025,7 +3026,7 @@ fn App() -> impl IntoView {
 }
 
 const CSS: &str = r#"
-:root { color-scheme: light dark; }
+:root { color-scheme: light dark; --thread-line: #d8c7b4; }
 * { box-sizing: border-box; }
 body {
   margin: 0; min-height: 100vh; background: #f6f3ee; color: #1f1b16;
@@ -3194,7 +3195,15 @@ summary { cursor: pointer; }
   padding: .7rem 1.15rem; border-radius: 999px; border: 1px solid #8a4b1f;
   background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
 }
-.thread-post { margin-left: 0; }
+.thread-post { position: relative; }
+.thread-post:not(.root)::before {
+  content: ""; position: absolute; left: -.75rem; top: -1.1rem; bottom: -1.1rem;
+  width: 2px; background: var(--thread-line);
+}
+.thread-post:not(.root)::after {
+  content: ""; position: absolute; left: -.75rem; top: 1.45rem;
+  width: .7rem; height: 2px; background: var(--thread-line);
+}
 .thread-post.focus { border-color: #8a4b1f; box-shadow: 0 0 0 1px #8a4b1f inset; }
 .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); align-items: start; gap: .45rem; margin-top: .65rem; }
 .media-grid a { display: block; }
@@ -3203,6 +3212,7 @@ summary { cursor: pointer; }
 .post time { color: #8b7b69; font-size: .78rem; white-space: nowrap; }
 
 @media (prefers-color-scheme: dark) {
+  :root { --thread-line: #4a4036; }
   body { background: #12100e; color: #f0e9df; }
   .card, .post, .profile-card, .profile-view-card, .sheet, .meta-panel, .thread-panel {
     background: #1c1916; border-color: #3a332c;
