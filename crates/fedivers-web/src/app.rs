@@ -333,6 +333,34 @@ fn safe_html(html: &str) -> String {
     ammonia::clean(html)
 }
 
+fn relative_time(iso: &str) -> String {
+    if iso.is_empty() {
+        return String::new();
+    }
+    let date = js_sys::Date::new(&JsValue::from_str(iso));
+    let timestamp = date.get_time();
+    if timestamp.is_nan() {
+        return iso.to_string();
+    }
+    let seconds = ((js_sys::Date::now() - timestamp) / 1000.0).max(0.0);
+    if seconds < 60.0 {
+        "à l’instant".to_string()
+    } else if seconds < 3600.0 {
+        format!("il y a {} min", (seconds / 60.0) as u64)
+    } else if seconds < 86_400.0 {
+        format!("il y a {} h", (seconds / 3600.0) as u64)
+    } else if seconds < 604_800.0 {
+        format!("il y a {} j", (seconds / 86_400.0) as u64)
+    } else {
+        format!(
+            "{:02}/{:02}/{}",
+            date.get_date(),
+            date.get_month() + 1,
+            date.get_full_year()
+        )
+    }
+}
+
 fn shorten_url(raw: &str) -> String {
     let Ok(url) = url::Url::parse(raw) else {
         return raw.to_string();
@@ -987,6 +1015,7 @@ fn PostMeta(
     set_items: WriteSignal<Vec<Value>>,
     open_profile: Callback<String>,
     open_thread: Callback<String>,
+    reply_count: Option<u64>,
 ) -> impl IntoView {
     let object_id = object
         .get("id")
@@ -998,10 +1027,12 @@ fn PostMeta(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let replies = object
-        .pointer("/replies/totalItems")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let replies = reply_count.unwrap_or_else(|| {
+        object
+            .pointer("/replies/totalItems")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    });
     let shares = object
         .pointer("/shares/totalItems")
         .and_then(Value::as_u64)
@@ -1171,7 +1202,7 @@ fn PostMeta(
                 }
             })}
             {edited.map(|updated| {
-                let text = format!("Modifié le {updated}");
+                let text = format!("Modifié {}", relative_time(&updated));
                 view! {
                     <button
                         class="stat-button"
@@ -1298,6 +1329,12 @@ fn thread_items_view(
                 .map(|id| (id.to_string(), item.clone()))
         })
         .collect();
+    let mut reply_counts: HashMap<String, u64> = HashMap::new();
+    for item in &items {
+        if let Some(parent) = item.get("inReplyTo").and_then(Value::as_str) {
+            *reply_counts.entry(parent.to_string()).or_default() += 1;
+        }
+    }
 
     items
         .into_iter()
@@ -1335,6 +1372,7 @@ fn thread_items_view(
                 .into_any(),
             };
             let quote = object.get("_quote").cloned();
+            let direct_replies = reply_counts.get(&id).copied().filter(|count| *count > 0);
             let content_html = object
                 .get("content")
                 .and_then(Value::as_str)
@@ -1364,6 +1402,7 @@ fn thread_items_view(
             } else {
                 "post thread-post"
             };
+            let element_id = if id == focus { "thread-focus" } else { "" };
             let style = format!("margin-left: {}rem", depth.min(5));
             let author_for_href = author.to_string();
             let author_for_click = author_for_href.clone();
@@ -1371,7 +1410,7 @@ fn thread_items_view(
             let profile_for_author = open_profile.clone();
 
             Some(view! {
-                <article class=class style=style>
+                <article id=element_id class=class style=style>
                     <header class="post-head">
                         <div class="post-author">
                             {avatar}
@@ -1387,7 +1426,7 @@ fn thread_items_view(
                                 {format!("@{handle}")}
                             </a>
                         </div>
-                        <time>{published.to_string()}</time>
+                        <time>{relative_time(published)}</time>
                     </header>
                     {reply_to.map(|_| view! {
                         <p class="reply-context">"↳ En réponse"</p>
@@ -1436,6 +1475,7 @@ fn thread_items_view(
                         set_items=set_items
                         open_profile=open_profile.clone()
                         open_thread=open_thread.clone()
+                        reply_count=direct_replies
                     />
                 </article>
             }
@@ -1529,6 +1569,17 @@ fn App() -> impl IntoView {
             set_thread_status,
             set_thread_pushed,
         );
+    });
+
+    // Après chargement du fil, amène le message cliqué dans la vue.
+    Effect::new(move |_| {
+        if thread_open.get() && !thread_items.get().is_empty() {
+            if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+                if let Some(element) = document.get_element_by_id("thread-focus") {
+                    element.scroll_into_view();
+                }
+            }
+        }
     });
 
     Effect::new(move |_| {
@@ -2367,7 +2418,7 @@ fn App() -> impl IntoView {
                                         {booster_avatar}
                                         <strong>{format!("@{booster_handle}")}</strong>
                                         <span>" a partagé"</span>
-                                        <time>{published.to_string()}</time>
+                                        <time>{relative_time(published)}</time>
                                     </p>
                                     {boosted_view}
                                     {boosted_meta.map(|object| view! {
@@ -2377,6 +2428,7 @@ fn App() -> impl IntoView {
                                             set_items=set_items
                                             open_profile=open_profile_cb
                                             open_thread=open_thread_cb
+                                            reply_count=None
                                         />
                                     })}
                                 </article>
@@ -2459,7 +2511,7 @@ fn App() -> impl IntoView {
                                         {reply_to.clone().map(|_| view! {
                                             <span class="thread-badge">"fil"</span>
                                         })}
-                                        <time>{published.to_string()}</time>
+                                        <time>{relative_time(published)}</time>
                                     </div>
                                 </header>
                                 {reply_to.map(|_| view! {
@@ -2509,6 +2561,7 @@ fn App() -> impl IntoView {
                                     set_items=set_items
                                     open_profile=open_profile_cb
                                     open_thread=open_thread_cb
+                                    reply_count=None
                                 />
                             </article>
                         }
