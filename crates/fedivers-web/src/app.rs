@@ -3398,6 +3398,8 @@ summary { cursor: pointer; }
 .thread-body { grid-column: 2; min-width: 0; }
 .thread-post .post-head { margin-bottom: .2rem; }
 .thread-node { position: relative; }
+/* Rail sur ::before et connecteur sur ::after : deux pseudo-éléments
+   distincts, sinon le connecteur écrase le rail des nœuds imbriqués. */
 .thread-node.has-children::before {
   content: ""; position: absolute; left: 1rem; top: 2.95rem; bottom: .55rem;
   width: 2px; background: var(--thread-line);
@@ -3413,7 +3415,7 @@ summary { cursor: pointer; }
 .thread-collapse:hover { border-color: #8a4b1f; }
 .thread-children { margin-left: 2.4rem; }
 .thread-children.collapsed { display: none; }
-.thread-children > .thread-node::before {
+.thread-children > .thread-node::after {
   content: ""; position: absolute; left: -1.4rem; top: 1.15rem;
   width: 1.4rem; height: 2px; background: var(--thread-line);
 }
