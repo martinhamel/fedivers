@@ -406,17 +406,45 @@ pub(crate) struct SearchQuery {
 }
 
 pub(crate) fn actor_address(actor_id: &str) -> String {
-    let Ok(url) = url::Url::parse(actor_id) else {
-        return actor_id.to_string();
-    };
-    let user = url
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .unwrap_or(actor_id);
-    match url.host_str() {
-        Some(host) => format!("@{user}@{host}"),
-        None => format!("@{user}"),
-    }
+    handle_from_actor_id(actor_id, None)
+}
+
+fn account_json(
+    actor_id: &str,
+    name: Option<&str>,
+    handle: String,
+    icon: Option<&str>,
+    local: bool,
+    following: bool,
+) -> Value {
+    json!({
+        "actor": actor_id,
+        "name": name.map(str::trim).filter(|name| !name.is_empty()).unwrap_or(&handle),
+        "handle": handle,
+        "icon": icon,
+        "local": local,
+        "following": following,
+    })
+}
+
+async fn remote_account_item(
+    state: &Arc<AppState>,
+    actor_id: &str,
+    following: &std::collections::BTreeSet<String>,
+    cache: &mut HashMap<String, Value>,
+) -> Value {
+    let handle = handle_from_actor_id(actor_id, None);
+    let meta = actor_metadata(state, actor_id, cache).await;
+    let name = meta.as_ref().and_then(|meta| meta["name"].as_str());
+    let icon = meta.as_ref().and_then(|meta| meta["icon"].as_str());
+    account_json(
+        actor_id,
+        name,
+        handle,
+        icon,
+        false,
+        following.contains(actor_id),
+    )
 }
 
 /// Recherche un compte : handle/URL exact, ou nom d'utilisateur local.
@@ -430,7 +458,13 @@ pub(crate) async fn api_search(
         .session_actor(token)
         .await
         .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
-    let following = local.lock().await.following.clone();
+    let (following, follower_ids) = {
+        let actor = local.lock().await;
+        (
+            actor.following.clone(),
+            actor.followers.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
 
     let q = query.q.trim();
     if q.is_empty() || q.chars().count() > 200 {
@@ -446,14 +480,14 @@ pub(crate) async fn api_search(
     if looks_like_actor {
         if let Ok(remote) = federation::resolve_actor(&state, q).await {
             if seen.insert(remote.id.clone()) {
-                items.push(json!({
-                    "actor": remote.id,
-                    "name": remote.name,
-                    "handle": actor_address(&remote.id),
-                    "icon": remote.icon,
-                    "local": false,
-                    "following": following.contains(&remote.id),
-                }));
+                items.push(account_json(
+                    &remote.id,
+                    remote.name.as_deref(),
+                    actor_address(&remote.id),
+                    remote.icon.as_deref(),
+                    false,
+                    following.contains(&remote.id),
+                ));
             }
         }
     }
@@ -461,23 +495,161 @@ pub(crate) async fn api_search(
     let needle = q.trim_start_matches('@').to_lowercase().replace(' ', "_");
     for actor in state.all_actors().await {
         let actor = actor.lock().await;
-        if !actor.username.to_lowercase().contains(&needle) {
+        let matches_username = actor.username.to_lowercase().contains(&needle);
+        let matches_name = actor
+            .display_name
+            .as_deref()
+            .map(|name| name.to_lowercase().contains(&needle.trim_start_matches('@')))
+            .unwrap_or(false);
+        if !matches_username && !matches_name {
             continue;
         }
         if !seen.insert(actor.id.clone()) {
             continue;
         }
-        items.push(json!({
-            "actor": actor.id,
-            "name": actor.display_name.clone().unwrap_or_else(|| actor.username.clone()),
-            "handle": actor_address(&actor.id),
-            "icon": actor.avatar_url.clone(),
-            "local": true,
-            "following": following.contains(&actor.id),
-        }));
+        items.push(account_json(
+            &actor.id,
+            actor.display_name.as_deref().or(Some(actor.username.as_str())),
+            actor_address(&actor.id),
+            actor.avatar_url.as_deref(),
+            true,
+            following.contains(&actor.id),
+        ));
     }
 
     let needle_text = q.trim().trim_start_matches('@').to_lowercase();
+    let base_needle = needle_text.trim_start_matches('#').to_string();
+    let indexed_messages = if q.starts_with('#') {
+        state.db.search_tagged_posts(&base_needle, 200)
+    } else {
+        state.db.search_messages(q, 200)
+    }
+    .unwrap_or_default();
+
+    // Comptes distants déjà connus : abonnements, abonnés, cache et profils
+    // persistés (mentions, auteurs de messages, enrichissements).
+    let mut remote_meta_cache: HashMap<String, Value> = HashMap::new();
+    let mut remote_candidates: Vec<String> = following.iter().cloned().collect();
+    remote_candidates.extend(follower_ids);
+    for actor_id in remote_candidates {
+        let handle = handle_from_actor_id(&actor_id, None);
+        if !actor_id.to_lowercase().contains(&needle)
+            && !handle.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        if !seen.insert(actor_id.clone()) {
+            continue;
+        }
+        items.push(remote_account_item(&state, &actor_id, &following, &mut remote_meta_cache).await);
+    }
+
+    let cached_remotes: Vec<_> = state
+        .remotes
+        .read()
+        .await
+        .values()
+        .map(|cached| cached.actor.clone())
+        .collect();
+    for remote in cached_remotes {
+        let handle = handle_from_actor_id(&remote.id, remote.username.as_deref());
+        let matches = remote.id.to_lowercase().contains(&needle)
+            || handle.to_lowercase().contains(&needle)
+            || remote
+                .name
+                .as_deref()
+                .map(|name| name.to_lowercase().contains(&needle_text))
+                .unwrap_or(false);
+        if !matches || !seen.insert(remote.id.clone()) {
+            continue;
+        }
+        items.push(account_json(
+            &remote.id,
+            remote.name.as_deref(),
+            handle,
+            remote.icon.as_deref(),
+            false,
+            following.contains(&remote.id),
+        ));
+    }
+
+    for known in state
+        .db
+        .search_known_actors(&needle_text, 50)
+        .unwrap_or_default()
+    {
+        if !seen.insert(known.actor_id.clone()) {
+            continue;
+        }
+        let handle = known
+            .handle
+            .unwrap_or_else(|| handle_from_actor_id(&known.actor_id, None));
+        items.push(account_json(
+            &known.actor_id,
+            known.name.as_deref(),
+            handle,
+            known.icon.as_deref(),
+            false,
+            following.contains(&known.actor_id),
+        ));
+    }
+
+    for message in &indexed_messages {
+        let handle = handle_from_actor_id(&message.actor, None);
+        let matches_author = message.actor.to_lowercase().contains(&needle)
+            || handle.to_lowercase().contains(&needle)
+            || message
+                .name
+                .as_deref()
+                .map(|name| name.to_lowercase().contains(&needle_text))
+                .unwrap_or(false);
+        if matches_author && seen.insert(message.actor.clone()) {
+            items.push(account_json(
+                &message.actor,
+                message.name.as_deref(),
+                handle,
+                message.icon.as_deref(),
+                false,
+                following.contains(&message.actor),
+            ));
+        }
+        let content = message.object["content"]
+            .as_str()
+            .unwrap_or(&message.content);
+        for href in content_hrefs(content) {
+            if !is_actor_profile_url(&href) {
+                continue;
+            }
+            let href_handle = handle_from_actor_id(&href, None);
+            if !href.to_lowercase().contains(&needle)
+                && !href_handle.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            if let Ok(remote) = federation::resolve_actor(&state, &href).await {
+                if !seen.insert(remote.id.clone()) {
+                    continue;
+                }
+                let handle = handle_from_actor_id(&remote.id, remote.username.as_deref());
+                items.push(account_json(
+                    &remote.id,
+                    remote.name.as_deref(),
+                    handle,
+                    remote.icon.as_deref(),
+                    false,
+                    following.contains(&remote.id),
+                ));
+            } else {
+                if !seen.insert(href.clone()) {
+                    continue;
+                }
+                items.push(
+                    remote_account_item(&state, &href, &following, &mut remote_meta_cache).await,
+                );
+            }
+        }
+    }
+
     let mut statuses_matches: Vec<Value> = Vec::new();
     let mut seen_status_ids: HashSet<String> = HashSet::new();
     let mut hashtags: HashMap<String, u64> = HashMap::new();
@@ -527,14 +699,8 @@ pub(crate) async fn api_search(
     }
     // Recherche dans l'index global des messages (fil cache, activités et
     // objets distants), pour couvrir tout l'historique connu du serveur.
-    let base_needle = needle_text.trim_start_matches('#').to_string();
-    let indexed_matches = if q.starts_with('#') {
-        state.db.search_tagged_posts(&base_needle, 200)
-    } else {
-        state.db.search_messages(q, 200)
-    };
     let mut remote_actors: HashMap<String, Value> = HashMap::new();
-    for message in indexed_matches.unwrap_or_default() {
+    for message in indexed_messages {
         if !message.object_id.is_empty() && !seen_status_ids.insert(message.object_id.clone()) {
             continue;
         }
@@ -582,6 +748,34 @@ pub(crate) async fn api_search(
             })
     });
     hashtag_list.truncate(12);
+
+    // Un même compte peut être rencontré via son URL canonique (`/users/x`)
+    // et son URL publique (`/@x`) : dédupliquer par handle.
+    let mut deduped = Vec::with_capacity(items.len());
+    let mut seen_handles = HashSet::new();
+    for item in items {
+        let handle = item["handle"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('@')
+            .trim_end_matches('/')
+            .to_lowercase();
+        let key = if handle.is_empty() {
+            item["actor"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_lowercase()
+        } else {
+            handle
+        };
+        if seen_handles.insert(key) {
+            deduped.push(item);
+        }
+    }
+    items = deduped;
+
     Ok(Json(json!({
         "items": items,
         "statuses": statuses_matches,

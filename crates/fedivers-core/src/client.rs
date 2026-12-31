@@ -7,6 +7,25 @@ use url::Url;
 
 pub const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 
+#[derive(Clone, Copy, Debug)]
+pub struct MediaRef<'a> {
+    pub url: &'a str,
+    pub media_type: &'a str,
+    pub alt: &'a str,
+}
+
+fn add_attachment(note: &mut Value, media: Option<MediaRef<'_>>) {
+    let Some(media) = media else {
+        return;
+    };
+    note["attachment"] = json!([{
+        "type": "Document",
+        "mediaType": media.media_type,
+        "url": media.url,
+        "name": media.alt,
+    }]);
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -187,11 +206,30 @@ impl Client {
     }
 
     pub async fn post(&self, content: &str) -> Result<Value> {
-        self.post_note(content, None, None).await
+        self.post_with_media(content, None).await
+    }
+
+    pub async fn post_with_media(
+        &self,
+        content: &str,
+        media: Option<MediaRef<'_>>,
+    ) -> Result<Value> {
+        self.post_note(content, None, None, media).await
     }
 
     pub async fn reply(&self, content: &str, parent: &str, parent_actor: &str) -> Result<Value> {
-        self.post_note(content, Some(parent), Some(parent_actor))
+        self.reply_with_media(content, parent, parent_actor, None)
+            .await
+    }
+
+    pub async fn reply_with_media(
+        &self,
+        content: &str,
+        parent: &str,
+        parent_actor: &str,
+        media: Option<MediaRef<'_>>,
+    ) -> Result<Value> {
+        self.post_note(content, Some(parent), Some(parent_actor), media)
             .await
     }
 
@@ -200,6 +238,7 @@ impl Client {
         content: &str,
         parent: Option<&str>,
         parent_actor: Option<&str>,
+        media: Option<MediaRef<'_>>,
     ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
@@ -236,6 +275,7 @@ impl Client {
                 "name": mention,
             }]);
         }
+        add_attachment(&mut note, media);
         self.sign(&mut note, &identity)?;
 
         let mut create = json!({
@@ -572,6 +612,15 @@ impl Client {
     }
 
     pub async fn edit(&self, object: &str, content: &str) -> Result<Value> {
+        self.edit_with_media(object, content, None).await
+    }
+
+    pub async fn edit_with_media(
+        &self,
+        object: &str,
+        content: &str,
+        media: Option<MediaRef<'_>>,
+    ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
         let updated = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -589,6 +638,7 @@ impl Client {
             "to": [PUBLIC],
             "cc": [format!("{}/followers", self.actor)],
         });
+        add_attachment(&mut note, media);
         self.sign(&mut note, &identity)?;
         let mut update = json!({
             "@context": [
@@ -627,6 +677,16 @@ impl Client {
     }
 
     pub async fn quote(&self, object: &str, author: &str, content: &str) -> Result<Value> {
+        self.quote_with_media(object, author, content, None).await
+    }
+
+    pub async fn quote_with_media(
+        &self,
+        object: &str,
+        author: &str,
+        content: &str,
+        media: Option<MediaRef<'_>>,
+    ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
         let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -646,6 +706,7 @@ impl Client {
             "quote": object,
             "quoteUri": object,
         });
+        add_attachment(&mut note, media);
         self.sign(&mut note, &identity)?;
         let mut create = json!({
             "@context": [

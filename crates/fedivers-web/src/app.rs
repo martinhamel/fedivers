@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use fedivers_core::Client;
+use fedivers_core::{Client, MediaRef};
 use leptos::prelude::*;
 use rexie::{ObjectStore, Rexie, TransactionMode};
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,13 @@ fn slugify(value: &str) -> String {
 }
 
 fn actor_handle(actor: &str) -> String {
-    actor.rsplit('/').next().unwrap_or(actor).to_string()
+    actor
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(actor)
+        .trim_start_matches('@')
+        .to_string()
 }
 
 fn actor_display_name(meta: Option<&Value>) -> Option<String> {
@@ -765,6 +771,43 @@ fn load_profile(
     });
 }
 
+fn load_image_file(
+    file: web_sys::File,
+    set_bytes: WriteSignal<Option<Vec<u8>>>,
+    set_type: WriteSignal<String>,
+    set_preview: WriteSignal<Option<String>>,
+    set_pending: WriteSignal<bool>,
+    set_status: WriteSignal<String>,
+) {
+    if file.size() > 10.0 * 1024.0 * 1024.0 {
+        set_pending.set(false);
+        set_status.set("Image trop lourde : 10 Mo maximum.".to_string());
+        return;
+    }
+    let content_type = file.type_();
+    if !content_type.starts_with("image/") {
+        set_pending.set(false);
+        set_status.set("Le fichier collé n’est pas une image.".to_string());
+        return;
+    }
+    let preview = web_sys::Url::create_object_url_with_blob(file.as_ref()).ok();
+    set_preview.set(preview);
+    set_pending.set(true);
+    set_status.set("Lecture de l’image…".to_string());
+    spawn_local(async move {
+        let Ok(buffer) = JsFuture::from(file.array_buffer()).await else {
+            set_pending.set(false);
+            set_status.set("Lecture de l’image impossible.".to_string());
+            return;
+        };
+        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+        set_bytes.set(Some(bytes));
+        set_type.set(content_type);
+        set_pending.set(false);
+        set_status.set(String::new());
+    });
+}
+
 fn read_image(
     event: &web_sys::Event,
     set_bytes: WriteSignal<Option<Vec<u8>>>,
@@ -782,27 +825,34 @@ fn read_image(
     let Some(file) = input.files().and_then(|files| files.get(0)) else {
         return;
     };
-    if file.size() > 10.0 * 1024.0 * 1024.0 {
-        set_pending.set(false);
-        set_status.set("Image trop lourde : 10 Mo maximum.".to_string());
-        return;
+    load_image_file(file, set_bytes, set_type, set_preview, set_pending, set_status);
+}
+
+fn clipboard_image_file(event: &web_sys::ClipboardEvent) -> Option<web_sys::File> {
+    let data = event.clipboard_data()?;
+    if let Some(files) = data.files() {
+        for index in 0..files.length() {
+            if let Some(file) = files.get(index) {
+                if file.type_().starts_with("image/") {
+                    return Some(file);
+                }
+            }
+        }
     }
-    let content_type = file.type_();
-    let preview = web_sys::Url::create_object_url_with_blob(file.as_ref()).ok();
-    set_preview.set(preview);
-    set_pending.set(true);
-    set_status.set("Lecture de l’image…".to_string());
-    spawn_local(async move {
-        let Ok(buffer) = JsFuture::from(file.array_buffer()).await else {
-            set_pending.set(false);
-            return;
+    let items = data.items();
+    for index in 0..items.length() {
+        let Some(item) = items.get(index) else {
+            continue;
         };
-        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-        set_bytes.set(Some(bytes));
-        set_type.set(content_type);
-        set_pending.set(false);
-        set_status.set(String::new());
-    });
+        if item.kind() == "file" {
+            if let Ok(Some(file)) = item.get_as_file() {
+                if file.type_().starts_with("image/") {
+                    return Some(file);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn search_accounts(
@@ -2586,6 +2636,11 @@ fn App() -> impl IntoView {
     let (relay, set_relay) = signal(default_relay());
     let (username, set_username) = signal(String::new());
     let (content, set_content) = signal(String::new());
+    let (composer_image_bytes, set_composer_image_bytes) = signal(None::<Vec<u8>>);
+    let (composer_image_type, set_composer_image_type) = signal(String::new());
+    let (composer_image_preview, set_composer_image_preview) = signal(None::<String>);
+    let (composer_image_alt, set_composer_image_alt) = signal(String::new());
+    let (composer_image_pending, set_composer_image_pending) = signal(false);
     let (edit_id, set_edit_id) = signal(None::<String>);
     let (composer_preview_mode, set_composer_preview_mode) = signal(false);
     let (composer_preview, set_composer_preview) = signal(None::<Value>);
@@ -2727,6 +2782,11 @@ fn App() -> impl IntoView {
         set_quote_actor.set(None);
         set_quote_handle.set(None);
         set_content.set(text);
+        set_composer_image_bytes.set(None);
+        set_composer_image_type.set(String::new());
+        set_composer_image_preview.set(None);
+        set_composer_image_alt.set(String::new());
+        set_composer_image_pending.set(false);
         set_composer_preview_mode.set(false);
         set_composer_preview.set(None);
         set_composer_preview_url.set(None);
@@ -3614,7 +3674,14 @@ fn App() -> impl IntoView {
         };
         let text = content.get();
         let text = text.trim().to_string();
-        if text.is_empty() {
+        let image_bytes = composer_image_bytes.get();
+        let image_type = composer_image_type.get();
+        let image_alt = composer_image_alt.get();
+        if text.is_empty() && image_bytes.is_none() {
+            return;
+        }
+        if composer_image_pending.get() {
+            set_status.set("Lecture de l’image en cours…".to_string());
             return;
         }
         let parent = reply_to.get();
@@ -3626,20 +3693,39 @@ fn App() -> impl IntoView {
         set_status.set("Publication…".to_string());
         spawn_local(async move {
             match Client::from_session(&stored.relay, &stored.actor, &stored.token) {
-                Ok(client) => {
-                    let result = match (editing, quote, quote_actor_value, parent, parent_actor) {
-                        (Some(object_id), _, _, _, _) => client.edit(&object_id, &text).await,
-                        (_, Some(quote), Some(actor), _, _) => {
-                            client.quote(&quote, &actor, &text).await
+                Ok(mut client) => {
+                    let result = async {
+                        let media_url = match image_bytes {
+                            Some(bytes) => Some(client.upload_media(bytes, &image_type).await?),
+                            None => None,
+                        };
+                        let media = media_url.as_deref().map(|url| MediaRef {
+                            url,
+                            media_type: &image_type,
+                            alt: &image_alt,
+                        });
+                        match (editing, quote, quote_actor_value, parent, parent_actor) {
+                            (Some(object_id), _, _, _, _) => {
+                                client.edit_with_media(&object_id, &text, media).await
+                            }
+                            (_, Some(quote), Some(actor), _, _) => {
+                                client.quote_with_media(&quote, &actor, &text, media).await
+                            }
+                            (_, _, _, Some(parent), Some(actor)) => {
+                                client.reply_with_media(&text, &parent, &actor, media).await
+                            }
+                            _ => client.post_with_media(&text, media).await,
                         }
-                        (_, _, _, Some(parent), Some(actor)) => {
-                            client.reply(&text, &parent, &actor).await
-                        }
-                        _ => client.post(&text).await,
-                    };
+                    }
+                    .await;
                     match result {
                         Ok(_) => {
                             set_content.set(String::new());
+                            set_composer_image_bytes.set(None);
+                            set_composer_image_type.set(String::new());
+                            set_composer_image_preview.set(None);
+                            set_composer_image_alt.set(String::new());
+                            set_composer_image_pending.set(false);
                             set_reply_to.set(None);
                             set_reply_actor.set(None);
                             set_reply_handle.set(None);
@@ -3934,19 +4020,16 @@ fn App() -> impl IntoView {
 
             {move || composer_open.get().then(|| view! {
             <section class="card sheet" id="composer-sheet">
-                <div class="sheet-head">
-                    <strong>{move || if edit_id.get().is_some() { "Modifier le message" } else { "Nouveau message" }}</strong>
-                    <button on:click=move |_| {
-                        set_composer_open.set(false);
-                        set_reply_to.set(None);
-                        set_reply_actor.set(None);
-                        set_reply_handle.set(None);
-                        set_quote_to.set(None);
-                        set_quote_actor.set(None);
-                        set_quote_handle.set(None);
-                        set_edit_id.set(None);
-                    }>"Fermer"</button>
-                </div>
+                <button class="sheet-close" on:click=move |_| {
+                    set_composer_open.set(false);
+                    set_reply_to.set(None);
+                    set_reply_actor.set(None);
+                    set_reply_handle.set(None);
+                    set_quote_to.set(None);
+                    set_quote_actor.set(None);
+                    set_quote_handle.set(None);
+                    set_edit_id.set(None);
+                }>"Fermer"</button>
                 {move || reply_handle.get().map(|handle| view! {
                     <div class="reply-target">
                         <span>"En réponse à " <strong>{handle}</strong></span>
@@ -4001,13 +4084,80 @@ fn App() -> impl IntoView {
                     view! {
                         <label>{move || if edit_id.get().is_some() { "Modifier le message (Markdown)" } else { "Nouveau message (Markdown)" }} <textarea
                             rows="9"
-                            placeholder="Quoi de neuf ? **gras**, *italique*, [lien](https://…)"
+                            placeholder="Quoi de neuf ? Colle une image ou écris en **Markdown**…"
                             prop:value=move || content.get()
                             on:input=move |ev| set_content.set(event_target_value(&ev))
+                            on:paste=move |ev| {
+                                if let Some(file) = clipboard_image_file(&ev) {
+                                    ev.prevent_default();
+                                    load_image_file(
+                                        file,
+                                        set_composer_image_bytes,
+                                        set_composer_image_type,
+                                        set_composer_image_preview,
+                                        set_composer_image_pending,
+                                        set_status,
+                                    );
+                                }
+                            }
                         ></textarea></label>
                     }
                     .into_any()
                 }}
+                <label class="composer-upload" title="Ajouter une image (ou colle-la dans le texte)">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                        <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                        <path d="m21 15-5-5L5 21"></path>
+                    </svg>
+                    "Ajouter une image"
+                    <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/gif,image/webp"
+                        on:change=move |ev| read_image(
+                            &ev,
+                            set_composer_image_bytes,
+                            set_composer_image_type,
+                            set_composer_image_preview,
+                            set_composer_image_pending,
+                            set_status,
+                        )
+                    />
+                </label>
+                {move || composer_image_preview.get().map(|src| view! {
+                    <div class="composer-attachment">
+                        <div class="composer-attachment-preview">
+                            <img src=src alt="Aperçu de l’image jointe" />
+                            <button
+                                class="composer-remove"
+                                title="Retirer l’image"
+                                aria-label="Retirer l’image"
+                                on:click=move |_| {
+                                set_composer_image_bytes.set(None);
+                                set_composer_image_type.set(String::new());
+                                set_composer_image_preview.set(None);
+                                set_composer_image_alt.set(String::new());
+                                set_composer_image_pending.set(false);
+                                set_status.set(String::new());
+                            }>
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M18 6 6 18"></path>
+                                    <path d="m6 6 12 12"></path>
+                                </svg>
+                            </button>
+                        </div>
+                        <label class="composer-alt">"Texte alternatif (alt)"
+                            <textarea
+                                rows="3"
+                                placeholder="Décris l’image pour l’accessibilité"
+                                prop:value=move || composer_image_alt.get()
+                                on:input=move |ev| set_composer_image_alt.set(event_target_value(&ev))
+                            ></textarea>
+                        </label>
+                    </div>
+                })}
                 <button class="primary" on:click=on_post>"Publier"</button>
                 <button on:click=move |_| {
                     set_composer_open.set(false);
@@ -4025,10 +4175,7 @@ fn App() -> impl IntoView {
 
             {move || search_open.get().then(|| view! {
             <section class="card sheet" id="search-sheet">
-                <div class="sheet-head">
-                    <strong>"Rechercher"</strong>
-                    <button on:click=move |_| set_search_open.set(false)>"Fermer"</button>
-                </div>
+                <button class="sheet-close" on:click=move |_| set_search_open.set(false)>"Fermer"</button>
                 <form on:submit=move |ev| {
                     ev.prevent_default();
                     search_cb.run(());
@@ -4041,11 +4188,14 @@ fn App() -> impl IntoView {
                         on:input=move |ev| set_search_query.set(event_target_value(&ev))
                     /></label>
                     <p class="hint">
-                        "Comme Mastodon : handle/URL pour un compte, mot-clé pour les messages, ou #hashtag."
+                        "Compte, mot-clé ou #hashtag : les comptes connus s’affichent d’abord."
                     </p>
                     <button type="submit">"Rechercher"</button>
                 </form>
                 <p class="status">{move || search_status.get()}</p>
+                {move || (!search_results.get().is_empty()).then(|| view! {
+                    <h2 class="search-section-title">"Comptes"</h2>
+                })}
                 <div class="search-results">
                     {move || search_results.get().into_iter().map(|item| {
                         let actor = item["actor"].as_str().unwrap_or("").to_string();
@@ -4095,6 +4245,7 @@ fn App() -> impl IntoView {
                                     on:click=move |_| open_profile_cb.run(actor_for_who.clone())
                                 >
                                     <span class="name">{name}</span>
+                                    <span class="handle">{handle}</span>
                                 </div>
                                 <button
                                     disabled=move || {
@@ -5462,14 +5613,42 @@ body {
 .reply-target button { padding: .2rem .45rem; font-size: .75rem; }
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-height: 80vh; overflow: auto; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 #composer-sheet textarea { min-height: 11rem; resize: vertical; }
-.sheet-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: .8rem; margin: -1.1rem -1.2rem .6rem; padding: .55rem 1.2rem; background: #fffdf9; border-bottom: 1px solid #efe7dc; border-radius: 16px 16px 0 0; }
-.sheet-head button { padding: .35rem .7rem; }
+.sheet-close {
+  position: sticky; top: .1rem; z-index: 6;
+  display: block; margin: -.45rem -.45rem -2.3rem auto;
+  padding: .6rem .95rem; border-radius: 999px; border: 1px solid #8a4b1f;
+  background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  font-weight: 600;
+}
 .composer-tabs { display: flex; gap: .3rem; margin: .4rem 0 .6rem; border-bottom: 1px solid #e4dbcf; }
 .composer-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: .45rem .75rem; color: #7a6a58; }
 .composer-tabs button.active { color: #8a4b1f; border-bottom-color: #8a4b1f; font-weight: 600; }
 .composer-preview { min-height: 4.2rem; padding: .65rem .75rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #fff; }
 .composer-preview .post-content p:first-child { margin-top: 0; }
 .composer-preview .post-content p:last-child { margin-bottom: 0; }
+.composer-upload {
+  position: relative; display: inline-flex; align-items: center; gap: .35rem;
+  width: fit-content; margin: .45rem 0 .3rem; padding: .35rem .65rem;
+  border: 1px solid #d8ccbc; border-radius: 999px; background: #fff;
+  color: #5d4e3e; font-size: .8rem; cursor: pointer;
+}
+.composer-upload svg { width: 1rem; height: 1rem; flex: none; }
+.composer-upload input[type="file"] {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  margin: 0; padding: 0; opacity: 0; cursor: pointer;
+}
+.composer-attachment { display: flex; flex-direction: column; gap: .65rem; margin: .6rem 0; padding: .65rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #faf6f0; }
+.composer-attachment-preview { position: relative; align-self: flex-start; max-width: 100%; }
+.composer-attachment img { display: block; max-width: 100%; max-height: 16rem; width: auto; height: auto; border-radius: 8px; object-fit: contain; background: #fff; }
+.composer-alt { display: block; width: 100%; margin: 0; }
+.composer-alt textarea { width: 100%; min-height: 5.5rem; resize: vertical; font: inherit; }
+.composer-remove {
+  position: absolute; top: .4rem; right: .4rem; width: 2rem; height: 2rem;
+  padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; border: 1px solid transparent;
+  background: rgb(0 0 0 / 65%); color: #fff;
+}
+.composer-remove svg { width: 1rem; height: 1rem; }
 .profile-card { background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px; overflow: hidden; margin-bottom: 1rem; box-shadow: 0 10px 30px rgb(60 40 20 / 5%); }
 .profile-banner { height: 9rem; background-size: cover; background-position: center; background-color: #d8c7b4; }
 .profile-banner.placeholder { background-image: linear-gradient(120deg, #e8d8c4, #c9a77e); }
@@ -5529,7 +5708,7 @@ summary { cursor: pointer; }
 .status { min-height: 1.2rem; color: #8a4b1f; font-size: .9rem; }
 .search-results { margin-top: .4rem; }
 .hashtag-list { display: flex; flex-wrap: wrap; gap: .4rem; }
-.search-hashtags h2, .search-statuses h2 { margin: .9rem 0 .4rem; font-size: .95rem; }
+.search-section-title, .search-hashtags h2, .search-statuses h2 { margin: .9rem 0 .4rem; font-size: .95rem; }
 .search-result { display: flex; align-items: center; gap: .7rem; padding: .6rem 0; border-top: 1px solid #e4dbcf; }
 .search-result .who { flex: 1; min-width: 0; }
 .search-result .name { display: block; font-weight: 600; overflow-wrap: anywhere; }
@@ -5748,7 +5927,6 @@ summary { cursor: pointer; }
     background: #1c1916; border-color: #3a332c;
     box-shadow: 0 10px 30px rgb(0 0 0 / 35%);
   }
-  .sheet-head { background: #1c1916; border-color: #3a332c; }
   h1, .post-stats strong, .profile-stats strong { color: #f0e9df; }
   .muted, .hint, .post time, .post-stats, .profile-stats, .search-result .handle,
   .reaction-row .handle, .link-preview .description, .post-content, .profile-bio {
@@ -5763,17 +5941,25 @@ summary { cursor: pointer; }
   button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
   button.primary { background: #a8582a; border-color: #a8582a; color: #fff; }
   button.danger { color: #f0a0a0; border-color: #6a3a3a; }
-  .author, .post-content a, .profile-tabs button.active, .stat-button:hover,
+  .author, .author-handle, .post-content a, .profile-tabs button.active, .stat-button:hover,
   .bottom-nav button.active, .icon-button.copied { color: #e2a36e; }
+  .author-name { color: #f0e9df; }
   .bottom-nav { background: rgb(18 16 14 / 96%); border-color: #3a332c; }
   .bottom-nav button { color: #c9b8a4; }
   .profile-banner.placeholder { background-image: linear-gradient(120deg, #2a241e, #45372a); }
-  .quote-card, .link-preview, .pair-code, .youtube-card, .account-hover-card, .thread-summary { background: #24201b; border-color: #3a332c; }
+  .quote-card, .link-preview, .pair-code, .youtube-card, .account-hover-card, .thread-summary, .relation-popover, .composer-attachment { background: #24201b; border-color: #3a332c; }
+  .composer-attachment img { background: #12100e; }
+  .composer-upload, .composer-remove { background: #24201b; border-color: #4a4036; color: #f0e9df; }
+  .account-hover-card, .relation-popover { color: #f0e9df; }
+  .hover-head .handle, .hover-bio, .hover-counts, .hover-status { color: #c9b8a4; }
+  .hover-counts strong { color: #f0e9df; }
+  .hover-original, .hover-name:hover, .hover-follow.active { color: #e2a36e; }
+  .hover-follow.active { border-color: #e2a36e; }
   .thread-summary-item:hover, .thread-summary-item.current { background: #332820; }
   .thread-summary-excerpt { color: #c9b8a4; }
   .youtube-watch { color: #d99a6c; }
   .media-grid img { border-color: #3a332c; background: #0d0c0b; }
-  .reply-context { color: #e2a36e; }
+  .reply-context, .thread-summary-title { color: #e2a36e; }
   .quote-label, .thread-badge, .post-content a.mention-link { color: #e2a36e; background: #332820; }
   .toast { background: #f0e9df; color: #1f1b16; }
   .profile-tabs, .search-result, .post-stats, .reaction-row, .address-line {

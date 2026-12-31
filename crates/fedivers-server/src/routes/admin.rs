@@ -106,7 +106,7 @@ pub(crate) fn handle_from_actor_id(actor_id: &str, username: Option<&str>) -> St
         .or_else(|| {
             url.path_segments()
                 .and_then(|segments| segments.filter(|segment| !segment.is_empty()).last())
-                .map(str::to_string)
+                .map(|segment| segment.trim_start_matches('@').to_string())
         })
         .unwrap_or_else(|| actor_id.to_string());
     match url.host_str() {

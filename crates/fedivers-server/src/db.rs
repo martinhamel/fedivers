@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -175,6 +175,34 @@ pub struct FollowerProfile {
     pub display_name: Option<String>,
     pub avatar_url: Option<String>,
     pub last_activity_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct KnownActor {
+    pub actor_id: String,
+    pub handle: Option<String>,
+    pub name: Option<String>,
+    pub icon: Option<String>,
+}
+
+fn parse_actor_meta(json: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(json) = json else {
+        return (None, None);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(json) else {
+        return (None, None);
+    };
+    let name = value["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let icon = value["icon"]
+        .as_str()
+        .map(str::trim)
+        .filter(|icon| !icon.is_empty())
+        .map(str::to_string);
+    (name, icon)
 }
 
 pub enum EmailLoginOutcome {
@@ -796,6 +824,83 @@ impl Db {
             profiles.insert(actor_id, profile);
         }
         Ok(profiles)
+    }
+
+    pub fn search_known_actors(&self, needle: &str, limit: usize) -> Result<Vec<KnownActor>> {
+        let needle = needle.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let limit = limit as i64;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        let mut stmt = conn.prepare(
+            "SELECT fp.actor_id, fp.handle, fp.display_name, fp.avatar_url, am.json
+             FROM follower_profiles fp
+             LEFT JOIN actor_meta am ON am.id = fp.actor_id
+             WHERE instr(lower(fp.actor_id), ?1) > 0
+                OR instr(lower(coalesce(fp.handle, '')), ?1) > 0
+                OR instr(lower(coalesce(fp.display_name, '')), ?1) > 0
+             ORDER BY fp.updated_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![needle, limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (actor_id, handle, display_name, avatar_url, meta_json) = row?;
+            if !seen.insert(actor_id.clone()) {
+                continue;
+            }
+            let (meta_name, meta_icon) = parse_actor_meta(meta_json.as_deref());
+            out.push(KnownActor {
+                actor_id,
+                handle,
+                name: display_name.or(meta_name),
+                icon: avatar_url.or(meta_icon),
+            });
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT am.id, fp.handle, fp.display_name, fp.avatar_url, am.json
+             FROM actor_meta am
+             LEFT JOIN follower_profiles fp ON fp.actor_id = am.id
+             WHERE instr(lower(am.id), ?1) > 0 OR instr(lower(am.json), ?1) > 0
+             ORDER BY am.fetched_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![needle, limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            if out.len() >= limit as usize {
+                break;
+            }
+            let (actor_id, handle, display_name, avatar_url, meta_json) = row?;
+            if !seen.insert(actor_id.clone()) {
+                continue;
+            }
+            let (meta_name, meta_icon) = parse_actor_meta(Some(&meta_json));
+            out.push(KnownActor {
+                actor_id,
+                handle,
+                name: display_name.or(meta_name),
+                icon: avatar_url.or(meta_icon),
+            });
+        }
+        Ok(out)
     }
 
     pub fn get_timeline_object(&self, object_id: &str) -> Result<Option<Value>> {
