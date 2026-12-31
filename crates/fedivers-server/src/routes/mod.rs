@@ -67,6 +67,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/accounts/switch", post(api_switch_account))
         .route("/api/profile/posts", get(api_profile_posts))
         .route("/api/reactions", get(api_reactions))
+        .route("/api/notifications", get(api_notifications))
+        .route("/api/notifications/read", post(api_notifications_read))
         .route("/api/preview", get(api_preview))
         .route("/media/{id}", get(media_document))
         .route("/api/pair/offer", post(api_pair_offer))
@@ -240,3 +242,5 @@ mod pages;
 pub(crate) use pages::*;
 mod admin;
 pub(crate) use admin::*;
+mod notifications;
+pub(crate) use notifications::*;

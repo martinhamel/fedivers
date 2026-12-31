@@ -2608,6 +2608,29 @@ fn refresh(
     });
 }
 
+fn load_notifications(
+    session: Option<Session>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_unread: WriteSignal<u64>,
+) {
+    let Some(stored) = session else {
+        set_items.set(Vec::new());
+        set_unread.set(0);
+        return;
+    };
+    spawn_local(async move {
+        let result = async {
+            let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+            client.notifications().await
+        }
+        .await;
+        if let Ok(value) = result {
+            set_items.set(value["items"].as_array().cloned().unwrap_or_default());
+            set_unread.set(value["unread"].as_u64().unwrap_or(0));
+        }
+    });
+}
+
 fn scroll_to_top() {
     if let Some(window) = web_sys::window() {
         let _ = window.scroll_to_with_x_and_y(0.0, 0.0);
@@ -2926,6 +2949,38 @@ fn App() -> impl IntoView {
     let (search_statuses, set_search_statuses) = signal(Vec::<Value>::new());
     let (search_hashtags, set_search_hashtags) = signal(Vec::<Value>::new());
     let (search_status, set_search_status) = signal(String::new());
+    let (notifications, set_notifications) = signal(Vec::<Value>::new());
+    let (notifications_unread, set_notifications_unread) = signal(0u64);
+    let (notifications_open, set_notifications_open) = signal(false);
+
+    Effect::new(move |_| {
+        if screen.get() != Screen::Unlocked {
+            set_notifications.set(Vec::new());
+            set_notifications_unread.set(0);
+            set_notifications_open.set(false);
+            return;
+        }
+        load_notifications(session.get(), set_notifications, set_notifications_unread);
+    });
+    Effect::new(move |_| {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let poll = Closure::<dyn FnMut()>::new(move || {
+            if screen.get_untracked() == Screen::Unlocked {
+                load_notifications(
+                    session.get_untracked(),
+                    set_notifications,
+                    set_notifications_unread,
+                );
+            }
+        });
+        let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            poll.as_ref().unchecked_ref(),
+            15_000,
+        );
+        poll.forget();
+    });
     let follow_states = RwSignal::new(HashMap::<String, bool>::new());
     let follow_pending = RwSignal::new(None::<String>);
     let (profile_name, set_profile_name) = signal(String::new());
@@ -3744,6 +3799,22 @@ fn App() -> impl IntoView {
                                     thread_pushed.get(),
                                 );
                             }
+                            if view_open.get_untracked() {
+                                if let Some(viewing) = view_actor.get_untracked() {
+                                    let stored_for_view = stored.clone();
+                                    spawn_local(async move {
+                                        if let Ok(mut client) = Client::from_session(
+                                            &stored_for_view.relay,
+                                            &stored_for_view.actor,
+                                            &stored_for_view.token,
+                                        ) {
+                                            if let Ok(items) = client.profile_posts(&viewing).await {
+                                                set_view_posts.set(items);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                             refresh(Some(stored), set_items, set_status);
                         }
                         Err(error) => set_status.set(format!("Erreur : {error}")),
@@ -4325,6 +4396,152 @@ fn App() -> impl IntoView {
                         )}
                     </div>
                 })}
+            </section>
+            })}
+
+            {move || notifications_open.get().then(|| view! {
+            <section class="card sheet" id="notifications-sheet">
+                <button class="sheet-close" on:click=move |_| set_notifications_open.set(false)>"Fermer"</button>
+                <h2 class="sheet-title">"Notifications"</h2>
+                <div class="notifications-head">
+                    <span class="muted">
+                        {move || {
+                            let count = notifications_unread.get();
+                            if count == 0 {
+                                "À jour".to_string()
+                            } else {
+                                format!("{count} non lue{}", if count > 1 { "s" } else { "" })
+                            }
+                        }}
+                    </span>
+                    {move || (!notifications.get().is_empty()).then(|| view! {
+                        <button class="notif-read-all" on:click=move |_| {
+                            let Some(stored) = session.get() else { return; };
+                            set_notifications.update(|items| {
+                                for item in items {
+                                    item["read"] = Value::Bool(true);
+                                }
+                            });
+                            spawn_local(async move {
+                                if let Ok(mut client) = Client::from_session(
+                                    &stored.relay,
+                                    &stored.actor,
+                                    &stored.token,
+                                ) {
+                                    if let Ok(result) = client.mark_notifications_read(None).await {
+                                        if let Some(unread) = result["unread"].as_u64() {
+                                            set_notifications_unread.set(unread);
+                                        }
+                                    }
+                                }
+                            });
+                        }>"Tout marquer lu"</button>
+                    })}
+                </div>
+                <div class="notifications-list">
+                    {move || notifications.get().into_iter().map(|item| {
+                        let id = item["id"].as_str().unwrap_or("").to_string();
+                        let kind = item["kind"].as_str().unwrap_or("").to_string();
+                        let actor = item["actor"].as_str().unwrap_or("").to_string();
+                        let actor_name = item["actorName"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| actor.clone());
+                        let actor_handle_text = item["actorHandle"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| actor_address(&actor));
+                        let actor_icon = item["actorIcon"].as_str().map(str::to_string);
+                        let object_id = item["objectId"].as_str().map(str::to_string);
+                        let preview = item["preview"].as_str().unwrap_or("").to_string();
+                        let created_at = item["createdAt"].as_str().unwrap_or("").to_string();
+                        let read = item["read"].as_bool().unwrap_or(false);
+                        let verb = match kind.as_str() {
+                            "reply" => "a répondu à votre publication",
+                            "mention" => "vous a mentionné",
+                            "like" => "a aimé votre publication",
+                            "boost" => "a partagé votre publication",
+                            "follow" => "s’est abonné",
+                            _ => "a interagi avec vous",
+                        };
+                        let initial = actor_handle_text
+                            .trim_start_matches('@')
+                            .chars()
+                            .next()
+                            .unwrap_or('?')
+                            .to_uppercase()
+                            .to_string();
+                        let avatar = match actor_icon {
+                            Some(src) => view! {
+                                <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                            }
+                            .into_any(),
+                            None => view! {
+                                <span class="avatar avatar-fallback">{initial}</span>
+                            }
+                            .into_any(),
+                        };
+                        let id_click = id.clone();
+                        let id_update = id.clone();
+                        let kind_click = kind.clone();
+                        let actor_click = actor.clone();
+                        let object_click = object_id.clone();
+                        view! {
+                            <button
+                                class="notification-row"
+                                class:unread=!read
+                                on:click=move |_| {
+                                    let id_inner = id_click.clone();
+                                    let id_update_click = id_update.clone();
+                                    if let Some(stored) = session.get() {
+                                        spawn_local(async move {
+                                            if let Ok(mut client) = Client::from_session(
+                                                &stored.relay,
+                                                &stored.actor,
+                                                &stored.token,
+                                            ) {
+                                                if let Ok(result) = client
+                                                    .mark_notifications_read(Some(&id_inner))
+                                                    .await
+                                                {
+                                                    if let Some(unread) = result["unread"].as_u64() {
+                                                        set_notifications_unread.set(unread);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    set_notifications.update(|items| {
+                                        for item in items {
+                                            if item["id"].as_str() == Some(id_update_click.as_str()) {
+                                                item["read"] = Value::Bool(true);
+                                            }
+                                        }
+                                    });
+                                    set_notifications_open.set(false);
+                                    if kind_click == "follow" {
+                                        open_profile_cb.run(actor_click.clone());
+                                    } else if let Some(object) = object_click.clone() {
+                                        open_thread_cb.run(object);
+                                    }
+                                }
+                            >
+                                {avatar}
+                                <span class="notification-body">
+                                    <span class="notification-text">
+                                        <strong>{actor_name}</strong>
+                                        " "
+                                        {verb}
+                                    </span>
+                                    <span class="handle">{actor_handle_text}</span>
+                                    <span class="notification-preview">{preview}</span>
+                                    <time>{relative_time(&created_at)}</time>
+                                </span>
+                                {(!read).then(|| view! { <span class="notif-dot" aria-hidden="true"></span> })}
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
             </section>
             })}
 
@@ -5306,6 +5523,7 @@ fn App() -> impl IntoView {
                             set_edit_id.set(None);
                         }
                         set_search_open.set(false);
+                        set_notifications_open.set(false);
                     }
                 >
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -5325,6 +5543,7 @@ fn App() -> impl IntoView {
                     set_profile_open.set(false);
                     set_composer_open.set(false);
                     set_search_open.set(false);
+                    set_notifications_open.set(false);
                     replace_app_url();
                     scroll_to_top();
                 }>
@@ -5353,6 +5572,7 @@ fn App() -> impl IntoView {
                         set_profile_open.set(false);
                         set_composer_open.set(false);
                         set_search_open.set(false);
+                        set_notifications_open.set(false);
                     }
                 >
                     {move || {
@@ -5389,10 +5609,43 @@ fn App() -> impl IntoView {
                     </span>
                 </button>
                 <button
+                    class:active=move || notifications_open.get()
+                    on:click=move |_| {
+                        set_notifications_open.update(|open| *open = !*open);
+                        set_composer_open.set(false);
+                        set_search_open.set(false);
+                        if notifications_open.get() {
+                            load_notifications(
+                                session.get(),
+                                set_notifications,
+                                set_notifications_unread,
+                            );
+                        }
+                    }
+                >
+                    <span class="nav-icon-wrap">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"></path>
+                            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+                        </svg>
+                        {move || (notifications_unread.get() > 0).then(|| {
+                            let count = notifications_unread.get();
+                            view! {
+                                <span class="notif-badge">
+                                    {if count > 99 { "99+".to_string() } else { count.to_string() }}
+                                </span>
+                            }
+                        })}
+                    </span>
+                    "Notifs"
+                </button>
+                <button
                     class:active=move || search_open.get()
                     on:click=move |_| {
                         set_search_open.update(|open| *open = !*open);
                         set_composer_open.set(false);
+                        set_notifications_open.set(false);
                     }
                 >
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -5609,6 +5862,34 @@ body {
 .bottom-nav svg { width: 1.25rem; height: 1.25rem; }
 .nav-avatar { width: 1.45rem; height: 1.45rem; font-size: .65rem; }
 .nav-name { max-width: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .7rem; }
+.nav-icon-wrap { position: relative; display: inline-flex; }
+.notif-badge {
+  position: absolute; top: -.45rem; right: -.6rem; min-width: 1.05rem; height: 1.05rem;
+  padding: 0 .25rem; border-radius: 999px; background: #d62828; color: #fff;
+  font-size: .62rem; font-weight: 700; line-height: 1.05rem; text-align: center;
+  box-shadow: 0 0 0 2px #f6f3ee;
+}
+.sheet-title { margin: .2rem 0 .4rem; font-size: 1.2rem; }
+.notifications-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; margin-bottom: .4rem; }
+.notifications-head .muted { margin-left: 0; }
+.notif-read-all { padding: .25rem .55rem; font-size: .78rem; border-radius: 999px; }
+.notifications-list { display: flex; flex-direction: column; }
+.notification-row {
+  display: flex; align-items: flex-start; gap: .65rem; width: 100%;
+  padding: .65rem .4rem; border: 0; border-top: 1px solid #e4dbcf; border-radius: 0;
+  background: transparent; color: inherit; text-align: left; cursor: pointer;
+}
+.notification-row.unread { background: #faf3ea; }
+.notification-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .15rem; }
+.notification-text { font-size: .9rem; }
+.notification-text strong { font-weight: 700; }
+.notification-preview {
+  color: #6b5a48; font-size: .84rem; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.notification-preview:empty { display: none; }
+.notification-row time { color: #7a6a58; font-size: .75rem; }
+.notif-dot { width: .55rem; height: .55rem; border-radius: 50%; background: #8a4b1f; flex: none; margin-top: .35rem; }
 .reply-target { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; padding: .45rem .6rem; margin-bottom: .6rem; border-radius: 8px; background: #f3e7da; color: #8a4b1f; font-size: .82rem; }
 .reply-target button { padding: .2rem .45rem; font-size: .75rem; }
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-height: 80vh; overflow: auto; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
@@ -5956,6 +6237,11 @@ summary { cursor: pointer; }
   .hover-original, .hover-name:hover, .hover-follow.active { color: #e2a36e; }
   .hover-follow.active { border-color: #e2a36e; }
   .thread-summary-item:hover, .thread-summary-item.current { background: #332820; }
+  .notification-row { border-color: #3a332c; }
+  .notification-row.unread { background: #2a221b; }
+  .notification-preview, .notification-row time { color: #c9b8a4; }
+  .notif-dot { background: #e2a36e; }
+  .notif-badge { box-shadow: 0 0 0 2px #12100e; }
   .thread-summary-excerpt { color: #c9b8a4; }
   .youtube-watch { color: #d99a6c; }
   .media-grid img { border-color: #3a332c; background: #0d0c0b; }

@@ -744,6 +744,23 @@ impl Client {
         self.post_activity(&announce).await
     }
 
+    pub async fn notifications(&mut self) -> Result<Value> {
+        self.ensure_token().await?;
+        self.get_json("/api/notifications", self.token.as_deref())
+            .await
+    }
+
+    pub async fn mark_notifications_read(&mut self, id: Option<&str>) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().ok_or_else(|| anyhow!("jeton absent"))?;
+        let body = match id {
+            Some(id) => json!({ "id": id }),
+            None => json!({ "all": true }),
+        };
+        self.post_json_auth("/api/notifications/read", &body, &token)
+            .await
+    }
+
     pub async fn preview(&mut self, url: &str) -> Result<Value> {
         self.ensure_token().await?;
         let query = url::form_urlencoded::Serializer::new(String::new())

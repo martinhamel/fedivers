@@ -1076,6 +1076,17 @@ pub(crate) async fn api_timeline(
         )
     };
 
+    // Les comptes locaux suivis ne passent pas par le cache tournant des
+    // outbox distantes : leurs publications sont ajoutées directement au fil.
+    let mut local_following = HashSet::new();
+    for target in &following {
+        if let Some(actor_handle) = state.actor_by_id(target).await {
+            let actor = actor_handle.lock().await;
+            items.extend(actor.outbox.iter().map(|record| record.activity.clone()));
+            local_following.insert(target.clone());
+        }
+    }
+
     let recently_fetched = {
         let timelines = state.timelines.read().await;
         timelines
@@ -1086,7 +1097,7 @@ pub(crate) async fn api_timeline(
     if !recently_fetched {
         let remote_targets: Vec<String> = following
             .iter()
-            .filter(|target| *target != &local_id)
+            .filter(|target| *target != &local_id && !local_following.contains(*target))
             .cloned()
             .collect();
         if remote_targets.is_empty() {

@@ -582,6 +582,34 @@ pub(crate) async fn api_create(
     drop(actor);
     state.timelines.write().await.remove(&local_id);
 
+    // Notifications entre comptes locaux (mention ou réponse).
+    let created_at = activity["published"]
+        .as_str()
+        .or_else(|| activity["object"]["published"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+    for candidate in state.all_actors().await {
+        let candidate_actor = candidate.lock().await;
+        if candidate_actor.id == local_id {
+            continue;
+        }
+        if let Some((kind, object_id)) =
+            crate::routes::inbox::notification_for_activity(&candidate_actor, &activity)
+        {
+            if let Err(error) = state.db.insert_notification(
+                &candidate_actor.id,
+                &activity_id,
+                &kind,
+                &local_id,
+                object_id.as_deref(),
+                &activity,
+                &created_at,
+            ) {
+                tracing::warn!(error = %error, "notification locale non persistée");
+            }
+        }
+    }
+
     // La livraison aux abonnés se fait en arrière-plan : la PWA n'attend pas
     // que 500 inbox distantes répondent pour fermer le composeur.
     let delivery_state = state.clone();

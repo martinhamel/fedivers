@@ -138,6 +138,21 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notifications (
+    local_id   TEXT NOT NULL,
+    id         TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    actor      TEXT NOT NULL,
+    object_id  TEXT,
+    activity   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    read_at    TEXT,
+    PRIMARY KEY (local_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS notifications_local_created
+    ON notifications (local_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS thread_cache (
     focus_id   TEXT PRIMARY KEY,
     json       TEXT NOT NULL,
@@ -183,6 +198,17 @@ pub struct KnownActor {
     pub handle: Option<String>,
     pub name: Option<String>,
     pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationRecord {
+    pub id: String,
+    pub kind: String,
+    pub actor: String,
+    pub object_id: Option<String>,
+    pub activity: Value,
+    pub created_at: String,
+    pub read: bool,
 }
 
 fn parse_actor_meta(json: Option<&str>) -> (Option<String>, Option<String>) {
@@ -802,6 +828,20 @@ impl Db {
         Ok(())
     }
 
+    pub fn follower_profile_dates(&self) -> Result<HashMap<String, String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT actor_id, updated_at FROM follower_profiles")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut dates = HashMap::new();
+        for row in rows {
+            let (actor_id, updated_at) = row?;
+            dates.insert(actor_id, updated_at);
+        }
+        Ok(dates)
+    }
+
     pub fn load_follower_profiles(&self) -> Result<HashMap<String, FollowerProfile>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
@@ -1142,6 +1182,98 @@ impl Db {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_notification(
+        &self,
+        local_id: &str,
+        id: &str,
+        kind: &str,
+        actor: &str,
+        object_id: Option<&str>,
+        activity: &Value,
+        created_at: &str,
+    ) -> Result<()> {
+        let json = serde_json::to_string(activity)?;
+        self.conn()?.execute(
+            "INSERT OR IGNORE INTO notifications
+                (local_id, id, kind, actor, object_id, activity, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![local_id, id, kind, actor, object_id, json, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_notifications(
+        &self,
+        local_id: &str,
+        limit: usize,
+    ) -> Result<Vec<NotificationRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, actor, object_id, activity, created_at, read_at
+             FROM notifications
+             WHERE local_id = ?1
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![local_id, limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, kind, actor, object_id, activity_json, created_at, read_at) = row?;
+            let activity = serde_json::from_str(&activity_json)
+                .context("activité de notification SQLite invalide")?;
+            out.push(NotificationRecord {
+                id,
+                kind,
+                actor,
+                object_id,
+                activity,
+                created_at,
+                read: read_at.is_some(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn unread_notifications(&self, local_id: &str) -> Result<u64> {
+        let count: i64 = self.conn()?.query_row(
+            "SELECT count(*) FROM notifications WHERE local_id = ?1 AND read_at IS NULL",
+            params![local_id],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn mark_notification_read(&self, local_id: &str, id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        self.conn()?.execute(
+            "UPDATE notifications SET read_at = ?3
+             WHERE local_id = ?1 AND id = ?2 AND read_at IS NULL",
+            params![local_id, id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_all_notifications_read(&self, local_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        self.conn()?.execute(
+            "UPDATE notifications SET read_at = ?2
+             WHERE local_id = ?1 AND read_at IS NULL",
+            params![local_id, now],
+        )?;
+        Ok(())
     }
 
     pub fn prune_sessions(&self, now: DateTime<Utc>) -> Result<()> {

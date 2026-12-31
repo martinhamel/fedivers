@@ -73,6 +73,12 @@ pub(crate) async fn receive_activity(
         actor = %remote.id,
         "activité reçue"
     );
+    if let Err(error) = state.db.upsert_actor_meta(
+        &remote.id,
+        &json!({ "name": remote.name, "icon": remote.icon }),
+    ) {
+        tracing::debug!(actor = %remote.id, %error, "métadonnées d'acteur non persistées");
+    }
 
     match activity["type"].as_str().unwrap_or("") {
         "Follow" => receive_follow(state, &activity, remote).await?,
@@ -119,6 +125,25 @@ pub(crate) async fn receive_follow(
         remote.icon.as_deref(),
     ) {
         tracing::warn!(error = %error, "persistance du profil du follower impossible");
+    }
+    let notification_id = activity["id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("follow:{}:{}", local_id, remote.id));
+    let created_at = activity["published"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    if let Err(error) = state.db.insert_notification(
+        &local_id,
+        &notification_id,
+        "follow",
+        &remote.id,
+        None,
+        activity,
+        &created_at,
+    ) {
+        tracing::warn!(error = %error, "persistance de la notification d'abonnement impossible");
     }
     tracing::info!(follower = %remote.id, local = %local_id, "nouvel abonné");
 
@@ -244,6 +269,7 @@ pub(crate) async fn queue_for_locals(
     for recipient in recipients {
         let mut actor = recipient.lock().await;
         let actor_id = actor.id.clone();
+        let notification = notification_for_activity(&actor, activity);
         if !actor.inbox.iter().any(|record| record.id == id) {
             let record = ActivityRecord {
                 id: id.clone(),
@@ -255,9 +281,98 @@ pub(crate) async fn queue_for_locals(
                 tracing::warn!(error = %error, "persistance de l'inbox impossible");
             }
         }
+        drop(actor);
+        if let Some((kind, object_id)) = notification {
+            let created_at = activity["published"]
+                .as_str()
+                .or_else(|| activity["object"]["published"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                });
+            if let Err(error) = state.db.insert_notification(
+                &actor_id,
+                &id,
+                &kind,
+                remote_id,
+                object_id.as_deref(),
+                activity,
+                &created_at,
+            ) {
+                tracing::warn!(error = %error, "persistance de notification impossible");
+            }
+        }
     }
 
     Ok(())
+}
+
+fn first_target_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(id) => Some(id.clone()),
+        Value::Array(items) => items.iter().find_map(first_target_id),
+        Value::Object(map) => map.get("id").and_then(Value::as_str).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Détermine si une activité entrante doit créer une notification pour le
+/// destinataire local (réponse, mention, favori ou partage d'une de ses
+/// publications).
+pub(crate) fn notification_for_activity(
+    actor: &crate::store::Actor,
+    activity: &Value,
+) -> Option<(String, Option<String>)> {
+    match activity["type"].as_str()? {
+        "Like" | "Announce" => {
+            let target = activity.get("object").and_then(first_target_id)?;
+            let owned = actor.outbox.iter().any(|record| {
+                record.activity["type"].as_str() == Some("Create")
+                    && record.activity["object"]["id"].as_str() == Some(target.as_str())
+            });
+            if !owned {
+                return None;
+            }
+            let kind = if activity["type"].as_str() == Some("Like") {
+                "like"
+            } else {
+                "boost"
+            };
+            Some((kind.to_string(), Some(target)))
+        }
+        "Create" => {
+            let object = activity.get("object").filter(|value| value.is_object())?;
+            let object_id = object["id"].as_str()?.to_string();
+            if let Some(parent) = object.get("inReplyTo").and_then(first_target_id) {
+                let owns_parent = actor.outbox.iter().any(|record| {
+                    record.activity["type"].as_str() == Some("Create")
+                        && record.activity["object"]["id"].as_str() == Some(parent.as_str())
+                });
+                if owns_parent {
+                    return Some(("reply".to_string(), Some(object_id)));
+                }
+            }
+            let tagged = object
+                .get("tag")
+                .and_then(Value::as_array)
+                .map(|tags| {
+                    tags.iter().any(|tag| {
+                        tag["type"].as_str() == Some("Mention")
+                            && tag["href"].as_str() == Some(actor.id.as_str())
+                    })
+                })
+                .unwrap_or(false);
+            let addressed = addresses(activity)
+                .iter()
+                .chain(addresses(object).iter())
+                .any(|address| address == &actor.id);
+            if tagged || addressed {
+                return Some(("mention".to_string(), Some(object_id)));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn is_public(activity: &Value) -> bool {
