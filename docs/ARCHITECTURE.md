@@ -1,40 +1,50 @@
 # Architecture
 
-Ce document décrit l'état **M0** (spike d'interop au sens XP) et l'arborescence cible. Il
-complète `docs/PROTOCOL.md`, qui est le contrat protocolaire.
+Ce document décrit l'organisation du projet fedivers (serveur + PWA,
+client/serveur) et le rôle de chaque dossier. Il complète
+`docs/PROTOCOL.md`, qui est le contrat protocolaire.
 
 ## Vue d'ensemble
 
 ```
-┌──────────────────────────┐          ┌───────────────────────────┐
-│ PWA (M4, Rust/WASM)      │          │ Relais (M2, Rust/axum)     │
-│ • clé Ed25519            │  HTTPS   │ • acteur AP + clé RSA      │
-│ • archive IndexedDB      │ ───────► │ • inbox/outbox éphémères   │
-│ • signe les objets       │ ◄─────── │ • vérifie et délivre       │
-└──────────────────────────┘          └─────────────┬─────────────┘
+┌──────────────────────────┐          ┌──────────────────────────────┐
+│ PWA (Leptos/WASM)        │          │ Serveur fedivers (Rust/axum) │
+│ • jeton de session       │  HTTPS   │ • acteur AP                  │
+│ • pas de clé privée      │ ───────► │ • clés Ed25519 + RSA         │
+│ • envoie les actions     │ ◄─────── │ • SQLite WAL persistant      │
+└──────────────────────────┘          └──────────────┬───────────────┘
                                                      │ ActivityPub
                                                      ▼
                                         ┌───────────────────────────┐
-                                        │ Mastodon / autres relais   │
+                                        │ Mastodon / autres serveurs │
                                         └───────────────────────────┘
+        Navigateur ──► nginx ──► page de profil HTML (statique)
+                          └──────► /api/public/* + documents ActivityPub
 ```
+
+La page de profil publique est une vue statique servie par nginx ; toutes les
+données (publications, abonnés, contexte des discussions, aperçus Open Graph)
+sont lues depuis le serveur et stockées dans sa base SQLite.
 
 Deux signatures se superposent :
 
 ```
-objet signé par Alice (Ed25519)  →  le relais vérifie  →  requête signée par le relais (RSA)  →  Mastodon
+action authentifiée par la session  →  le serveur signe l'objet (Ed25519) et la requête HTTP (RSA)  →  Mastodon
 ```
 
-Le relais ne peut pas forger un post valide sans la clé de l'utilisateur. Il peut
-seulement transporter, retarder ou censurer.
+Le serveur détient donc la clé d'identité Ed25519 du compte et peut agir en son
+nom : c'est le compromis du modèle « compte serveur ». En contrepartie, les
+données et les clés sont sauvegardées avec le serveur, et la connexion se fait
+par lien DeltaChat/courriel sur n'importe quel appareil sans transfert de clé.
 
-## Arborescence M0
+## Arborescence
 
 ```
 fedivers/
-├── Cargo.toml / Cargo.lock     workspace Rust (m0 + fedivers-core)
+├── Cargo.toml / Cargo.lock     workspace Rust
+├── Dockerfile                  image du serveur (binaire fedivers)
 ├── README.md                   point d'entrée
-├── .env.example                variables du relais M0
+├── .env.example                variables du serveur (FEDIVERS_*)
 ├── .gitignore / .dockerignore
 │
 ├── docs/
@@ -43,40 +53,58 @@ fedivers/
 │   └── interop-report.md       résultats des scénarios Mastodon
 │
 ├── crates/
-│   ├── fedivers-core/          cœur partagé relais + client
-│   │   └── src/{keys,proof,httpsig}.rs
-│   ├── fedivers-crypto/        appairage chiffré (Argon2id + XChaCha20)
-│   ├── fedivers-client/        API client, identité, activités (natif/WASM)
+│   ├── fedivers-core/          cœur partagé serveur + PWA (natif/WASM)
+│   │   └── src/{keys,proof,httpsig,markdown,client}.rs
+│   ├── fedivers-server/        serveur ActivityPub + API client/PWA
+│   │   ├── Cargo.toml
+│   │   ├── src/
+│   │   │   ├── lib.rs          modules + démarrage du serveur HTTP
+│   │   │   ├── main.rs         binaire `fedivers` (serveur par défaut)
+│   │   │   ├── cli.rs          sous-commandes d'administration/test
+│   │   │   ├── config.rs       variables FEDIVERS_*
+│   │   │   ├── store.rs        cache mémoire hydraté depuis SQLite
+│   │   │   ├── db.rs           persistance SQLite (WAL)
+│   │   │   ├── federation.rs   fetch, vérification, livraison, cache objets
+│   │   │   └── routes/
+│   │   │       ├── mod.rs      routeur, erreurs, utilitaires partagés
+│   │   │       ├── discovery.rs  WebFinger, NodeInfo, documents ActivityPub
+│   │   │       ├── inbox.rs    fédération entrante (Follow, Undo, Create…)
+│   │   │       ├── accounts.rs comptes, sessions, connexion courriel
+│   │   │       ├── feed.rs     inbox/outbox, timeline, aperçus, enrichissement
+│   │   │       ├── social.rs   recherche, réactions, profils, comptes liés
+│   │   │       ├── pages.rs    fils, tags, API publique, page discussion
+│   │   │       └── admin.rs    following interne, résolution, médias, création
+│   │   ├── examples/fetch_signed.rs
+│   │   └── tests/
+│   │       ├── api.rs          API locale + inbox mock
+│   │       ├── client.rs       tests du client partagé
+│   │       ├── inbound.rs      Follow entrant, anti-replay, altération
+│   │       └── two_relays.rs   fédération entre deux instances
 │   └── fedivers-web/           PWA Leptos CSR
 │
 ├── web-dist/                   statique PWA + pkg wasm (pkg ignoré)
-
-├── m0/                         relais M0 + CLI de test
-│   ├── Cargo.toml
-│   ├── Dockerfile
-│   ├── src/
-│   │   ├── lib.rs              réexporte fedivers-core
-│   │   ├── main.rs             binaire serveur + purge périodique
-│   │   ├── config.rs           variables M0_*
-│   │   ├── store.rs            cache mémoire hydraté depuis SQLite
-│   │   ├── db.rs               persistance SQLite (acteurs, abonnés, activités)
-│   │   ├── federation.rs       fetch, vérification, livraison
-│   │   ├── routes.rs           surface HTTP ActivityPub + API client
-│   │   └── bin/m0_cli.rs       simule la PWA
-│   └── tests/
-│       ├── api.rs              API locale + inbox mock
-│       ├── inbound.rs          Follow entrant, anti-replay, altération
-│       └── two_relays.rs       fédération entre deux relais
 │
-├── deploy/m0/                  laboratoire de dev, pas la production
-│   ├── compose.yaml            Mastodon + Postgres + Redis + Caddy + m0
+├── deploy/dev/                 laboratoire de dev, pas la production
+│   ├── compose.yaml            Mastodon + Postgres + Redis + Caddy + serveur
 │   ├── Caddyfile               TLS et routage des deux domaines
 │   ├── .env.production.example configuration Mastodon attendue
 │   ├── README.md
-│   └── certs/ + .env.production   générés, ignorés
+│   └── certs/ + .env.production générés, ignorés
+│
+├── deploy/server/              déploiement réel fedivers.veloinfo.quebec
+│   ├── run-server.sh           conteneur serveur, volume Docker
+│   ├── server.env.example      variables de production (rétention longue)
+│   ├── certbot.sh              certificat Let's Encrypt
+│   ├── mailer.py               envoi DeltaChat/SMTP de mail_outbox
+│   └── nginx/
+│       ├── fedivers.veloinfo.quebec.conf   TLS, /app, page de profil, API
+│       ├── fedivers.veloinfo.quebec.http.conf  bootstrap ACME
+│       ├── fedivers-index.html             page d'accueil
+│       └── fedivers-profile.html           page de profil publique (JS)
 │
 └── scripts/
-    ├── smoke.sh                M0 seul, sans conteneur
+    ├── smoke.sh                serveur seul, sans conteneur
+    ├── build-web.sh            build wasm + service worker versionné
     ├── gen-dev-certs.sh        CA + certificats + bundle CA
     ├── gen-mastodon-env.sh     secrets, VAPID, LOCAL_DOMAIN
     ├── mastodon-up.sh          monte la pile Compose
@@ -93,12 +121,18 @@ passe ou casse avec Mastodon.
 
 ### `crates/fedivers-core/`
 
-Le cœur partagé entre le relais et le futur client/WASM :
+Le cœur partagé entre le serveur et la PWA/WASM :
 
 - `keys.rs` : identité Ed25519, Multikey, clés de transport RSA (feature
   `transport`, désactivable pour le client) ;
 - `proof.rs` : FEP-8b32 `eddsa-jcs-2022`, vecteurs officiels ;
-- `httpsig.rs` : signature/vérification HTTP draft-cavage (RSA sous `transport`).
+- `httpsig.rs` : signature/vérification HTTP draft-cavage (RSA sous `transport`) ;
+- `markdown.rs` : rendu Markdown → HTML ;
+- `client.rs` : client HTTP de l'API fedivers (`Client::from_session`,
+  `register_server`, `post`, `resolve`, `follow`, `search`, `thread`,
+  `upload_media`, `update_profile`, `timeline`, `outbox`, `inbox`). Compile en
+  natif et en WASM (`reqwest`/fetch). L'ancien mode `Client::new` signé côté
+  client existe encore pour la CLI et les tests.
 
 Vérification WASM :
 
@@ -106,58 +140,92 @@ Vérification WASM :
 cargo check -p fedivers-core --no-default-features --target wasm32-unknown-unknown
 ```
 
-### `crates/fedivers-client/`, `fedivers-web/` et `fedivers-crypto/`
+### `crates/fedivers-web/`
 
-- `fedivers-crypto` : `seal`/`open` (Argon2id 32 MiB × 3, XChaCha20-Poly1305),
-  utilisé pour le blob d'appairage entre appareils.
-- `fedivers-client` : `Client::register_async`, `post`, `resolve`, `follow`,
-  `search`, `thread`, `upload_media`, `update_profile`, `timeline`, `outbox`,
-  `inbox`, auth challenge/session, signatures FEP-8b32. Compile en natif et en
-  WASM (`reqwest`/fetch).
-- `fedivers-web` : PWA Leptos CSR. Onboarding, import d'une clé existante,
-  identité locale IndexedDB sans phrase secrète (modèle Delta Chat),
-  appairage d'un second appareil par code éphémère, recherche de comptes,
-  composition en Markdown, timeline d'accueil (posts locaux + outbox des
-  comptes suivis), fils de discussion, images et avatars, profil éditable
-  (nom, description Markdown, avatar, bannière), synchronisé au retour sur
-  l'onglet et toutes les 60 s, export de clé, manifest + service worker.
-- `web-dist/` : `index.html`, manifest, `sw.template.js`, icônes et `pkg/`
-  généré par `wasm-pack` (ignoré par git). `build-web.sh` génère `sw.js` avec
-  une version de cache dérivée du wasm.
+PWA Leptos CSR. Onboarding, création de compte côté serveur, connexion par
+lien DeltaChat/courriel, recherche de comptes, composition en Markdown avec
+aperçu, timeline d'accueil (posts locaux + outbox des comptes suivis), résumés
+de discussions avec liens directs, fils de discussion, images et avatars,
+profil éditable (nom, description Markdown, avatar, bannière), synchronisé au
+retour sur l'onglet et toutes les 15 s, manifest + service worker. Le
+navigateur ne stocke qu'un jeton de session et les clés temporaires
+`localStorage` de la confirmation en cours.
+- `web-dist/` : `index.html`, `confirm.html` (page de confirmation autonome),
+  manifest, `sw.template.js`, icônes et `pkg/` généré par `wasm-pack` (ignoré
+  par git). `build-web.sh` génère `sw.js` avec une version de cache dérivée du
+  wasm.
 
-Plusieurs appareils peuvent partager la même identité via un code
-d'appairage : le premier client chiffre l'identité avec un code de 80 bits,
-le relais ne stocke que le blob chiffré pendant 10 minutes, et le second
-client le récupère une seule fois. Les deux clients ont ensuite leurs propres
-jetons de session et voient les mêmes files côté relais.
+Connexion multi-appareil : il n'y a plus d'identité à transférer. Un même
+compte peut ouvrir une session sur plusieurs appareils via un lien
+DeltaChat/courriel. Le message contient le lien et un code de confirmation.
+`confirm.html` confirme auprès du serveur, écrit `{actor, token, ...}` dans
+`localStorage` sous `fedivers-email-confirmed-<jeton>`, puis se ferme ; la
+fenêtre d'origine (qui a enregistré `fedivers-email-pending` dans
+`localStorage`) poll toutes les 600 ms et reprend la session. Sur un autre
+appareil, le code du message est demandé par la page de confirmation.
 
-Limites de la PWA : identité non chiffrée au repos (comme Delta Chat, elle
-repose sur le verrouillage de l'appareil) ; exporter la clé avant de vider les
-données du site. La timeline et les files vivent encore sur le relais, pas
+Limites de la PWA : la timeline et les files vivent sur le serveur, pas
 d'archive locale synchronisée hors ligne. Timeline limitée à la première page
-de chaque outbox suivie (cache relais 60 s), pas encore de désabonnement, de
-médias ni de DM.
+de chaque outbox suivie (cache serveur), pas encore de DM.
 
-### `m0/`
+### `crates/fedivers-server/`
 
-Le relais et sa CLI. Il réexporte `fedivers-core` et garde le code spécifique :
+Le serveur et son binaire `fedivers`. `main.rs` sans sous-commande démarre le
+serveur HTTP ; `cli.rs` expose les sous-commandes d'administration/test
+(`keygen`, `register`, `post`, `inbox`, `timeline`, `preview`, `profile`,
+`thread`, `resolve`, `actor`, `follow`, `move`).
 
-| Module | Futur crate |
+Les routes sont découpées par domaine dans `src/routes/` (voir
+l'arborescence). `store.rs` est le cache mémoire ; `db.rs` persiste dans SQLite
+(WAL) sous `FEDIVERS_DATA_DIR` :
+
+| Table | Contenu |
 |---|---|
-| `store.rs`, `db.rs`, `federation.rs`, `routes.rs` | `fedivers-relay` |
-| `bin/m0_cli.rs` | `fedivers-client` + PWA |
-| `tests/` | `fedivers-e2e` |
+| `actors` | acteurs locaux, profil, clé Ed25519 publique (`identity`), clé de signature privée serveur (`identity_secret`), clé RSA de transport |
+| `followers`, `following` | abonnés/abonnements (actor ID, inbox, follow ID) |
+| `activities` | activités outbox/inbox complètes (JSON) |
+| `follower_profiles` | nom, handle et avatar des abonnés distants (enrichis à la demande) |
+| `remote_objects` | cache des objets ActivityPub distants (contexte des fils, ancêtres) |
+| `legacy_objects` | correspondance anciennes URLs importées → objets locaux |
+| `link_previews` | aperçus Open Graph / Twitter Card mis en cache (y compris échecs) |
+| `sessions` | jetons de session serveur (acteur, expiration) pour survivre aux redémarrages |
+| `thread_cache` | fils assemblés et enrichis, TTL 7 jours, invalidés lors des nouvelles activités |
+| `mail_outbox` | courriels de confirmation en attente d'envoi |
+| `message_fts`, `message_tags` | index de recherche plein texte et tags |
 
-`store.rs` est le cache mémoire ; `db.rs` persiste acteurs, abonnés, following
-et activités dans SQLite (WAL) sous `M0_DATA_DIR`. Au démarrage, le cache est
-hydraté depuis la base. Seules les sessions et challenges restent éphémères.
+Au démarrage, le cache est hydraté depuis la base, y compris les sessions non
+expirées. Les acteurs sans `identity_secret` sont migrés : le serveur cherche
+`/data/{utilisateur}.identity.key` (doit correspondre à la clé publique
+existante), sinon il génère une nouvelle paire Ed25519 et met à jour l'acteur.
+Challenges, nonces, timeline et cache d'acteurs distants restent en mémoire ;
+les médias sont dans `/data/media`.
 
-### `deploy/m0/`
+### Page de profil publique
+
+`deploy/server/nginx/fedivers-profile.html` est une page HTML/JS statique
+servie par nginx sur `/users/{nom}` quand le navigateur demande `text/html`
+(sans `application/activity+json` ni `application/ld+json`). Les clients
+ActivityPub reçoivent toujours le document JSON du serveur. La page lit :
+
+- `/users/{nom}` et `/users/{nom}/outbox` (documents ActivityPub) ;
+- `/api/public/followers?username=…` — liste des abonnés enrichie depuis
+  `follower_profiles` (les profils manquants sont récupérés et stockés) ;
+- `/api/public/thread?id=…` — contexte/ancêtres d'un objet local ; le serveur
+  met les objets distants en cache et rattache une réponse à une nouvelle via
+  `legacy_objects` ou l'identifiant local parent ;
+- `/api/public/preview?url=…` — lecture des balises Open Graph/Twitter et
+  mise en cache dans `link_previews`.
+
+La page regroupe les fils de discussion, rattache les discussions à leur
+nouvelle quand c'est possible, affiche les abonnés au clic sur le compteur et
+ajoute les aperçus de liens.
+
+### `deploy/dev/`
 
 Un laboratoire d'interop, pas un déploiement de production :
 
 - `compose.yaml` : `db`, `redis`, `web`, `streaming`, `sidekiq` (Mastodon),
-  `m0` (le relais) et `caddy` (TLS) ;
+  `server` (le serveur fedivers) et `caddy` (TLS) ;
 - `Caddyfile` : termine TLS pour `mastodon.test` et `relay.test` ;
 - `certs/` et `.env.production` : générés localement, jamais commités ;
 - Podman Compose par défaut ; Docker Compose supporté. Le compose publie un
@@ -165,63 +233,64 @@ Un laboratoire d'interop, pas un déploiement de production :
   terminé par un ingress externe** qui forwarde `mastodon.test` et `relay.test`
   vers `127.0.0.1:8443`. Les URLs publiques sont donc sans port (`https://relay.test`).
 
+### `deploy/server/`
+
+Le déploiement réel sur `fedora@veloinfo.quebec` :
+
+- `run-server.sh` : conteneur `fedivers-server` sur `127.0.0.1:8443`, volume
+  Docker persistant (reprise du volume historique `fedivers-m0-data` s'il
+  existe), lecture seule ;
+- `server.env.example` : variables `FEDIVERS_*` de production ;
+- `mailer.py` : envoi des messages de `mail_outbox` via DeltaChat/SMTP ;
+- `certbot.sh` et `nginx/` : TLS, PWA `/app/`, page de profil, API.
+
 ### `scripts/`
 
 Outils de développement, pas du code produit :
 
-- `smoke.sh` : M0 seul en HTTP, crée Alice, publie, relit la file ;
+- `smoke.sh` : serveur seul en HTTP, crée Alice, publie, relit la file ;
 - `gen-dev-certs.sh` : CA, certificats, `ca-bundle.pem` (CA système + locale) ;
 - `gen-mastodon-env.sh` : secrets Rails, Active Record, VAPID, `LOCAL_DOMAIN` ;
 - `mastodon-up.sh` : détecte Podman/Docker, choisit le port, migre, crée `bob` ;
 - `interop-check.sh` : résolution WebFinger, Follow, post, réponse, clés
-  FEP-521a en base, absence d'IP dans les logs.
+  FEP-521a en base, absence d'IP dans les logs ;
+- `build-web.sh` : build `wasm-pack` de la PWA + service worker.
 
 ### Racine
 
-`Cargo.toml` est le workspace (`members = ["m0"]` aujourd'hui). `target/` est
-le cache de compilation. `.jj/` et `.git/` sont les métadonnées de version.
-
-## Arborescence cible
-
-```
-crates/
-  fedivers-core/     types ActivityStreams, JCS, preuves, HTTP Sig (WASM-safe)
-  fedivers-crypto/   clés, coffre local, E2EE
-  fedivers-client/   sync, IndexedDB, déduplication (WASM)
-  fedivers-relay/    binaire axum + SQLite
-  fedivers-web/      PWA Leptos
-  fedivers-crypto/   appairage et sauvegardes chiffrées
-  fedivers-cli/      admin : invitations, purge, stats
-  fedivers-e2e/      interop Mastodon + tests bout en bout
-deploy/
-  dev/               Mastodon + relais (ce qu'on a aujourd'hui)
-  relay/             déploiement production du relais
-```
-
-`m0/` n'est pas un prototype conservé à côté : c'est la maquette dont on
-extrait les morceaux en M1/M2.
+`Cargo.toml` est le workspace (`fedivers-core`, `fedivers-server`,
+`fedivers-web`). `target/` est le cache
+de compilation. `.jj/` et `.git/` sont les métadonnées de version.
+`Dockerfile` construit l'image de production du serveur.
 
 ## Trajet d'une publication
 
-1. La PWA (ou `m0_cli`) construit une `Note` et un `Create`.
-2. Elle signe les deux avec la clé Ed25519 de l'utilisateur (FEP-8b32).
-3. Elle `POST /api/outbox` sur le relais.
-4. Le relais vérifie la preuve, stocke, puis signe la requête HTTP avec la clé
-   RSA du relais.
-5. Il livre aux inbox des abonnés ; Mastodon vérifie la signature HTTP **et** la
-   preuve de contenu.
-6. Une réponse revient dans l'inbox du relais ; le relais vérifie la signature
-   HTTP de Mastodon.
-7. Le client récupère la réponse via l'API et l'affiche.
+1. La PWA construit une `Note` et un `Create` (sans preuve) et les envoie avec
+   `Authorization: Bearer <jeton de session>` sur `POST /api/outbox`.
+2. Le serveur authentifie la session, vérifie que l'acteur correspond, signe
+   l'activité et l'objet avec la clé Ed25519 du compte (FEP-8b32), puis signe
+   la requête HTTP avec sa clé RSA de transport.
+3. Il stocke l'activité et livre aux inbox des abonnés ; Mastodon vérifie la
+   signature HTTP **et** la preuve de contenu.
+4. Une réponse revient dans l'inbox du serveur ; le serveur vérifie la
+   signature HTTP de Mastodon.
+5. Le client récupère la réponse via l'API et l'affiche.
+
+L'ancien mode (objet et activité signés par le client puis vérifiés par le
+serveur) reste implémenté pour la CLI et les tests.
 
 ## Où sont les secrets
 
-| Secret | Emplacement | Le relais le voit ? |
+| Secret | Emplacement | Le serveur le voit ? |
 |---|---|---|
-| clé d'identité Ed25519 | application | non |
-| clé de transport RSA | relais | oui (c'est la sienne) |
-| archive des posts/DM | application | non pour les DM (E2EE à venir) |
-| jetons de session | mémoire du relais | oui, éphémère |
+| clé d'identité Ed25519 privée | serveur (table `actors.identity_secret`, migration `/data/{user}.identity.key`) | oui (c'est la sienne) |
+| clé de transport RSA privée | serveur (`/data/{user}.transport.pem` + table `actors`) | oui (c'est la sienne) |
+| posts publics et état de fédération | SQLite du serveur (`/data/relay.db`) | oui (contenu public) |
+| DM chiffrés | application (E2EE à venir) | non pour le contenu (métadonnées visibles) |
+| jetons de session | table `sessions` du serveur + navigateur (`localStorage`) | oui, 24 h, survit aux redémarrages |
+| confirmation en cours | `localStorage` du navigateur (`fedivers-email-pending`, `fedivers-email-confirmed-<jeton>`) | non |
 
-C'est le modèle « Delta Chat » : l'identité et l'archive vivent dans
-l'application, le relais n'est qu'un tampon protocolaire ActivityPub.
+Le serveur détient les clés de signature des comptes et peut donc publier en
+leur nom ; il conserve aussi toutes les données nécessaires à l'hébergement et
+à la fédération. En cas de compromission du serveur, les comptes sont
+compromis : sauvegarde et protection du serveur sont critiques.

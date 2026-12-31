@@ -34,6 +34,7 @@
           let reloading = false;
           navigator.serviceWorker.addEventListener('controllerchange', () => {
             if (!hadController || reloading) return;
+            if (/[?&](email_login|email_link)=/.test(window.location.search)) return;
             reloading = true;
             window.location.reload();
           });

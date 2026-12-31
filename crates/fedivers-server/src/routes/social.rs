@@ -1,0 +1,591 @@
+use super::*;
+
+#[derive(Deserialize)]
+pub(crate) struct PreviewQuery {
+    pub(crate) url: String,
+}
+
+pub(crate) async fn api_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<PreviewQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    if is_actor_profile_url(&query.url) || is_hashtag_url(&query.url) {
+        return Ok(Json(json!({ "preview": Value::Null })));
+    }
+    if let Ok(Some(cached)) = state.db.get_link_preview(&query.url) {
+        if !cached.is_null() {
+            return Ok(Json(json!({ "preview": cached })));
+        }
+    }
+    let mut preview = fetch_preview(&state, &query.url).await;
+    if preview.is_none() {
+        if let Ok(Some(item)) = state.db.find_timeline_item_containing(&query.url) {
+            let object = item.get("object").unwrap_or(&item);
+            preview = mastodon_card_preview(&state, object, &query.url).await;
+            if preview.is_none() {
+                preview = content_card_preview(object, &query.url);
+            }
+        }
+    }
+    if let Some(value) = preview.as_ref() {
+        if let Err(error) = state.db.upsert_link_preview(&query.url, value) {
+            tracing::debug!(url = %query.url, %error, "aperçu non persisté");
+        }
+    }
+    Ok(Json(json!({ "preview": preview })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReactionsQuery {
+    pub(crate) object: String,
+    pub(crate) kind: String,
+}
+
+/// Mastodon n'expose pas les éléments de ses collections AP `likes`/`shares`
+/// (seulement `totalItems`). On utilise son API REST publique quand c'est un
+/// statut Mastodon.
+pub(crate) async fn mastodon_reactions(state: &AppState, object: &Value, kind: &str) -> Option<Vec<Value>> {
+    let url = object["url"].as_str().or_else(|| object["id"].as_str())?;
+    let parsed = url::Url::parse(url).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    let status_id = parsed.path_segments()?.next_back()?.to_string();
+    if status_id.is_empty() || !status_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let endpoint = if kind == "likes" {
+        "favourited_by"
+    } else {
+        "reblogged_by"
+    };
+    let api = url::Url::parse(&format!(
+        "{origin}/api/v1/statuses/{status_id}/{endpoint}?limit=80"
+    ))
+    .ok()?;
+    federation::check_url(state, &api).await.ok()?;
+    let response = state
+        .http
+        .get(api)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response.bytes().await.ok()?;
+    let accounts: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    let host = parsed.host_str().unwrap_or("");
+    Some(
+        accounts
+            .iter()
+            .filter_map(|account| {
+                let actor = account["url"].as_str()?.to_string();
+                let acct = account["acct"].as_str().unwrap_or("");
+                let handle = if acct.contains('@') {
+                    format!("@{acct}")
+                } else if host.is_empty() {
+                    format!("@{acct}")
+                } else {
+                    format!("@{acct}@{host}")
+                };
+                Some(json!({
+                    "actor": actor,
+                    "handle": handle,
+                    "name": account["display_name"].as_str(),
+                    "icon": account["avatar"].as_str(),
+                }))
+            })
+            .collect(),
+    )
+}
+
+/// Liste les comptes ayant aimé (`likes`) ou partagé (`shares`) un objet.
+pub(crate) async fn api_reactions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ReactionsQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    if query.kind != "likes" && query.kind != "shares" {
+        return Err(AppError::bad("type de réaction invalide"));
+    }
+
+    let object = federation::fetch_object(&state, &query.object)
+        .await
+        .map_err(|error| AppError::bad(format!("objet indisponible : {error}")))?;
+
+    if let Some(items) = mastodon_reactions(&state, &object, &query.kind).await {
+        return Ok(Json(json!({ "items": items })));
+    }
+
+    let local_prefix = format!("{}/", state.config.base_url);
+    let mut actors = Vec::new();
+    if query.object.starts_with(&local_prefix) {
+        for actor in state.all_actors().await {
+            let actor = actor.lock().await;
+            for record in actor.outbox.iter().chain(actor.inbox.iter()) {
+                let activity = &record.activity;
+                let matches = if query.kind == "likes" {
+                    activity["type"].as_str() == Some("Like")
+                } else {
+                    activity["type"].as_str() == Some("Announce")
+                };
+                if matches && activity["object"].as_str() == Some(query.object.as_str()) {
+                    if let Some(actor_id) = activity["actor"].as_str() {
+                        actors.push(actor_id.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        let key = if query.kind == "likes" {
+            "likes"
+        } else {
+            "shares"
+        };
+        if let Some(collection) = object.get(key) {
+            for item in federation::fetch_collection(&state, collection).await? {
+                let actor_id = item
+                    .as_str()
+                    .or_else(|| item["actor"].as_str())
+                    .or_else(|| item["id"].as_str())
+                    .map(str::to_string);
+                if let Some(actor_id) = actor_id {
+                    actors.push(actor_id);
+                }
+            }
+        }
+    }
+
+    actors.sort();
+    actors.dedup();
+    actors.truncate(100);
+
+    let mut cache: HashMap<String, Value> = HashMap::new();
+    let mut items = Vec::new();
+    for actor_id in actors {
+        let meta = actor_metadata(&state, &actor_id, &mut cache).await;
+        items.push(json!({
+            "actor": actor_id,
+            "handle": actor_address(&actor_id),
+            "name": meta.as_ref().and_then(|meta| meta.get("name")).cloned(),
+            "icon": meta.as_ref().and_then(|meta| meta.get("icon")).cloned(),
+        }));
+    }
+
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProfileQuery {
+    pub(crate) actor: String,
+}
+
+pub(crate) async fn api_linked_accounts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let actor = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let actor_id = actor.lock().await.id.clone();
+    let ids = state
+        .db
+        .linked_actors_for_actor(&actor_id)
+        .map_err(AppError::internal)?;
+    let mut items = Vec::new();
+    for id in ids {
+        let username = id.rsplit('/').next().unwrap_or("").to_string();
+        let name = if let Some(handle) = state.actor_by_id(&id).await {
+            let actor = handle.lock().await;
+            actor
+                .display_name
+                .clone()
+                .unwrap_or_else(|| actor.username.clone())
+        } else {
+            username.clone()
+        };
+        items.push(json!({ "actor": id, "username": username, "name": name }));
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SwitchAccountRequest {
+    pub(crate) actor: String,
+}
+
+pub(crate) async fn api_switch_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<SwitchAccountRequest>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let actor = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let actor_id = actor.lock().await.id.clone();
+    let target = request.actor.trim().to_string();
+    let linked = state
+        .db
+        .linked_actors_for_actor(&actor_id)
+        .map_err(AppError::internal)?;
+    if !linked.iter().any(|id| id == &target) {
+        return Err(AppError::bad("compte non lié à cette adresse"));
+    }
+    let (session_token, expires) = create_session(&state, &target).await;
+    Ok(Json(json!({
+        "actor": target,
+        "token": session_token,
+        "expiresAt": expires.to_rfc3339_opts(SecondsFormat::Secs, true),
+    })))
+}
+
+pub(crate) async fn api_emails(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let actor = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let actor_id = actor.lock().await.id.clone();
+    let items: Vec<Value> = state
+        .db
+        .emails_for_actor(&actor_id)
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(|(email, verified_at)| {
+            json!({
+                "email": email,
+                "verifiedAt": verified_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// Profil normalisé d'un acteur local ou distant, pour l'écran de profil PWA.
+pub(crate) async fn api_profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ProfileQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let local = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    if query.actor.trim().is_empty() {
+        return Err(AppError::bad("acteur absent"));
+    }
+
+    let remote = federation::resolve_actor(&state, &query.actor)
+        .await
+        .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?;
+    let following = local.lock().await.following.contains(&remote.id);
+
+    let (posts, followers, following_count) =
+        if let Some(handle) = state.actor_by_id(&remote.id).await {
+            let handle = handle.lock().await;
+            let posts = handle
+                .outbox
+                .iter()
+                .filter(|record| record.activity["type"].as_str() == Some("Create"))
+                .count() as u64;
+            (
+                posts,
+                handle.followers.len() as u64,
+                handle.following.len() as u64,
+            )
+        } else {
+            let fetch_total = |url: Option<&String>| {
+                let state = state.clone();
+                let url = url.cloned();
+                async move {
+                    let Some(url) = url else {
+                        return 0;
+                    };
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        federation::collection_total(&state, &json!(url)),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+                }
+            };
+            tokio::join!(
+                fetch_total(remote.outbox.as_ref()),
+                fetch_total(remote.followers.as_ref()),
+                fetch_total(remote.following.as_ref()),
+            )
+        };
+
+    Ok(Json(json!({
+        "actor": remote.id,
+        "name": remote.name,
+        "handle": actor_address(&remote.id),
+        "summary": remote.summary,
+        "icon": remote.icon,
+        "image": remote.header,
+        "following": following,
+        "counts": {
+            "posts": posts,
+            "followers": followers,
+            "following": following_count,
+        },
+    })))
+}
+
+pub(crate) async fn api_profile_posts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ProfileQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+
+    let remote = federation::resolve_actor(&state, &query.actor)
+        .await
+        .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?;
+    let mut items = federation::fetch_outbox(&state, &remote.id)
+        .await
+        .map_err(|error| AppError::bad(format!("publications indisponibles : {error}")))?;
+
+    let mut actors: HashMap<String, Value> = HashMap::new();
+    for item in &mut items {
+        if item["type"].as_str() == Some("Announce") {
+            if let Some(actor) = item["actor"].as_str().map(str::to_string) {
+                if let Some(meta) = actor_metadata(&state, &actor, &mut actors).await {
+                    item["_actor"] = meta;
+                }
+            }
+            let target = item["object"].as_str().map(str::to_string);
+            if let Some(target) = target {
+                if let Ok(mut boosted) = federation::fetch_object(&state, &target).await {
+                    enrich_object(&state, &mut boosted, &mut actors).await;
+                    item["_object"] = boosted;
+                }
+            }
+            continue;
+        }
+        if item["type"].as_str() == Some("Create") {
+            if let Some(object) = item.get_mut("object") {
+                enrich_object(&state, object, &mut actors).await;
+            }
+        }
+    }
+
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchQuery {
+    pub(crate) q: String,
+}
+
+pub(crate) fn actor_address(actor_id: &str) -> String {
+    let Ok(url) = url::Url::parse(actor_id) else {
+        return actor_id.to_string();
+    };
+    let user = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or(actor_id);
+    match url.host_str() {
+        Some(host) => format!("@{user}@{host}"),
+        None => format!("@{user}"),
+    }
+}
+
+/// Recherche un compte : handle/URL exact, ou nom d'utilisateur local.
+pub(crate) async fn api_search(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let local = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let following = local.lock().await.following.clone();
+
+    let q = query.q.trim();
+    if q.is_empty() || q.chars().count() > 200 {
+        return Err(AppError::bad("recherche vide ou trop longue"));
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
+    let looks_like_actor = q.starts_with('@')
+        || q.contains("://")
+        || (q.contains('@') && !q.contains(char::is_whitespace));
+
+    if looks_like_actor {
+        if let Ok(remote) = federation::resolve_actor(&state, q).await {
+            if seen.insert(remote.id.clone()) {
+                items.push(json!({
+                    "actor": remote.id,
+                    "name": remote.name,
+                    "handle": actor_address(&remote.id),
+                    "icon": remote.icon,
+                    "local": false,
+                    "following": following.contains(&remote.id),
+                }));
+            }
+        }
+    }
+
+    let needle = q.trim_start_matches('@').to_lowercase().replace(' ', "_");
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        if !actor.username.to_lowercase().contains(&needle) {
+            continue;
+        }
+        if !seen.insert(actor.id.clone()) {
+            continue;
+        }
+        items.push(json!({
+            "actor": actor.id,
+            "name": actor.display_name.clone().unwrap_or_else(|| actor.username.clone()),
+            "handle": actor_address(&actor.id),
+            "icon": actor.avatar_url.clone(),
+            "local": true,
+            "following": following.contains(&actor.id),
+        }));
+    }
+
+    let needle_text = q.trim().trim_start_matches('@').to_lowercase();
+    let mut statuses_matches: Vec<Value> = Vec::new();
+    let mut seen_status_ids: HashSet<String> = HashSet::new();
+    let mut hashtags: HashMap<String, u64> = HashMap::new();
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        let meta = json!({
+            "name": actor.display_name.clone().unwrap_or_else(|| actor.username.clone()),
+            "icon": actor.avatar_url,
+        });
+        for record in &actor.outbox {
+            if record.activity["type"].as_str() != Some("Create") {
+                continue;
+            }
+            let Some(note) = record.activity.get("object").filter(|value| value.is_object()) else {
+                continue;
+            };
+            if note["type"].as_str() != Some("Note") {
+                continue;
+            }
+            let content = note["content"].as_str().unwrap_or("");
+            let plain = html_text_lines(content).join(" ").to_lowercase();
+            let mut found_tags = Vec::new();
+            for word in plain.split_whitespace() {
+                if let Some(tag) = word.strip_prefix('#') {
+                    let tag: String = tag
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if !tag.is_empty() {
+                        *hashtags.entry(tag.clone()).or_insert(0) += 1;
+                        found_tags.push(tag);
+                    }
+                }
+            }
+            let matches_text = !needle_text.is_empty()
+                && (plain.contains(&needle_text)
+                    || found_tags.iter().any(|tag| tag.contains(needle_text.trim_start_matches('#'))));
+            if matches_text {
+                let object_id = note["id"].as_str().unwrap_or("").to_string();
+                if object_id.is_empty() || seen_status_ids.insert(object_id) {
+                    let mut object = note.clone();
+                    object["_actor"] = meta.clone();
+                    statuses_matches.push(object);
+                }
+            }
+        }
+    }
+    // Recherche dans l'index global des messages (fil cache, activités et
+    // objets distants), pour couvrir tout l'historique connu du serveur.
+    let base_needle = needle_text.trim_start_matches('#').to_string();
+    let indexed_matches = if q.starts_with('#') {
+        state.db.search_tagged_posts(&base_needle, 200)
+    } else {
+        state.db.search_messages(q, 200)
+    };
+    let mut remote_actors: HashMap<String, Value> = HashMap::new();
+    for message in indexed_matches.unwrap_or_default() {
+        if !message.object_id.is_empty() && !seen_status_ids.insert(message.object_id.clone()) {
+            continue;
+        }
+        let mut object = message.object;
+        if message.name.is_some() || message.icon.is_some() {
+            object["_actor"] = json!({
+                "name": message.name,
+                "icon": message.icon,
+            });
+        } else if let Some(author) = object["attributedTo"].as_str().map(str::to_string) {
+            if let Some(meta) = actor_metadata(&state, &author, &mut remote_actors).await {
+                object["_actor"] = meta;
+            }
+        }
+        statuses_matches.push(object);
+    }
+    if let Ok(counts) = state.db.hashtag_counts(&base_needle) {
+        hashtags.clear();
+        for (tag, count) in counts {
+            hashtags.insert(tag, count);
+        }
+    }
+    statuses_matches.sort_by(|left, right| {
+        right["published"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(left["published"].as_str().unwrap_or(""))
+    });
+    statuses_matches.truncate(30);
+    let mut hashtag_list: Vec<Value> = hashtags
+        .into_iter()
+        .filter(|(tag, _)| needle_text.trim_start_matches('#').is_empty() || tag.contains(needle_text.trim_start_matches('#')))
+        .map(|(tag, count)| json!({ "tag": tag, "count": count }))
+        .collect();
+    hashtag_list.sort_by(|a, b| {
+        b["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["count"].as_u64().unwrap_or(0))
+            .then_with(|| {
+                a["tag"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["tag"].as_str().unwrap_or(""))
+            })
+    });
+    hashtag_list.truncate(12);
+    Ok(Json(json!({
+        "items": items,
+        "statuses": statuses_matches,
+        "hashtags": hashtag_list,
+    })))
+}
+

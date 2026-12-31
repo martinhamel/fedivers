@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vérifie l'interop Mastodon 4.7 <-> relais M0.
+# Vérifie l'interop Mastodon 4.7 <-> serveur fedivers.
 # Prérequis : ./scripts/mastodon-up.sh, puis :
 #   BOB_PASSWORD=... ./scripts/interop-check.sh
 set -euo pipefail
@@ -7,8 +7,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-COMPOSE_FILE="$ROOT/deploy/m0/compose.yaml"
-CA="$ROOT/deploy/m0/certs/ca.pem"
+COMPOSE_FILE="$ROOT/deploy/dev/compose.yaml"
+CA="$ROOT/deploy/dev/certs/ca.pem"
 KEY="${KEY:-/tmp/fedivers-alice.key}"
 MASTODON_HOST="${MASTODON_HOST:-mastodon.test}"
 RELAY_HOST="${RELAY_HOST:-relay.test}"
@@ -39,8 +39,8 @@ RELAY_DOMAIN="${RELAY_HOST%%:*}"
 # L'ingress 443 est externe. Pour les tests locaux, on connecte l'URL publique
 # (https://mastodon.test, port 443) au port interne du compose.
 CURL=(curl --cacert "$CA" --connect-to "$MASTODON_DOMAIN:443:127.0.0.1:$INTERNAL_HTTPS_PORT")
-export M0_RESOLVE="$RELAY_DOMAIN=127.0.0.1:$INTERNAL_HTTPS_PORT"
-export M0_CA_FILE="$CA"
+export FEDIVERS_RESOLVE="$RELAY_DOMAIN=127.0.0.1:$INTERNAL_HTTPS_PORT"
+export FEDIVERS_CA_FILE="$CA"
 
 if [[ -z "${BOB_PASSWORD:-}" ]]; then
   LOG="${LOG:-/tmp/opencode/mastodon-up.log}"
@@ -61,10 +61,10 @@ for part in sys.argv[1].split("."):
 print(data)' "$1"
 }
 
-if [[ -x target/debug/fedivers-m0-cli ]]; then
-  CLI=(target/debug/fedivers-m0-cli)
+if [[ -x target/debug/fedivers ]]; then
+  CLI=(target/debug/fedivers)
 else
-  CLI=(cargo run -q -p fedivers-m0 --bin fedivers-m0-cli --)
+  CLI=(cargo run -q -p fedivers-server --bin fedivers --)
 fi
 
 echo "→ attente de Mastodon"
@@ -76,7 +76,7 @@ for _ in $(seq 1 120); do
 done
 "${CURL[@]}" -fsS "$MASTODON_URL/health" >/dev/null
 
-echo "→ création d'Alice sur le relais"
+echo "→ création d'Alice sur le serveur"
 "${CLI[@]}" keygen --out "$KEY" --force >/dev/null
 "${CLI[@]}" register --relay "$RELAY_URL" --username alice --key "$KEY" >/dev/null
 
@@ -142,7 +142,7 @@ grep -q "#identity" <<<"$keys" || {
 
 echo "→ publication d'Alice"
 "${CLI[@]}" post --relay "$RELAY_URL" --key "$KEY" --actor "$ACTOR" \
-  --content "Bonjour depuis M0 ($(date +%s))" >/dev/null
+  --content "Bonjour depuis fedivers ($(date +%s))" >/dev/null
 
 echo "→ attente du post dans le home timeline de bob"
 status_id=""
@@ -151,7 +151,7 @@ for _ in $(seq 1 30); do
   status_id="$(python3 -c 'import json,sys
 data=json.load(sys.stdin)
 for status in data:
-    if "Bonjour depuis M0" in status.get("content", ""):
+    if "Bonjour depuis fedivers" in status.get("content", ""):
         print(status["id"])
         break' <<<"$timeline")"
   [[ -n "$status_id" ]] && break
@@ -184,10 +184,10 @@ if [[ "$found" != "1" ]]; then
   exit 1
 fi
 
-echo "→ audit des logs du relais (aucune IP)"
-m0_logs="$("${COMPOSE[@]}" -f "$COMPOSE_FILE" logs m0 2>/dev/null || true)"
-if grep -Eq '([0-9]{1,3}\.){3}[0-9]{1,3}' <<<"$m0_logs"; then
-  echo "ATTENTION : une adresse IP apparaît dans les logs du relais M0." >&2
+echo "→ audit des logs du serveur (aucune IP)"
+server_logs="$("${COMPOSE[@]}" -f "$COMPOSE_FILE" logs server 2>/dev/null || true)"
+if grep -Eq '([0-9]{1,3}\.){3}[0-9]{1,3}' <<<"$server_logs"; then
+  echo "ATTENTION : une adresse IP apparaît dans les logs du serveur fedivers." >&2
   exit 1
 fi
 
@@ -195,11 +195,11 @@ cat <<EOF
 
 OK — interop validée.
 
-  Follow Mastodon → relais        ✅
-  Post relais → Mastodon          ✅
+  Follow Mastodon → serveur       ✅
+  Post serveur → Mastodon         ✅
   Réponse Mastodon → file locale  ✅
   Clé Ed25519 #identity stockée   ✅
-  Aucune IP dans les logs m0   ✅
+  Aucune IP dans les logs serveur ✅
 
 Alice : $ACTOR
 Clé   : $KEY

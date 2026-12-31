@@ -1,0 +1,942 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Profil — fedivers.veloinfo.quebec</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f3ee;
+      --surface: #fffdf9;
+      --border: #e4dbcf;
+      --text: #1f1b16;
+      --muted: #7a6a58;
+      --link: #8a4b1f;
+      --chip: #f1e9df;
+      --shadow: 0 18px 50px rgb(60 40 20 / 8%);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #17130f;
+        --surface: #211b15;
+        --border: #3b3025;
+        --text: #f1e8dc;
+        --muted: #b2a08c;
+        --link: #f0a66b;
+        --chip: #2e251c;
+        --shadow: 0 18px 50px rgb(0 0 0 / 30%);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    a { color: var(--link); }
+    .wrap {
+      width: min(100% - 2rem, 52rem);
+      margin: 0 auto;
+      padding: 2rem 0 4rem;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 1.2rem;
+      color: var(--muted);
+      font-size: .9rem;
+    }
+    .topbar a { text-decoration: none; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .banner {
+      width: 100%;
+      height: 11rem;
+      object-fit: cover;
+      display: block;
+      background: var(--chip);
+    }
+    .profile {
+      display: flex;
+      align-items: flex-start;
+      gap: 1.1rem;
+      padding: 1.4rem 1.6rem 1.6rem;
+    }
+    .avatar {
+      width: 6.2rem;
+      height: 6.2rem;
+      border-radius: 50%;
+      object-fit: cover;
+      flex: none;
+      border: 3px solid var(--surface);
+      box-shadow: 0 0 0 1px var(--border);
+      margin-top: -3.6rem;
+      background: var(--chip);
+    }
+    .profile-body { min-width: 0; flex: 1; }
+    h1 { margin: 0 0 .1rem; font-size: 1.7rem; letter-spacing: -.02em; }
+    .handle { margin: 0 0 .7rem; color: var(--muted); font-size: .95rem; overflow-wrap: anywhere; }
+    .bio { overflow-wrap: anywhere; }
+    .bio p:first-child { margin-top: 0; }
+    .bio p:last-child { margin-bottom: 0; }
+    .meta { margin: .8rem 0 0; color: var(--muted); font-size: .9rem; }
+    .meta-link { color: var(--link); text-decoration: underline; cursor: pointer; }
+    .link-button {
+      background: none;
+      border: 0;
+      padding: 0;
+      color: var(--link);
+      text-decoration: underline;
+      cursor: pointer;
+      font: inherit;
+    }
+    code {
+      background: var(--chip);
+      padding: .12em .4em;
+      border-radius: 6px;
+      font-size: .9em;
+      overflow-wrap: anywhere;
+    }
+    #status { padding: 2rem; text-align: center; color: var(--muted); }
+    .section { margin-top: 2rem; }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+      margin: 0 .25rem .8rem;
+    }
+    .section-head h2 { margin: 0; font-size: 1.25rem; letter-spacing: -.01em; }
+    .section-head p { margin: 0; color: var(--muted); font-size: .88rem; }
+    #feed { display: grid; gap: 1rem; }
+    .thread-head {
+      padding: 1rem 1.35rem;
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in srgb, var(--chip) 45%, transparent);
+    }
+    .thread-title { font-weight: 700; }
+    .thread-meta { display: block; color: var(--muted); font-size: .85rem; margin-top: .15rem; }
+    .chip {
+      display: inline-block;
+      padding: .08em .55em;
+      border-radius: 999px;
+      background: var(--chip);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: .86em;
+      white-space: nowrap;
+    }
+    .messages {
+      list-style: none;
+      margin: 0;
+      padding: .45rem 1.35rem 1.1rem 1.7rem;
+    }
+    .message {
+      position: relative;
+      padding: .75rem 0 .8rem 1rem;
+      border-left: 2px solid var(--border);
+    }
+    .message::before {
+      content: "";
+      position: absolute;
+      left: -6px;
+      top: 1.25rem;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--link);
+      box-shadow: 0 0 0 3px var(--surface);
+    }
+    .message-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: .25rem .6rem;
+      color: var(--muted);
+      font-size: .82rem;
+      margin-bottom: .25rem;
+    }
+    .message-author { color: var(--text); }
+    .reply-link { font-size: .8rem; color: var(--muted); }
+    .message-body { overflow-wrap: anywhere; }
+    .message-body p:first-child { margin-top: 0; }
+    .message-body p:last-child { margin-bottom: 0; }
+    .message-body img { max-width: 100%; height: auto; border-radius: 10px; }
+    .message-body .invisible { display: none; }
+    .bio .invisible { display: none; }
+    .news-main { padding: 1.25rem 1.4rem; }
+    .post-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: .55rem;
+      color: var(--muted);
+      font-size: .85rem;
+    }
+    .post-content { overflow-wrap: anywhere; }
+    .post-content p:first-child { margin-top: 0; }
+    .post-content p:last-child { margin-bottom: 0; }
+    .post-content img { max-width: 100%; height: auto; border-radius: 10px; }
+    .post-content .invisible { display: none; }
+    .attached-discussion {
+      border-top: 1px solid var(--border);
+      background: color-mix(in srgb, var(--chip) 28%, transparent);
+    }
+    .attached-discussion .thread-head { background: transparent; }
+    .attached-discussion .thread-head h3 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+    .attachments {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+      gap: .6rem;
+      margin-top: .85rem;
+    }
+    .attachments a { display: block; }
+    .attachments img {
+      width: 100%;
+      max-height: 32rem;
+      object-fit: cover;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      display: block;
+    }
+    .link-preview {
+      display: flex;
+      gap: .7rem;
+      margin-top: .65rem;
+      padding: .6rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--chip) 35%, transparent);
+      color: inherit;
+      text-decoration: none;
+    }
+    .link-preview img {
+      width: 7rem;
+      height: 7rem;
+      object-fit: cover;
+      border-radius: 8px;
+      flex: none;
+    }
+    .link-preview-body { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+    .link-preview .site {
+      color: var(--link);
+      font-size: .72rem;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+    }
+    .link-preview strong { overflow-wrap: anywhere; }
+    .link-preview .description {
+      color: var(--muted);
+      font-size: .85rem;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .followers-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+      gap: .35rem;
+      padding: .75rem;
+      box-shadow: var(--shadow);
+    }
+    .follower {
+      display: flex;
+      align-items: center;
+      gap: .55rem;
+      padding: .4rem .5rem;
+      border-radius: 10px;
+      text-decoration: none;
+      color: inherit;
+      min-width: 0;
+    }
+    .follower:hover { background: var(--chip); }
+    .follower-avatar {
+      width: 2.2rem;
+      height: 2.2rem;
+      border-radius: 50%;
+      object-fit: cover;
+      flex: none;
+      background: var(--chip);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      color: var(--muted);
+      font-size: .9rem;
+    }
+    .follower-text { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+    .follower-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: .92rem;
+    }
+    .follower-handle {
+      color: var(--muted);
+      font-size: .78rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .empty { text-align: center; color: var(--muted); padding: 2rem; }
+    @media (max-width: 640px) {
+      .profile { flex-direction: column; gap: .7rem; padding: 1rem 1.1rem 1.3rem; }
+      .avatar { margin-top: -3rem; }
+      .news-main { padding: 1rem 1.05rem; }
+      .messages { padding-right: 1rem; padding-left: 1.35rem; }
+      .followers-grid { grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <a href="https://veloinfo.quebec">← veloinfo.quebec</a>
+      <span>fedivers.veloinfo.quebec</span>
+    </div>
+    <div id="status">Chargement du profil…</div>
+    <article id="profile" class="card" hidden>
+      <img id="banner" class="banner" alt="" hidden>
+      <div class="profile">
+        <img id="avatar" class="avatar" alt="" hidden>
+        <div class="profile-body">
+          <h1 id="name"></h1>
+          <p class="handle" id="handle"></p>
+          <div class="bio" id="bio"></div>
+          <p class="meta" id="meta"></p>
+          <p class="meta">Suivre ce compte : <code id="follow-handle"></code></p>
+        </div>
+      </div>
+    </article>
+    <section class="section" id="followers-section" hidden>
+      <div class="section-head">
+        <h2>Abonné·es</h2>
+        <p><span id="followers-count"></span> · <button type="button" id="followers-hide" class="link-button">Masquer</button></p>
+      </div>
+      <div id="followers" class="card followers-grid"></div>
+    </section>
+    <section class="section" id="feed-section" hidden>
+      <div class="section-head">
+        <h2>Nouvelles et discussions</h2>
+        <p id="feed-count"></p>
+      </div>
+      <div id="feed"></div>
+    </section>
+  </div>
+  <script>
+    (function () {
+      const status = document.getElementById('status');
+      const profile = document.getElementById('profile');
+      const headers = { Accept: 'application/activity+json' };
+      const WINDOW_MS = 24 * 3600 * 1000;
+      const previewMap = new Map();
+
+      function escapeHtml(value) {
+        return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+      }
+
+      function sanitize(html) {
+        const doc = new DOMParser().parseFromString(html || '', 'text/html');
+        doc.querySelectorAll('script,style,iframe,object,embed,form,input,button,textarea,select,link,meta').forEach((n) => n.remove());
+        doc.querySelectorAll('*').forEach((el) => {
+          [...el.attributes].forEach((attr) => {
+            const name = attr.name.toLowerCase();
+            if (name.startsWith('on') || name === 'style') {
+              el.removeAttribute(attr.name);
+            } else if ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(attr.value)) {
+              el.removeAttribute(attr.name);
+            }
+          });
+          if (el.tagName === 'A') {
+            el.setAttribute('target', '_blank');
+            el.setAttribute('rel', 'noopener noreferrer nofollow');
+          }
+          if (el.tagName === 'IMG') {
+            el.loading = 'lazy';
+            el.referrerPolicy = 'no-referrer';
+          }
+        });
+        return doc.body.innerHTML;
+      }
+
+      function mediaUrl(value) {
+        if (!value) return null;
+        if (typeof value === 'string') return value;
+        if (Array.isArray(value)) return value.map(mediaUrl).find(Boolean) || null;
+        if (typeof value === 'object') return mediaUrl(value.url) || mediaUrl(value.href);
+        return null;
+      }
+
+      function formatDate(iso) {
+        if (!iso) return '';
+        const date = new Date(iso);
+        if (Number.isNaN(date.getTime())) return '';
+        return new Intl.DateTimeFormat('fr-CA', {
+          year: 'numeric', month: 'long', day: 'numeric'
+        }).format(date);
+      }
+
+      function formatDateTime(iso) {
+        if (!iso) return '';
+        const date = new Date(iso);
+        if (Number.isNaN(date.getTime())) return '';
+        return new Intl.DateTimeFormat('fr-CA', {
+          year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+        }).format(date);
+      }
+
+      function handleFromActorUrl(raw) {
+        try {
+          const url = new URL(raw);
+          const segments = url.pathname.split('/').filter(Boolean);
+          const usersIndex = segments.indexOf('users');
+          if (usersIndex >= 0 && segments[usersIndex + 1]) {
+            return '@' + segments[usersIndex + 1] + '@' + url.host;
+          }
+          const last = segments[segments.length - 1] || '';
+          if (last.startsWith('@')) return last + '@' + url.host;
+        } catch (_) {}
+        return null;
+      }
+
+      function parseMentions(html) {
+        const doc = new DOMParser().parseFromString(html || '', 'text/html');
+        const mentions = new Map();
+        doc.querySelectorAll('a.mention').forEach((anchor) => {
+          const href = anchor.getAttribute('href') || '';
+          if (!href || href.startsWith(location.origin) || href === 'https://veloinfo.quebec') return;
+          let label = (anchor.textContent || '').replace(/\s+/g, '').trim();
+          if (!label.startsWith('@')) label = '@' + label.replace(/^@+/, '');
+          if (label.includes('@veloinfo@veloinfo.quebec')) return;
+          if (!mentions.has(href)) mentions.set(href, { href, label });
+        });
+        return [...mentions.values()];
+      }
+
+      function startsWithMention(html) {
+        return /^<p>\s*(?:<span[^>]*class="[^"]*\bh-card\b[^"]*"[^>]*>\s*)?<a[^>]*class="[^"]*\bmention\b[^"]*"[^>]*>/i
+          .test((html || '').trim());
+      }
+
+      function postAttachments(object) {
+        const attachments = Array.isArray(object.attachment) ? object.attachment : [];
+        return attachments.map((a) => {
+          const mediaType = a.mediaType || '';
+          const type = a.type || '';
+          if (!mediaType.startsWith('image/') && type !== 'Image' && type !== 'Document') return null;
+          const url = mediaUrl(a.url);
+          if (!url) return null;
+          return { url, alt: a.name || '' };
+        }).filter(Boolean);
+      }
+
+      function renderAttachments(images) {
+        if (!images.length) return '';
+        return '<div class="attachments">' + images.map((image) =>
+          '<a href="' + escapeHtml(image.url) + '" target="_blank" rel="noopener noreferrer">' +
+            '<img src="' + escapeHtml(image.url) + '" alt="' + escapeHtml(image.alt) + '" loading="lazy" referrerpolicy="no-referrer">' +
+          '</a>'
+        ).join('') + '</div>';
+      }
+
+      function firstContentLink(html) {
+        const doc = new DOMParser().parseFromString(html || '', 'text/html');
+        for (const anchor of doc.querySelectorAll('a[href]')) {
+          const classes = (anchor.getAttribute('class') || '').toLowerCase();
+          if (classes.includes('mention') || classes.includes('hashtag')) continue;
+          const href = anchor.getAttribute('href') || '';
+          if (/^https?:\/\//i.test(href)) return href;
+        }
+        return null;
+      }
+
+      function renderPreview(preview) {
+        if (!preview || typeof preview !== 'object') return '';
+        if (!preview.title && !preview.description && !preview.image) return '';
+        const url = preview.url || '';
+        const image = preview.image
+          ? '<img src="' + escapeHtml(preview.image) + '" alt="" loading="lazy" referrerpolicy="no-referrer">'
+          : '';
+        const site = preview.site
+          ? '<span class="site">' + escapeHtml(preview.site) + '</span>'
+          : '';
+        const title = preview.title
+          ? '<strong>' + escapeHtml(preview.title) + '</strong>'
+          : '';
+        const description = preview.description
+          ? '<span class="description">' + escapeHtml(preview.description) + '</span>'
+          : '';
+        return '<a class="link-preview" href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' +
+          image +
+          '<span class="link-preview-body">' + site + title + description + '</span>' +
+        '</a>';
+      }
+
+      function remoteMessageFrom(item) {
+        if (!item || typeof item !== 'object' || !item.id) return null;
+        const published = item.published || '';
+        const timestamp = Date.parse(published);
+        const author = item.attributedTo
+          ? handleFromActorUrl(typeof item.attributedTo === 'string' ? item.attributedTo : item.attributedTo.id)
+          : null;
+        return {
+          id: item.id,
+          anchorId: 'msg-' + String(item.id).split('/').pop(),
+          published,
+          ts: Number.isNaN(timestamp) ? 0 : timestamp,
+          content: item.content || '',
+          inReplyTo: typeof item.inReplyTo === 'string' ? item.inReplyTo : null,
+          attachment: item.attachment,
+          mentions: [],
+          isRemote: true,
+          authorLabel: author,
+          previewUrl: firstContentLink(item.content || '')
+        };
+      }
+
+      async function fetchThreadContext(noteId) {
+        try {
+          const response = await fetch('/api/public/thread?id=' + encodeURIComponent(noteId), { headers });
+          if (!response.ok) return { related: null, messages: [] };
+          const data = await response.json();
+          return {
+            related: data.related || null,
+            messages: Array.isArray(data.messages) ? data.messages : []
+          };
+        } catch (_) {
+          return { related: null, messages: [] };
+        }
+      }
+
+      function renderMessage(message, byId) {
+        const images = postAttachments(message);
+        let reply = '';
+        if (message.inReplyTo) {
+          const parent = byId.get(message.inReplyTo);
+          if (parent && parent.anchorId !== message.anchorId) {
+            const suffix = parent.isRemote && parent.authorLabel
+              ? ' à ' + escapeHtml(parent.authorLabel)
+              : ' à un message précédent';
+            reply = '<a class="reply-link" href="#' + escapeHtml(parent.anchorId) + '">↳ en réponse' + suffix + '</a>';
+          } else {
+            const handle = handleFromActorUrl(message.inReplyTo) ||
+              (message.mentions[0] && message.mentions[0].label) || null;
+            reply = '<a class="reply-link" href="' + escapeHtml(message.inReplyTo) + '" target="_blank" rel="noopener noreferrer">↳ en réponse à ' +
+              escapeHtml(handle || 'un message externe') + '</a>';
+          }
+        }
+        const author = message.isRemote && message.authorLabel
+          ? '<strong class="message-author">' + escapeHtml(message.authorLabel) + '</strong>'
+          : '';
+        return '<li class="message" id="' + escapeHtml(message.anchorId) + '">' +
+          '<div class="message-meta">' + author +
+            '<time datetime="' + escapeHtml(message.published) + '">' +
+              escapeHtml(formatDateTime(message.published)) + '</time>' + reply +
+          '</div>' +
+          '<div class="message-body">' + sanitize(message.content || '') + '</div>' +
+          (message.previewUrl ? renderPreview(previewMap.get(message.previewUrl)) : '') +
+          renderAttachments(images) +
+        '</li>';
+      }
+
+      function participantsHtml(participants) {
+        return [...participants.values()].map((p) =>
+          '<a class="chip" href="' + escapeHtml(p.href) + '" target="_blank" rel="noopener noreferrer">' +
+            escapeHtml(p.label) + '</a>'
+        ).join(' ');
+      }
+
+      function renderDiscussionBlock(participants, messages, byId) {
+        if (!messages.length) return '';
+        const first = messages[0];
+        const last = messages[messages.length - 1];
+        const firstDay = first.published.slice(0, 10);
+        const lastDay = last.published.slice(0, 10);
+        const dates = firstDay === lastDay
+          ? formatDate(last.published)
+          : formatDate(first.published) + ' – ' + formatDate(last.published);
+        const count = messages.length + ' message' + (messages.length > 1 ? 's' : '');
+        const people = participantsHtml(participants);
+        const title = people ? 'Discussion avec ' + people : 'Discussion';
+        return '<div class="attached-discussion">' +
+          '<header class="thread-head">' +
+            '<h3>' + title + '</h3>' +
+            '<span class="thread-meta">' + escapeHtml(count + ' · ' + dates) + '</span>' +
+          '</header>' +
+          '<ol class="messages">' + messages.map((m) => renderMessage(m, byId)).join('') + '</ol>' +
+        '</div>';
+      }
+
+      function renderNewsItem(item, byId) {
+        const note = item.news;
+        const images = postAttachments(note);
+        return '<article class="card news-card">' +
+          '<div class="news-main">' +
+            '<div class="post-head"><span>' + escapeHtml(formatDate(note.published)) + '</span></div>' +
+            '<div class="post-content">' + sanitize(note.content || '') + '</div>' +
+            (note.previewUrl ? renderPreview(previewMap.get(note.previewUrl)) : '') +
+            renderAttachments(images) +
+          '</div>' +
+          renderDiscussionBlock(item.participants, item.messages, byId) +
+        '</article>';
+      }
+
+      function renderThreadItem(thread, byId) {
+        const notes = thread.notes;
+        const participants = participantsHtml(thread.participants);
+        const title = participants ? 'Discussion avec ' + participants : 'Discussion';
+        const first = notes[0];
+        const last = notes[notes.length - 1];
+        const firstDay = first.published.slice(0, 10);
+        const lastDay = last.published.slice(0, 10);
+        const dates = firstDay === lastDay
+          ? formatDate(last.published)
+          : formatDate(first.published) + ' – ' + formatDate(last.published);
+        const messages = [...notes, ...thread.extraMessages].sort((a, b) => a.ts - b.ts);
+        const count = messages.length + ' message' + (messages.length > 1 ? 's' : '');
+        return '<article class="card thread">' +
+          '<header class="thread-head">' +
+            '<div class="thread-title">' + title + '</div>' +
+            '<span class="thread-meta">' + escapeHtml(count + ' · ' + dates) + '</span>' +
+          '</header>' +
+          '<ol class="messages">' + messages.map((m) => renderMessage(m, byId)).join('') + '</ol>' +
+        '</article>';
+      }
+
+      function renderFollowers(data) {
+        if (!data || !Array.isArray(data.items)) return;
+        const grid = document.getElementById('followers');
+        const items = data.items;
+        document.getElementById('followers-count').textContent =
+          items.length + ' abonné' + (items.length > 1 ? 's' : '');
+        if (!items.length) {
+          grid.innerHTML = '<p class="empty" style="grid-column: 1 / -1">Aucun abonné pour le moment.</p>';
+          return;
+        }
+        grid.innerHTML = items.map((follower) => {
+          const name = follower.name || follower.handle || follower.actor;
+          const initial = String(name || '?').trim().charAt(0).toUpperCase() || '?';
+          const avatar = follower.avatar
+            ? '<img class="follower-avatar" src="' + escapeHtml(follower.avatar) + '" alt="" loading="lazy" referrerpolicy="no-referrer">'
+            : '<span class="follower-avatar">' + escapeHtml(initial) + '</span>';
+          return '<a class="follower" href="' + escapeHtml(follower.actor || '#') + '" target="_blank" rel="noopener noreferrer">' +
+            avatar +
+            '<span class="follower-text">' +
+              '<span class="follower-name">' + escapeHtml(name) + '</span>' +
+              '<span class="follower-handle">' + escapeHtml(follower.handle || '') + '</span>' +
+            '</span>' +
+          '</a>';
+        }).join('');
+      }
+
+      const match = location.pathname.match(/^\/users\/([^/]+)\/?$/);
+      if (!match) {
+        status.textContent = 'Compte introuvable.';
+        return;
+      }
+      const username = decodeURIComponent(match[1]);
+      const actorUrl = location.origin + '/users/' + encodeURIComponent(username);
+
+      (async function () {
+        try {
+          const actorResponse = await fetch(actorUrl, { headers });
+          if (!actorResponse.ok) throw new Error('HTTP ' + actorResponse.status);
+          const actor = await actorResponse.json();
+          const displayName = actor.name || actor.preferredUsername || username;
+          const host = actor.id ? new URL(actor.id).host : location.host;
+          const handle = '@' + (actor.preferredUsername || username) + '@' + host;
+
+          document.title = displayName + ' (' + handle + ') — fedivers.veloinfo.quebec';
+          document.getElementById('name').textContent = displayName;
+          document.getElementById('handle').textContent = handle;
+          document.getElementById('follow-handle').textContent = handle;
+          document.getElementById('bio').innerHTML = sanitize(actor.summary || '');
+
+          const avatar = mediaUrl(actor.icon);
+          if (avatar) {
+            const img = document.getElementById('avatar');
+            img.src = avatar;
+            img.alt = displayName;
+            img.hidden = false;
+          }
+          const banner = mediaUrl(actor.image);
+          if (banner) {
+            const img = document.getElementById('banner');
+            img.src = banner;
+            img.alt = '';
+            img.hidden = false;
+          }
+
+          profile.hidden = false;
+          status.hidden = true;
+
+          const followersPromise = fetch('/api/public/followers?username=' + encodeURIComponent(actor.preferredUsername || username), { headers })
+            .then((response) => response.ok ? response.json() : null)
+            .catch(() => null);
+          const outboxPromise = actor.outbox
+            ? fetch(actor.outbox, { headers }).then((response) => {
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return response.json();
+              })
+            : Promise.resolve({ orderedItems: [] });
+
+          const [outbox, followersData] = await Promise.all([outboxPromise, followersPromise]);
+          renderFollowers(followersData);
+          const followerTotal = followersData && typeof followersData.totalItems === 'number'
+            ? followersData.totalItems : null;
+          const items = Array.isArray(outbox.orderedItems) ? outbox.orderedItems : [];
+
+          const notes = [];
+          for (const item of items) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.type !== 'Create' || !item.object || item.object.type !== 'Note') continue;
+            const object = item.object;
+            const published = object.published || item.published;
+            const timestamp = Date.parse(published);
+            const mentions = parseMentions(object.content || '');
+            const isReply = Boolean(object.inReplyTo);
+            const isDiscussion = isReply || (startsWithMention(object.content || '') && mentions.length > 0);
+            notes.push({
+              id: object.id,
+              anchorId: 'msg-' + String(object.id || '').split('/').pop(),
+              published: published || '',
+              ts: Number.isNaN(timestamp) ? 0 : timestamp,
+              content: object.content || '',
+              inReplyTo: typeof object.inReplyTo === 'string' ? object.inReplyTo : null,
+              attachment: object.attachment,
+              mentions,
+              isDiscussion,
+              associatedNewsId: null,
+              remoteAncestors: [],
+              previewUrl: firstContentLink(object.content || '')
+            });
+          }
+          const metaEl = document.getElementById('meta');
+          metaEl.innerHTML =
+            escapeHtml(notes.length + ' publication' + (notes.length > 1 ? 's' : '')) +
+            (followerTotal !== null
+              ? ' · <a href="#followers-section" class="meta-link" id="followers-toggle">' +
+                escapeHtml(followerTotal + ' abonné' + (followerTotal > 1 ? 's' : '')) + '</a>'
+              : '');
+          const followersSection = document.getElementById('followers-section');
+          const followersToggle = document.getElementById('followers-toggle');
+          if (followersToggle) {
+            followersToggle.addEventListener('click', (event) => {
+              event.preventDefault();
+              followersSection.hidden = false;
+              followersSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+          }
+          document.getElementById('followers-hide').addEventListener('click', () => {
+            followersSection.hidden = true;
+          });
+
+          const byId = new Map(notes.map((note) => [note.id, note]));
+          const externalNotes = notes.filter((note) => note.inReplyTo && !byId.has(note.inReplyTo));
+          await Promise.all(externalNotes.map(async (note) => {
+            const context = await fetchThreadContext(note.id);
+            if (context.related && byId.has(context.related) && context.related !== note.id) {
+              const relatedNote = byId.get(context.related);
+              if (relatedNote && !relatedNote.isDiscussion) {
+                note.associatedNewsId = relatedNote.id;
+              }
+            }
+            note.remoteAncestors = context.messages
+              .map(remoteMessageFrom)
+              .filter((message) => message && !byId.has(message.id));
+          }));
+
+          const parent = new Map(notes.map((note) => [note.id, note.id]));
+          const find = (id) => {
+            let root = id;
+            while (parent.get(root) !== root) root = parent.get(root);
+            while (parent.get(id) !== root) {
+              const next = parent.get(id);
+              parent.set(id, root);
+              id = next;
+            }
+            return root;
+          };
+          const union = (a, b) => {
+            const ra = find(a);
+            const rb = find(b);
+            if (ra !== rb) parent.set(ra, rb);
+          };
+          for (const note of notes) {
+            if (note.inReplyTo && byId.has(note.inReplyTo)) union(note.id, note.inReplyTo);
+            if (note.associatedNewsId) union(note.id, note.associatedNewsId);
+          }
+
+          const components = new Map();
+          for (const note of notes) {
+            const root = find(note.id);
+            let component = components.get(root);
+            if (!component) {
+              component = {
+                notes: [],
+                extraMessages: new Map(),
+                participants: new Map(),
+                firstTs: note.ts,
+                lastTs: note.ts,
+                discussion: false,
+                hasNews: false
+              };
+              components.set(root, component);
+            }
+            component.notes.push(note);
+            component.discussion = component.discussion || note.isDiscussion;
+            component.hasNews = component.hasNews || !note.isDiscussion;
+            component.firstTs = Math.min(component.firstTs, note.ts);
+            component.lastTs = Math.max(component.lastTs, note.ts);
+            for (const mention of note.mentions) {
+              if (!component.participants.has(mention.href)) {
+                component.participants.set(mention.href, mention);
+              }
+            }
+            for (const message of note.remoteAncestors) {
+              if (!component.extraMessages.has(message.id)) {
+                component.extraMessages.set(message.id, message);
+                component.firstTs = Math.min(component.firstTs, message.ts);
+                component.lastTs = Math.max(component.lastTs, message.ts);
+              }
+            }
+          }
+
+          const allComponents = [...components.values()];
+          const newsComponents = allComponents.filter((component) => component.hasNews);
+          const discussionComponents = allComponents
+            .filter((component) => !component.hasNews)
+            .sort((a, b) => a.firstTs - b.firstTs);
+          const merged = [];
+          for (const component of discussionComponents) {
+            let target = null;
+            for (const candidate of merged) {
+              if (component.firstTs - candidate.lastTs > WINDOW_MS) continue;
+              const shares = [...component.participants.keys()]
+                .some((href) => candidate.participants.has(href));
+              if (!shares) continue;
+              if (!target || candidate.lastTs > target.lastTs) target = candidate;
+            }
+            if (!target) {
+              merged.push(component);
+              continue;
+            }
+            target.notes.push(...component.notes);
+            target.discussion = target.discussion || component.discussion;
+            target.firstTs = Math.min(target.firstTs, component.firstTs);
+            target.lastTs = Math.max(target.lastTs, component.lastTs);
+            for (const [href, mention] of component.participants) {
+              if (!target.participants.has(href)) target.participants.set(href, mention);
+            }
+            for (const [id, message] of component.extraMessages) {
+              if (!target.extraMessages.has(id)) target.extraMessages.set(id, message);
+            }
+          }
+          for (const component of [...newsComponents, ...merged]) {
+            component.notes.sort((a, b) => a.ts - b.ts);
+            component.extraMessages = [...component.extraMessages.values()].sort((a, b) => a.ts - b.ts);
+          }
+
+          const allById = new Map();
+          for (const note of notes) allById.set(note.id, note);
+          for (const component of [...newsComponents, ...merged]) {
+            for (const message of component.extraMessages) allById.set(message.id, message);
+          }
+
+          const feed = [];
+          for (const component of newsComponents) {
+            const news = component.notes.find((note) => !note.isDiscussion) || component.notes[0];
+            const replies = component.notes.filter((note) => note.id !== news.id);
+            const messages = [...replies, ...component.extraMessages].sort((a, b) => a.ts - b.ts);
+            const latestTs = Math.max(news.ts, ...messages.map((message) => message.ts));
+            feed.push({
+              kind: 'news',
+              ts: latestTs,
+              news,
+              messages,
+              participants: component.participants
+            });
+          }
+          for (const thread of merged) {
+            const latestTs = Math.max(
+              thread.lastTs,
+              ...thread.notes.map((note) => note.ts),
+              ...thread.extraMessages.map((message) => message.ts)
+            );
+            feed.push({
+              kind: 'thread',
+              ts: latestTs,
+              thread: { ...thread, lastTs: latestTs }
+            });
+          }
+          feed.sort((a, b) => b.ts - a.ts);
+
+          const feedSection = document.getElementById('feed-section');
+          const feedEl = document.getElementById('feed');
+          if (!feed.length) {
+            feedSection.hidden = false;
+            feedEl.innerHTML = '<p class="card empty">Aucune publication pour le moment.</p>';
+            return;
+          }
+          feedSection.hidden = false;
+          const newsCount = feed.filter((entry) => entry.kind === 'news').length;
+          const discussionCount = feed.filter((entry) => entry.kind === 'thread' || (entry.kind === 'news' && entry.messages.length)).length;
+          document.getElementById('feed-count').textContent =
+            newsCount + ' nouvelle' + (newsCount > 1 ? 's' : '') +
+            (discussionCount ? ' · ' + discussionCount + ' discussion' + (discussionCount > 1 ? 's' : '') : '');
+          const renderFeed = () => {
+            feedEl.innerHTML = feed.map((entry) =>
+              entry.kind === 'news'
+                ? renderNewsItem(entry, allById)
+                : renderThreadItem(entry.thread, allById)
+            ).join('');
+          };
+          renderFeed();
+
+          const previewUrls = [...new Set(
+            [...allById.values()]
+              .map((message) => message.previewUrl)
+              .filter(Boolean)
+          )].filter((url) => !previewMap.has(url));
+          if (previewUrls.length) {
+            Promise.all(previewUrls.map(async (url) => {
+              try {
+                const response = await fetch('/api/public/preview?url=' + encodeURIComponent(url), { headers });
+                if (!response.ok) return;
+                const data = await response.json();
+                if (data && data.preview) previewMap.set(url, data.preview);
+                else previewMap.set(url, null);
+              } catch (_) {
+                previewMap.set(url, null);
+              }
+            })).then(() => renderFeed());
+          }
+        } catch (error) {
+          status.hidden = false;
+          profile.hidden = true;
+          status.textContent = 'Impossible de charger ce profil (' + error.message + ').';
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

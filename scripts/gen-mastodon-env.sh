@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Génère deploy/m0/.env.production avec des secrets neufs et des clés VAPID.
+# Génère deploy/dev/.env.production avec des secrets neufs et des clés VAPID.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIR="$ROOT/deploy/m0"
+DIR="$ROOT/deploy/dev"
 TARGET="$DIR/.env.production"
 TMP="$(mktemp)"
 trap 'rm -f "$TMP" "$TMP.vapid"' EXIT

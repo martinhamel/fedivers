@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Démarre l'environnement Mastodon 4.7 + relais M0 avec Compose.
+# Démarre l'environnement de développement Mastodon 4.7 + serveur fedivers avec Compose.
 # Podman est utilisé en priorité ; Docker Compose reste supporté.
 set -euo pipefail
 
@@ -25,16 +25,16 @@ export MASTODON_DOMAIN="${MASTODON_DOMAIN:-mastodon.test}"
 export MASTODON_HOST="$MASTODON_DOMAIN"
 export RELAY_HOST="$RELAY_DOMAIN"
 
-COMPOSE_FILE="$ROOT/deploy/m0/compose.yaml"
+COMPOSE_FILE="$ROOT/deploy/dev/compose.yaml"
 
-if [[ -f "$ROOT/deploy/m0/.env.production" ]] \
-   && ! grep -qx "LOCAL_DOMAIN=$MASTODON_HOST" "$ROOT/deploy/m0/.env.production"; then
+if [[ -f "$ROOT/deploy/dev/.env.production" ]] \
+   && ! grep -qx "LOCAL_DOMAIN=$MASTODON_HOST" "$ROOT/deploy/dev/.env.production"; then
   cat >&2 <<EOF
-deploy/m0/.env.production existe avec un autre LOCAL_DOMAIN.
+deploy/dev/.env.production existe avec un autre LOCAL_DOMAIN.
 Pour repartir de zéro :
 
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" down -v
-  rm deploy/m0/.env.production
+  rm deploy/dev/.env.production
 
 puis relancez ce script. (Les secrets de chiffrement Mastodon sont liés à ce
 fichier : ne le supprimez pas si vous avez des données à conserver.)
@@ -98,10 +98,10 @@ Interne (diagnostic) :
 
 Votre ingress doit forwarder $MASTODON_DOMAIN et $RELAY_DOMAIN (443)
 vers 127.0.0.1:$INTERNAL_HTTPS_PORT (TLS passthrough ou re-encrypt).
-Le certificat de dev est dans deploy/m0/certs/ca.pem.
+Le certificat de dev est dans deploy/dev/certs/ca.pem.
 
 Pour arrêter et tout supprimer :
 
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" down -v
-  rm deploy/m0/.env.production
+  rm deploy/dev/.env.production
 EOF

@@ -2,7 +2,7 @@
 
 Cible : `fedora@veloinfo.quebec` (Fedora 38, nginx 1.26, Docker, certbot,
 `sudo` sans mot de passe).
-Le relais M0 tourne dans un conteneur sur `127.0.0.1:8443`. Le nginx de l'hôte
+Le serveur fedivers tourne dans un conteneur sur `127.0.0.1:8443`. Le nginx de l'hôte
 termine le TLS sur `fedivers.veloinfo.quebec` et proxifie vers ce port.
 
 ```
@@ -10,9 +10,11 @@ Internet
    │ https://fedivers.veloinfo.quebec (443)
    ▼
 nginx hôte (veloinfo.quebec, keycloak, matomo…)
-   │ proxy_pass http://127.0.0.1:8443
+   ├─ /users/{nom} (navigateur) ──► fedivers-profile.html (statique)
+   ├─ /app/, /, /users/* (ActivityPub), /api/*, /ap/*, /inbox, /media/*
+   │                                 └─ proxy_pass http://127.0.0.1:8443
    ▼
-conteneur fedivers-m0 (M0, en mémoire)
+conteneur fedivers-server (SQLite WAL dans le volume fedivers-data)
 ```
 
 Pourquoi **8443** : SELinux est en mode *enforcing* et `http_port_t` contient
@@ -24,26 +26,26 @@ Pourquoi **8443** : SELinux est en mode *enforcing* et `http_port_t` contient
 En local (Podman) :
 
 ```sh
-podman build -f m0/Dockerfile -t fedivers-m0:latest .
-podman save --format docker-archive fedivers-m0:latest | \
-  ssh fedora@veloinfo.quebec 'docker load'
+podman build -f Dockerfile -t fedivers-server:latest .
+podman save --format docker-archive fedivers-server:latest | \
+  ssh fedora@veloinfo.quebec 'docker load && docker tag localhost/fedivers-server:latest fedivers-server:latest'
 ```
 
-Si l'image existe déjà (`podman images | grep fedivers-m0_m0`) :
-
-```sh
-podman tag localhost/fedivers-m0_m0:latest fedivers-m0:latest
-podman save --format docker-archive fedivers-m0:latest | \
-  ssh fedora@veloinfo.quebec 'docker load'
-```
+Remarque : `podman save` exporte le nom `localhost/fedivers-server:latest` ; il
+faut le retaguer en `fedivers-server:latest` sur le serveur avant de lancer
+`run-server.sh` (qui utilise `IMAGE=fedivers-server:latest`).
 
 ## 2. Environnement et démarrage
 
 ```sh
-scp deploy/server/m0.env.example fedora@veloinfo.quebec:~/fedivers/m0.env
-scp deploy/server/run-m0.sh fedora@veloinfo.quebec:~/fedivers/
-ssh fedora@veloinfo.quebec 'chmod +x ~/fedivers/run-m0.sh && ~/fedivers/run-m0.sh'
+scp deploy/server/server.env.example fedora@veloinfo.quebec:~/fedivers/server.env
+scp deploy/server/run-server.sh fedora@veloinfo.quebec:~/fedivers/
+ssh fedora@veloinfo.quebec 'chmod +x ~/fedivers/run-server.sh && ~/fedivers/run-server.sh'
 ```
+
+Pour une installation existante, `run-server.sh` réutilise aussi
+`~/fedivers/m0.env` si `~/fedivers/server.env` est absent, et les anciennes
+variables `M0_*` restent acceptées en repli des `FEDIVERS_*`.
 
 Vérification locale au serveur :
 
@@ -51,18 +53,40 @@ Vérification locale au serveur :
 ssh fedora@veloinfo.quebec 'curl -fsS http://127.0.0.1:8443/health; echo'
 ```
 
-Le conteneur est `--read-only` avec `--tmpfs /tmp` et `M0_DATA_DIR=/data`.
-SQLite écrit `/data/relay.db` dans le volume Docker `fedivers-m0-data` :
-acteurs, abonnés, following, outbox/inbox. Un `docker restart` conserve tout ;
-seules les sessions et challenges sont éphémères.
+Le conteneur est `--read-only` avec `--tmpfs /tmp` et `FEDIVERS_DATA_DIR=/data`.
+SQLite écrit `/data/relay.db` dans le volume Docker `fedivers-data` (le script
+reprend automatiquement un volume historique `fedivers-m0-data` s'il existe) :
+acteurs, clés Ed25519 publiques (`identity`) et privées serveur
+(`identity_secret`), clés RSA de transport, abonnés, following, activités
+outbox/inbox, profils d'abonnés (`follower_profiles`), cache d'objets distants
+(`remote_objects`), correspondances d'anciennes URLs (`legacy_objects`),
+aperçus Open Graph (`link_previews`), sessions serveur (`sessions`) et cache
+des discussions (`thread_cache`, TTL 7 jours). Un
+`docker restart` conserve tout ; seuls les challenges et le cache mémoire des
+timelines/acteurs distants sont éphémères. En production, `FEDIVERS_RETENTION_SECS=3153600000` (100
+ans) dans `~/fedivers/server.env`.
+
+Migration des comptes existants : au démarrage, si `actors.identity_secret`
+est vide, le serveur cherche `/data/{utilisateur}.identity.key` (base64 de la
+graine Ed25519) et vérifie qu'elle correspond à la clé publique `identity` ;
+sinon il génère une nouvelle clé. Pour conserver la clé publique et les
+signatures historiques de `martin_hamel`, `nouveautes` et `alice`, déposer
+leurs fichiers dans le volume avant le premier démarrage du nouveau binaire :
+
+```sh
+cat ~/.fedivers/martin_hamel.key |   ssh fedora@veloinfo.quebec 'sudo tee /var/lib/docker/volumes/fedivers-data/_data/martin_hamel.identity.key >/dev/null'
+```
+
+(Idem pour `nouveautes.identity.key` et `alice.identity.key`.) Après migration,
+la clé privée est dans SQLite ; les fichiers ne servent qu'à l'import initial.
 
 ## Persistance et sauvegarde
 
-Le volume `fedivers-m0-data` contient `/data/relay.db` (WAL) et la clé RSA de
-transport. Vérification :
+Le volume `fedivers-data` contient `/data/relay.db` (WAL), les médias dans
+`/data/media` et les clés RSA de transport `*.transport.pem`. Vérification :
 
 ```sh
-ssh fedora@veloinfo.quebec 'docker restart fedivers-m0'
+ssh fedora@veloinfo.quebec 'docker restart fedivers-server'
 curl -fsS https://fedivers.veloinfo.quebec/users/alice/followers
 curl -fsS https://fedivers.veloinfo.quebec/users/alice/outbox
 ```
@@ -71,7 +95,7 @@ Sauvegarde à froid :
 
 ```sh
 ssh fedora@veloinfo.quebec \
-  'docker run --rm -v fedivers-m0-data:/data -v /home/fedora:/backup alpine \
+  'docker run --rm -v fedivers-data:/data -v /home/fedora:/backup alpine \
      tar czf /backup/relay-data.tgz -C /data .'
 ```
 
@@ -112,18 +136,33 @@ curl -sSI https://fedivers.veloinfo.quebec/app/ | head -3
 curl -sSI https://fedivers.veloinfo.quebec/app/pkg/fedivers_web_bg.wasm | head -3
 ```
 
-PWA : <https://fedivers.veloinfo.quebec/app/>. L’onglet « J’ai déjà une
-identité » permet d’importer une clé existante (celle d’Alice par exemple).
+PWA : <https://fedivers.veloinfo.quebec/app/>. Le compte et ses clés de
+signature sont sur le serveur ; la PWA ne conserve qu'un jeton de session.
+La connexion se fait par lien DeltaChat/courriel :
+
+1. La PWA demande un lien (`POST /api/auth/email/request`) ; le message
+   contient le lien `/app/confirm.html?email_login=<jeton>` **et** le code de
+   confirmation à 6 chiffres. Les liens `/app/?email_login=…` restent acceptés
+   par l'ancienne route de la PWA.
+2. La page autonome `confirm.html` (servie depuis `/app/confirm.html`, ignorée
+   par le cache du service worker) confirme auprès du serveur. Elle écrit
+   `{email, actor, purpose, token}` dans
+   `localStorage["fedivers-email-confirmed-<jeton>"]`, retire
+   `fedivers-email-pending`, puis se ferme. Sur un autre appareil, elle demande
+   le code du message.
+3. La fenêtre d'origine (qui a mémorisé `fedivers-email-pending`) poll
+   `localStorage` toutes les 600 ms et ouvre la session (acteur + jeton de
+   24 h) ; aucune clé privée n'est stockée dans le navigateur et aucun
+   WebSocket n'est utilisé.
+
 Le champ « Rechercher un compte » accepte un handle (`@user@instance`), une
-URL de profil ou un nom local ; le relais résout l’acteur canonique avant
-d’envoyer le `Follow`. Les avatars et bannières (10 Mo max) sont stockés dans le volume
-`/data/media` et servis par nginx via `GET /media/…`. Le profil est dans
-SQLite ; les autres appareils le rafraîchissent au focus et toutes les 60 s.
-La clé est conservée dans IndexedDB sans phrase secrète (modèle Delta Chat) ;
-le bouton « Exporter la clé » produit une sauvegarde. « Ajouter un appareil »
-génère un code éphémère (10 min, usage unique) à saisir sur le second client.
-Le build génère `sw.js` avec une version de cache dérivée du wasm : ne pas
-éditer `sw.js` à la main.
+URL de profil ou un nom local ; le serveur résout l'acteur canonique avant
+d'envoyer le `Follow`. Les avatars et bannières (10 Mo max) sont stockés dans
+le volume `/data/media` et servis par nginx via `GET /media/…`. Le profil est
+dans SQLite ; les autres appareils le rafraîchissent au focus et toutes les
+15 s. « Se déconnecter » retire la session du navigateur ; le compte reste sur
+le serveur et se reconnecte par un nouveau lien. Le build génère `sw.js` avec
+une version de cache dérivée du wasm : ne pas éditer `sw.js` à la main.
 
 ## 3. nginx — bootstrap HTTP
 
@@ -145,19 +184,54 @@ ssh fedora@veloinfo.quebec \
   'curl -fsS -H "Host: fedivers.veloinfo.quebec" http://127.0.0.1/health; echo'
 ```
 
-Le vhost a `access_log off` (le relais ne journalise pas les IP ; on évite que
+Le vhost a `access_log off` (le serveur ne journalise pas les IP ; on évite que
 nginx le fasse à sa place).
 
 ### Page d'accueil
 
-`/` sert `deploy/server/nginx/fedivers-index.html` (page statique minimale, sans
-frontend). Le relais M0 n'a pas encore de client web : la PWA arrive en M4.
-Mise à jour :
+`/` sert `deploy/server/nginx/fedivers-index.html` (page statique minimale). La
+PWA est servie sur `/app/` (voir plus haut). Mise à jour :
 
 ```sh
 scp deploy/server/nginx/fedivers-index.html fedora@veloinfo.quebec:/tmp/
 ssh fedora@veloinfo.quebec \
   'sudo cp /tmp/fedivers-index.html /usr/share/nginx/html/fedivers-index.html'
+```
+
+### Page publique de profil
+
+`/users/{nom}` sert `fedivers-profile.html` aux navigateurs (si l'en-tête
+`Accept` demande `text/html` sans `application/activity+json` ni
+`application/ld+json`). Les clients ActivityPub reçoivent toujours le JSON du
+serveur. La page lit l'acteur, son outbox, et les endpoints publics :
+
+- `/api/public/followers?username=…` — abonnés enrichis depuis SQLite ;
+- `/api/public/thread?id=…` — contexte/ancêtres des discussions, avec
+  rattachement aux nouvelles locales via `legacy_objects` ;
+- `/api/public/preview?url=…` — aperçus Open Graph/Twitter, mis en cache dans
+  `link_previews`.
+
+Installer la page et la conf nginx :
+
+```sh
+scp deploy/server/nginx/fedivers-profile.html \
+    deploy/server/nginx/fedivers.veloinfo.quebec.conf \
+    fedora@veloinfo.quebec:/tmp/
+ssh fedora@veloinfo.quebec '
+  sudo cp /tmp/fedivers-profile.html /usr/share/nginx/html/fedivers-profile.html &&
+  sudo cp /tmp/fedivers.veloinfo.quebec.conf /etc/nginx/conf.d/fedivers.veloinfo.quebec.conf &&
+  sudo nginx -t && sudo systemctl reload nginx
+'
+```
+
+Vérification :
+
+```sh
+# navigateur : HTML
+curl -sSI -H 'Accept: text/html' https://fedivers.veloinfo.quebec/users/nouveautes | head -3
+# Mastodon / ActivityPub : JSON (même si text/html;q=0.1 est présent)
+curl -sSI -H 'Accept: application/ld+json; profile="https://www.w3.org/ns/activitystreams", application/activity+json, text/html;q=0.1' \
+  https://fedivers.veloinfo.quebec/users/nouveautes | head -3
 ```
 
 ## 4. DNS et certificat
@@ -195,9 +269,9 @@ ssh fedora@veloinfo.quebec '
 Depuis ta machine (le certificat public est déjà de confiance) :
 
 ```sh
-cargo run -p fedivers-m0 --bin fedivers-m0-cli -- keygen \
+cargo run -p fedivers-server --bin fedivers -- keygen \
   --out ~/.fedivers-alice.key
-cargo run -p fedivers-m0 --bin fedivers-m0-cli -- register \
+cargo run -p fedivers-server --bin fedivers -- register \
   --relay https://fedivers.veloinfo.quebec --username alice \
   --key ~/.fedivers-alice.key
 ```
@@ -211,17 +285,19 @@ curl -fsS https://fedivers.veloinfo.quebec/users/alice
 
 Suivre `@alice@fedivers.veloinfo.quebec` depuis Mastodon.
 
-> **Sécurité M0** : l'inscription est ouverte et sans PoW. Pour un test public,
+> **Sécurité** : l'inscription est ouverte et sans PoW. Pour un test public,
 > on peut restreindre `POST /api/accounts` à ton IP dans nginx, ou accepter le
-> risque. Le relais ne journalise pas les IP ; nginx a `access_log off` sur ce
+> risque. Le serveur ne journalise pas les IP ; nginx a `access_log off` sur ce
 > vhost.
 
 ## Arrêt / mise à jour
 
 ```sh
-ssh fedora@veloinfo.quebec 'docker restart fedivers-m0'
-ssh fedora@veloinfo.quebec 'docker logs --tail 50 fedivers-m0'
+ssh fedora@veloinfo.quebec 'docker restart fedivers-server'
+ssh fedora@veloinfo.quebec 'docker logs --tail 50 fedivers-server'
 ```
 
 Mise à jour de l'image : reconstruire en local, `podman save | ssh docker load`,
-puis `~/fedivers/run-m0.sh` (il remplace le conteneur).
+retaguer `localhost/fedivers-server:latest` en `fedivers-server:latest`, puis
+`~/fedivers/run-server.sh` (il remplace le conteneur sans toucher au volume).
+Mettre aussi à jour `fedivers-profile.html` si la page statique a changé.

@@ -1,12 +1,12 @@
-# Rapport d'interop — M0
+# Rapport d'interop — fedivers
 
-Statut : **à remplir** après exécution du M0.
+Statut : compte rendu du déploiement réel et des tests locaux.
 
 ## Environnement
 
 | Composant | Version | Notes |
 |---|---|---|
-| fedivers-m0 | 0.1.0 | commit : |
+| fedivers-server | 0.1.0 | commit : |
 | Mastodon | 4.7.x | image : `ghcr.io/mastodon/mastodon:v4.7.0` |
 | Caddy | 2.x | CA locale, `mastodon.test` / `relay.test` |
 | Podman | 6.x | rootless, port interne 8443 |
@@ -18,7 +18,7 @@ Statut : **à remplir** après exécution du M0.
 | Élément | Valeur |
 |---|---|
 | Hôte | `fedora@veloinfo.quebec` (Fedora 38, nginx 1.26, Docker) |
-| Relais | `fedivers-m0` sur `127.0.0.1:8443`, clé RSA persistée dans le volume `fedivers-m0-data` |
+| Serveur | `fedivers-server` sur `127.0.0.1:8443`, clé RSA persistée dans le volume `fedivers-server-data` |
 | Ingress | nginx hôte, TLS Let's Encrypt pour `fedivers.veloinfo.quebec`, proxy 443 → 8443 |
 | Acteur | `@alice@fedivers.veloinfo.quebec` |
 | Abonné | `@MartinNHamel@mastodon.social` |
@@ -41,13 +41,13 @@ Statut : **à remplir** après exécution du M0.
 Deux problèmes réels ont été corrigés pendant ce déploiement :
 
 1. **authorized fetch** : `mastodon.social` renvoie 401 aux GET d'acteurs non
-   signés. Le relais signe désormais ses GET avec la clé RSA de transport d'un
+   signés. Le serveur signe désormais ses GET avec la clé RSA de transport d'un
    acteur local (`httpsig::sign_get_request`).
 2. **course sur `Undo`** : un `Undo` d'une ancienne demande de follow arrivait
    après un nouveau `Follow` et supprimait l'abonné. On compare désormais l'ID
    du `Follow` avant retrait.
 3. **stabilité de clé** : la clé RSA de transport est persistée dans
-   `M0_DATA_DIR` (volume Docker), sinon chaque redémarrage invalidait le cache
+   `FEDIVERS_DATA_DIR` (volume Docker), sinon chaque redémarrage invalidait le cache
    de clés de Mastodon.
 
 ## Scénarios
@@ -58,9 +58,9 @@ Deux problèmes réels ont été corrigés pendant ce déploiement :
 | S2 | Alice publie via `/api/outbox` signé | ✅ | `delivered: 1` ; status Mastodon public `117741117320584040` |
 | S3 | Réponse depuis Mastodon | ☐ | à tester (répondre au post) |
 | S4 | Preuve falsifiée | ✅ | tests unitaires : altération et mauvaise clé rejetées |
-| S5 | Relais B suit Alice | ✅ | test `two_relays.rs` (Follow/Accept, post public) |
+| S5 | Serveur B suit Alice | ✅ | test `two_relays.rs` (Follow/Accept, post public) |
 | S6 | `Move` vers un acteur du même keypair | ☐ | abonnés migrés |
-| S7 | Audit réseau | ✅ | nginx `access_log off` ; relais : logs sans IP |
+| S7 | Audit réseau | ✅ | nginx `access_log off` ; serveur : logs sans IP |
 
 ## Ce qui passe
 
@@ -70,7 +70,7 @@ Deux problèmes réels ont été corrigés pendant ce déploiement :
 
 -
 
-## Décisions figées après le M0
+## Décisions figées
 
 | Sujet | Décision | Justification |
 |---|---|---|
@@ -85,10 +85,10 @@ Deux problèmes réels ont été corrigés pendant ce déploiement :
 
 | Vérification | Résultat |
 |---|---|
-| `cargo test` (16 unitaires + 4 API + 3 inbound + 1 fédération deux relais) | ✅ |
+| `cargo test` (16 unitaires + 4 API + 3 inbound + 1 fédération deux serveur) | ✅ |
 | Vecteur officiel FEP-8b32 — signature | ✅ `proofValue` identique au vecteur |
 | Vecteur officiel FEP-8b32 — vérification | ✅ |
-| Fédération réelle entre deux relais (Follow/Accept, post public via inbox partagée) | ✅ |
+| Fédération réelle entre deux serveur (Follow/Accept, post public via inbox partagée) | ✅ |
 | Smoke CLI : keygen → register → post → actor → inbox | ✅ (`scripts/smoke.sh`) |
 | Build release | ✅ |
 | Interop Mastodon 4.7 réelle | 🟡 pile saine ; S1–S3 en attente de l’ingress 443 externe (voir ci-dessous) |
@@ -114,7 +114,7 @@ Deux problèmes réels ont été corrigés pendant ce déploiement :
 ### Pile Podman rootless (port interne 8443)
 
 La pile Mastodon 4.7 démarre correctement sous Podman rootless : `db`, `redis`,
-`web`, `streaming`, `sidekiq`, `caddy` et `m0` sont *healthy*. Le relais répond
+`web`, `streaming`, `sidekiq`, `caddy` et `server` sont *healthy*. Le serveur répond
 sur `https://relay.test:8443/health` (interne) et son WebFinger fonctionne sur
 8443.
 
@@ -146,13 +146,13 @@ INTERNAL_HTTPS_PORT=443 ./scripts/mastodon-up.sh
 
 - S1 à S7 ci-dessus.
 - `Move` : `alsoKnownAs` croisés et migration des abonnés.
-- Comportement des versions < 4.7 (repli sur la signature HTTP du relais).
+- Comportement des versions < 4.7 (repli sur la signature HTTP du serveur).
 - **Ingress 443 externe** : le compose publie `8443` (interne) ; l'ingress doit
   forwarder `mastodon.test` et `relay.test` (443) vers `127.0.0.1:8443`. Sans
   lui, Mastodon interroge WebFinger sur `https://relay.test/.well-known/webfinger`
   (443) et ne peut pas résoudre `@alice@relay.test`.
 - **RFC 9421** : Mastodon 4.7 tente d'abord Cavage, puis RFC 9421 si la réponse
-  est 400/401. Le relais M0 ne vérifie que Cavage ; si Cavage échoue, le retry
+  est 400/401. Le serveur le serveur ne vérifie que Cavage ; si Cavage échoue, le retry
   RFC 9421 sera refusé. À implémenter en M2, mais Cavage doit suffire.
 - Le contexte `https://w3id.org/security/data-integrity/v2` n'est pas préchargé
   par Mastodon : il est récupéré via JSON-LD (redirection vers w3.org). La CA

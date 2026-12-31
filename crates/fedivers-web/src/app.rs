@@ -1,26 +1,39 @@
 use anyhow::{anyhow, Result};
-use fedivers_client::Client;
-use fedivers_core::keys::IdentityKey;
+use fedivers_core::Client;
 use leptos::prelude::*;
 use rexie::{ObjectStore, Rexie, TransactionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 const DB_NAME: &str = "fedivers";
 const STORE: &str = "vault";
 const RECORD: &str = "identity";
+const IDENTITIES_RECORD: &str = "identities";
 const LEGACY_VAULT: &str = "session";
 const LEGACY_KEY: &str = "fedivers.session";
+
+thread_local! {
+    static EMAIL_POLL: RefCell<Option<(String, i32)>> = RefCell::new(None);
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Session {
     relay: String,
     actor: String,
-    key: String,
+    #[serde(default)]
+    token: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +63,14 @@ fn slugify(value: &str) -> String {
 
 fn actor_handle(actor: &str) -> String {
     actor.rsplit('/').next().unwrap_or(actor).to_string()
+}
+
+fn actor_display_name(meta: Option<&Value>) -> Option<String> {
+    meta.and_then(|actor| actor.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 fn actor_address(actor: &str) -> String {
@@ -110,6 +131,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn page_at_top() -> bool {
+    web_sys::window()
+        .and_then(|window| window.scroll_y().ok())
+        .map(|y| y <= 80.0)
+        .unwrap_or(true)
+}
+
 fn default_relay() -> String {
     web_sys::window()
         .and_then(|window| window.location().origin().ok())
@@ -145,9 +173,55 @@ async fn session_load() -> Result<Option<Session>> {
         .map_err(db_error)?;
     tx.done().await.map_err(db_error)?;
     match value {
-        Some(value) => Ok(serde_wasm_bindgen::from_value(value).ok()),
+        Some(value) => {
+            let stored: Option<Session> = serde_wasm_bindgen::from_value(value).ok();
+            Ok(stored.filter(|session| !session.token.is_empty()))
+        }
         None => Ok(None),
     }
+}
+
+async fn identities_load() -> Result<Vec<Session>> {
+    let db = open_db().await?;
+    let tx = db
+        .transaction(&[STORE], TransactionMode::ReadOnly)
+        .map_err(db_error)?;
+    let store = tx.store(STORE).map_err(db_error)?;
+    let value = store
+        .get(JsValue::from_str(IDENTITIES_RECORD))
+        .await
+        .map_err(db_error)?;
+    tx.done().await.map_err(db_error)?;
+    let list: Vec<Session> = value
+        .and_then(|value| value.as_string())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    Ok(list)
+}
+
+async fn identities_save(list: &[Session]) -> Result<()> {
+    let db = open_db().await?;
+    let tx = db
+        .transaction(&[STORE], TransactionMode::ReadWrite)
+        .map_err(db_error)?;
+    let store = tx.store(STORE).map_err(db_error)?;
+    let text = serde_json::to_string(list)?;
+    store
+        .put(&JsValue::from_str(&text), Some(&JsValue::from_str(IDENTITIES_RECORD)))
+        .await
+        .map_err(db_error)?;
+    tx.done().await.map_err(db_error)?;
+    Ok(())
+}
+
+async fn remember_identity(session: &Session) -> Result<()> {
+    let mut list = identities_load().await.unwrap_or_default();
+    if let Some(existing) = list.iter_mut().find(|item| item.actor == session.actor) {
+        *existing = session.clone();
+    } else {
+        list.push(session.clone());
+    }
+    identities_save(&list).await
 }
 
 async fn session_save(session: &Session) -> Result<()> {
@@ -166,6 +240,10 @@ async fn session_save(session: &Session) -> Result<()> {
         .delete(JsValue::from_str(LEGACY_VAULT))
         .await
         .map_err(db_error)?;
+    store
+        .delete(JsValue::from_str(IDENTITIES_RECORD))
+        .await
+        .map_err(db_error)?;
     tx.done().await.map_err(db_error)?;
     if let Some(storage) = storage() {
         let _ = storage.remove_item(LEGACY_KEY);
@@ -173,7 +251,7 @@ async fn session_save(session: &Session) -> Result<()> {
     Ok(())
 }
 
-async fn session_delete() -> Result<()> {
+async fn session_delete(_actor: Option<&str>) -> Result<()> {
     let db = open_db().await?;
     let tx = db
         .transaction(&[STORE], TransactionMode::ReadWrite)
@@ -374,7 +452,7 @@ fn shorten_url(raw: &str) -> String {
     text
 }
 
-fn shorten_links(html: &str) -> String {
+fn shorten_links(html: &str, mentions: Option<&Value>) -> String {
     let Ok(parser) = web_sys::DomParser::new() else {
         return html.to_string();
     };
@@ -384,6 +462,7 @@ fn shorten_links(html: &str) -> String {
     let Ok(anchors) = document.query_selector_all("a") else {
         return html.to_string();
     };
+    let mentions_map = mentions.and_then(Value::as_object);
     for index in 0..anchors.length() {
         let Some(node) = anchors.item(index) else {
             continue;
@@ -393,6 +472,42 @@ fn shorten_links(html: &str) -> String {
         };
         let href = anchor.get_attribute("href").unwrap_or_default();
         let text = anchor.text_content().unwrap_or_default();
+        if let Some(tag) = hashtag_from_link(&href) {
+            let _ = anchor.set_attribute("href", &hashtag_href(&tag));
+            let _ = anchor.remove_attribute("target");
+        }
+        if let Some(meta) = mentions_map.and_then(|map| map.get(&href)) {
+            let name = meta
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let icon = meta
+                .get("icon")
+                .and_then(Value::as_str)
+                .filter(|icon| icon.starts_with("http://") || icon.starts_with("https://"));
+            if name.is_some() || icon.is_some() {
+                let label = name.unwrap_or(text.trim()).to_string();
+                let _ = anchor.set_attribute("class", "mention-link");
+                let _ = anchor.set_text_content(Some(""));
+                if let Some(icon) = icon {
+                    if let Ok(image) = document.create_element("img") {
+                        let _ = image.set_attribute("class", "mention-avatar");
+                        let _ = image.set_attribute("src", icon);
+                        let _ = image.set_attribute("alt", "");
+                        let _ = image.set_attribute("loading", "lazy");
+                        let _ = image.set_attribute("referrerpolicy", "no-referrer");
+                        let _ = anchor.append_child(&image);
+                    }
+                }
+                if let Ok(label_span) = document.create_element("span") {
+                    let _ = label_span.set_attribute("class", "mention-name");
+                    label_span.set_text_content(Some(&label));
+                    let _ = anchor.append_child(&label_span);
+                }
+                continue;
+            }
+        }
         let looks_like_url = text.trim_start().starts_with("http://")
             || text.trim_start().starts_with("https://")
             || text.trim_start().starts_with("www.");
@@ -407,16 +522,74 @@ fn shorten_links(html: &str) -> String {
         .unwrap_or_else(|| html.to_string())
 }
 
-fn display_html(html: &str) -> String {
-    shorten_links(&safe_html(html))
+fn display_html(html: &str, mentions: Option<&Value>) -> String {
+    shorten_links(&safe_html(html), mentions)
 }
 
-fn link_preview(preview: Value) -> impl IntoView {
+#[component]
+fn LinkPreview(preview: Value) -> impl IntoView {
     let url = preview["url"].as_str().unwrap_or("").to_string();
     let title = preview["title"].as_str().map(str::to_string);
     let description = preview["description"].as_str().map(str::to_string);
     let image = preview["image"].as_str().map(str::to_string);
     let site = preview["site"].as_str().map(str::to_string);
+    let embed = preview["embed"]
+        .as_str()
+        .filter(|embed| embed.starts_with("https://www.youtube-nocookie.com/embed/"))
+        .map(str::to_string);
+    if let Some(embed) = embed {
+        let (playing, set_playing) = signal(false);
+        let embed_src = embed.clone();
+        let iframe_title = title.clone().unwrap_or_else(|| "Vidéo YouTube".to_string());
+        let thumb_image = image.clone();
+        let thumb_title = title.clone();
+        let watch_url = url.clone();
+        return view! {
+            <div class="youtube-embed" on:click=|ev| ev.stop_propagation()>
+                {move || if playing.get() {
+                    view! {
+                        <iframe
+                            class="youtube-player"
+                            src=embed_src.clone()
+                            title=iframe_title.clone()
+                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                            allowfullscreen=""
+                        ></iframe>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <div class="youtube-card">
+                            <button
+                                class="youtube-thumb"
+                                type="button"
+                                title="Lire la vidéo YouTube"
+                                on:click=move |_| set_playing.set(true)
+                            >
+                                {thumb_image.clone().map(|src| view! {
+                                    <img src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                })}
+                                <span class="youtube-play" aria-hidden="true">"▶"</span>
+                                <span class="youtube-info">
+                                    <span class="site">"YouTube"</span>
+                                    {thumb_title.clone().map(|title| view! { <strong>{title}</strong> })}
+                                </span>
+                            </button>
+                            <a
+                                class="youtube-watch"
+                                href=watch_url.clone()
+                                target="_blank"
+                                rel="noreferrer"
+                                on:click=|ev| ev.stop_propagation()
+                            >"Ouvrir sur YouTube"</a>
+                        </div>
+                    }
+                    .into_any()
+                }}
+            </div>
+        }
+        .into_any();
+    }
     view! {
         <a class="link-preview" href=url target="_blank" rel="noreferrer" on:click=|ev| ev.stop_propagation()>
             {image.map(|src| view! {
@@ -429,6 +602,70 @@ fn link_preview(preview: Value) -> impl IntoView {
             </span>
         </a>
     }
+    .into_any()
+}
+
+fn account_list_view(items: Vec<Value>, status: String, open_profile: Callback<String>) -> AnyView {
+    if items.is_empty() {
+        return view! {
+            <p class="status">{if status.is_empty() { "Aucun compte.".to_string() } else { status }}</p>
+        }
+        .into_any();
+    }
+    let mut items = items;
+    items.sort_by(|a, b| {
+        let activity_a = a["last_activity"].as_str().unwrap_or("");
+        let activity_b = b["last_activity"].as_str().unwrap_or("");
+        activity_b.cmp(activity_a).then_with(|| {
+            a["handle"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["handle"].as_str().unwrap_or("").to_lowercase())
+        })
+    });
+    view! {
+        <div class="search-results account-list">
+            {items.into_iter().map(|item| {
+                let actor = item["actor"].as_str().unwrap_or("").to_string();
+                let handle = item["handle"].as_str().unwrap_or(&actor).to_string();
+                let name = item["name"].as_str().unwrap_or(&handle).to_string();
+                let icon = item["avatar"].as_str().map(str::to_string);
+                let initial = handle
+                    .trim_start_matches('@')
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                let avatar = match icon {
+                    Some(src) => view! {
+                        <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                    }
+                    .into_any(),
+                    None => view! {
+                        <span class="avatar avatar-fallback">{initial}</span>
+                    }
+                    .into_any(),
+                };
+                let profile = open_profile.clone();
+                let actor_click = actor.clone();
+                view! {
+                    <div
+                        class="search-result account-row"
+                        data-account=actor_click.clone()
+                        on:click=move |_| profile.run(actor_click.clone())
+                    >
+                        {avatar}
+                        <div class="who">
+                            <span class="name">{name}</span>
+                        </div>
+                    </div>
+                }
+            }).collect_view()}
+        </div>
+    }
+    .into_any()
 }
 
 fn html_to_text(html: &str) -> String {
@@ -500,7 +737,7 @@ fn load_profile(
     };
     spawn_local(async move {
         let result = async {
-            let client = Client::from_stored(&session.relay, &session.actor, &session.key)?;
+            let client = Client::from_session(&session.relay, &session.actor, &session.token)?;
             client.actor_json().await
         }
         .await;
@@ -572,25 +809,34 @@ fn search_accounts(
     session: Option<Session>,
     query: String,
     set_results: WriteSignal<Vec<Value>>,
+    set_statuses: WriteSignal<Vec<Value>>,
+    set_hashtags: WriteSignal<Vec<Value>>,
     set_status: WriteSignal<String>,
 ) {
     let Some(session) = session else {
         return;
     };
     set_results.set(Vec::new());
+    set_statuses.set(Vec::new());
+    set_hashtags.set(Vec::new());
     set_status.set("Recherche…".to_string());
     spawn_local(async move {
         let result = async {
-            let mut client = Client::from_stored(&session.relay, &session.actor, &session.key)?;
-            client.search(&query).await
+            let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
+            client.search_all(&query).await
         }
         .await;
         match result {
-            Ok(items) => {
-                let empty = items.is_empty();
-                set_results.set(items);
+            Ok(value) => {
+                let accounts = value["items"].as_array().cloned().unwrap_or_default();
+                let statuses = value["statuses"].as_array().cloned().unwrap_or_default();
+                let hashtags = value["hashtags"].as_array().cloned().unwrap_or_default();
+                let empty = accounts.is_empty() && statuses.is_empty() && hashtags.is_empty();
+                set_results.set(accounts);
+                set_statuses.set(statuses);
+                set_hashtags.set(hashtags);
                 set_status.set(if empty {
-                    "Aucun compte trouvé.".to_string()
+                    "Aucun résultat.".to_string()
                 } else {
                     String::new()
                 });
@@ -600,30 +846,52 @@ fn search_accounts(
     });
 }
 
-fn follow_account(
+fn toggle_follow_account(
     session: Option<Session>,
     actor: String,
     label: String,
+    currently_following: bool,
     set_status: WriteSignal<String>,
     set_items: WriteSignal<Vec<Value>>,
-    set_followed: WriteSignal<Option<String>>,
+    follow_states: RwSignal<HashMap<String, bool>>,
+    follow_pending: RwSignal<Option<String>>,
 ) {
     let Some(session) = session else {
         return;
     };
-    set_status.set("Envoi de la demande…".to_string());
+    if follow_pending.get().as_deref() == Some(actor.as_str()) {
+        return;
+    }
+    follow_pending.set(Some(actor.clone()));
+    set_status.set(if currently_following {
+        "Désabonnement…".to_string()
+    } else {
+        "Envoi de la demande…".to_string()
+    });
     spawn_local(async move {
+        let state_actor = actor.clone();
         let result = async {
-            let mut client = Client::from_stored(&session.relay, &session.actor, &session.key)?;
-            client.follow(&actor).await?;
+            let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
+            if currently_following {
+                client.unfollow(&actor).await?;
+            } else {
+                client.follow(&actor).await?;
+            }
             client.timeline().await
         }
         .await;
+        follow_pending.set(None);
         match result {
             Ok(items) => {
                 set_items.set(items);
-                set_followed.set(Some(actor));
-                set_status.set(format!("Demande envoyée à {label}."));
+                follow_states.update(|states| {
+                    states.insert(state_actor, !currently_following);
+                });
+                set_status.set(if currently_following {
+                    format!("Désabonné de {label}.")
+                } else {
+                    format!("Demande envoyée à {label}.")
+                });
             }
             Err(error) => set_status.set(format!("Erreur : {error}")),
         }
@@ -637,13 +905,25 @@ fn thread_query() -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-fn push_thread_url(id: &str) {
+fn thread_href(id: &str) -> String {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("thread", id)
         .finish();
+    format!("?{query}")
+}
+
+fn thread_server_href(id: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("id", id)
+        .finish();
+    format!("{}/discussion?{query}", default_relay().trim_end_matches('/'))
+}
+
+fn push_thread_url(id: &str) {
+    let href = thread_href(id);
     if let Some(window) = web_sys::window() {
         if let Ok(history) = window.history() {
-            let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&format!("?{query}")));
+            let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&href));
         }
     }
 }
@@ -660,6 +940,15 @@ fn replace_app_url() {
     }
 }
 
+fn close_confirmation_window() {
+    if let Some(window) = web_sys::window() {
+        let _ = window.close();
+        // Certains navigateurs refusent window.close() sur un onglet ouvert par
+        // un lien ; ce second essai suffit souvent à fermer la fenêtre.
+        let _ = js_sys::eval("window.open('', '_self'); window.close();");
+    }
+}
+
 fn close_thread(set_open: WriteSignal<bool>, set_pushed: WriteSignal<bool>, pushed: bool) {
     set_open.set(false);
     if pushed {
@@ -672,6 +961,230 @@ fn close_thread(set_open: WriteSignal<bool>, set_pushed: WriteSignal<bool>, push
     } else {
         replace_app_url();
     }
+}
+
+fn email_confirm_query() -> Option<(String, String)> {
+    let search = web_sys::window()?.location().search().ok()?;
+    let params = url::form_urlencoded::parse(search.trim_start_matches('?').as_bytes());
+    for (key, value) in params {
+        if key == "email_login" {
+            return Some((value.into_owned(), "login".to_string()));
+        }
+        if key == "email_link" {
+            return Some((value.into_owned(), "link".to_string()));
+        }
+    }
+    None
+}
+
+async fn apply_email_confirmation(
+    value: &Value,
+    session: RwSignal<Option<Session>>,
+    screen: RwSignal<Screen>,
+    _local_identities: RwSignal<Vec<Session>>,
+) -> String {
+    let actor = value["actor"].as_str().unwrap_or("").to_string();
+    let token = value["token"].as_str().unwrap_or("").to_string();
+    let purpose = value["purpose"].as_str().unwrap_or("");
+    if actor.is_empty() || token.is_empty() {
+        return "Adresse confirmée, mais session serveur absente. Redemande un lien."
+            .to_string();
+    }
+    let stored = Session {
+        relay: default_relay(),
+        actor,
+        token,
+    };
+    if let Err(error) = session_save(&stored).await {
+        return format!("Session non enregistrée : {error}");
+    }
+    session.set(Some(stored));
+    screen.set(Screen::Unlocked);
+    if purpose == "link" {
+        "Adresse confirmée.".to_string()
+    } else {
+        "Connexion confirmée.".to_string()
+    }
+}
+
+fn email_confirmation_key(token: &str) -> String {
+    format!("fedivers-email-confirmed-{token}")
+}
+
+fn publish_email_confirmation(token: &str, value: &Value) {
+    if let Some(storage) = storage() {
+        let payload = serde_json::json!({
+            "email": value.get("email").cloned().unwrap_or(Value::Null),
+            "actor": value.get("actor").cloned().unwrap_or(Value::Null),
+            "purpose": value.get("purpose").cloned().unwrap_or(Value::Null),
+            "token": value.get("token").cloned().unwrap_or(Value::Null),
+        });
+        let _ = storage.set_item(
+            &email_confirmation_key(token),
+            &payload.to_string(),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn confirm_and_apply_email(
+    token: String,
+    kind: String,
+    code: Option<String>,
+    browser: Option<String>,
+    close_on_success: bool,
+    session: RwSignal<Option<Session>>,
+    screen: RwSignal<Screen>,
+    local_identities: RwSignal<Vec<Session>>,
+    set_email_confirm_token: WriteSignal<Option<(String, String)>>,
+    set_email_confirm_need_code: WriteSignal<bool>,
+    set_email_confirm_status: WriteSignal<String>,
+    show_toast: Option<Callback<String>>,
+) {
+    let relay = default_relay();
+    match Client::confirm_email(&relay, &token, code.as_deref(), browser.as_deref()).await {
+        Ok(value) => {
+            publish_email_confirmation(&token, &value);
+            if close_on_success {
+                close_confirmation_window();
+            }
+            let message =
+                apply_email_confirmation(&value, session, screen, local_identities).await;
+            set_email_confirm_status.set(message.clone());
+            set_email_confirm_need_code.set(false);
+            set_email_confirm_token.set(Some((token, kind)));
+            if let Some(toast) = show_toast {
+                toast.run(message);
+            }
+            replace_app_url();
+            scroll_to_top();
+        }
+        Err(error) => {
+            let text = error.to_string();
+            if text.to_lowercase().contains("code") {
+                set_email_confirm_token.set(Some((token, kind)));
+                set_email_confirm_need_code.set(true);
+                let message =
+                    "Entre le code de confirmation indiqué dans le message."
+                        .to_string();
+                set_email_confirm_status.set(message.clone());
+                if let Some(toast) = show_toast {
+                    toast.run(message);
+                }
+            } else {
+                set_email_confirm_token.set(Some((token, kind)));
+                set_email_confirm_need_code.set(false);
+                let message = format!("Lien de confirmation invalide : {text}");
+                set_email_confirm_status.set(message.clone());
+                if let Some(toast) = show_toast {
+                    toast.run(message);
+                }
+                replace_app_url();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_email_confirmation_poll(
+    token: String,
+    kind: String,
+    code: Option<String>,
+    browser: Option<String>,
+    session: RwSignal<Option<Session>>,
+    screen: RwSignal<Screen>,
+    local_identities: RwSignal<Vec<Session>>,
+    set_email_confirm_token: WriteSignal<Option<(String, String)>>,
+    set_email_confirm_need_code: WriteSignal<bool>,
+    set_email_confirm_status: WriteSignal<String>,
+    show_toast: Option<Callback<String>>,
+) {
+    EMAIL_POLL.with(|slot| {
+        if let Some((_, handle)) = slot.borrow_mut().take() {
+            if let Some(window) = web_sys::window() {
+                let _ = window.clear_interval_with_handle(handle);
+            }
+        }
+    });
+    let key = email_confirmation_key(&token);
+    let processed = Rc::new(Cell::new(false));
+    let token_cb = token.clone();
+    let kind_cb = kind.clone();
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if processed.get() {
+            return;
+        }
+        let Some(storage) = storage() else {
+            return;
+        };
+        let Some(raw) = storage.get_item(&key).ok().flatten() else {
+            return;
+        };
+        processed.set(true);
+        let _ = storage.remove_item(&key);
+        let _ = storage.remove_item("fedivers-email-pending");
+        EMAIL_POLL.with(|slot| {
+            if let Some((_, handle)) = slot.borrow_mut().take() {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.clear_interval_with_handle(handle);
+                }
+            }
+        });
+        let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if value.get("actor").and_then(Value::as_str).is_some()
+            && value.get("token").and_then(Value::as_str).is_some()
+        {
+            let token_async = token_cb.clone();
+            let kind_async = kind_cb.clone();
+            let show_toast = show_toast.clone();
+            spawn_local(async move {
+                let message =
+                    apply_email_confirmation(&value, session, screen, local_identities).await;
+                set_email_confirm_status.set(message.clone());
+                set_email_confirm_need_code.set(false);
+                set_email_confirm_token.set(Some((token_async, kind_async)));
+                if let Some(toast) = show_toast {
+                    toast.run(message);
+                }
+                replace_app_url();
+                scroll_to_top();
+            });
+        } else {
+            let token_async = token_cb.clone();
+            let kind_async = kind_cb.clone();
+            let code_async = code.clone();
+            let browser_async = browser.clone();
+            let show_toast = show_toast.clone();
+            spawn_local(async move {
+                confirm_and_apply_email(
+                    token_async,
+                    kind_async,
+                    code_async,
+                    browser_async,
+                    false,
+                    session,
+                    screen,
+                    local_identities,
+                    set_email_confirm_token,
+                    set_email_confirm_need_code,
+                    set_email_confirm_status,
+                    show_toast,
+                )
+                .await;
+            });
+        }
+    });
+    if let Some(window) = web_sys::window() {
+        if let Ok(handle) = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            600,
+        ) {
+            EMAIL_POLL.with(|slot| {
+                *slot.borrow_mut() = Some((token, handle));
+            });
+        }
+    }
+    callback.forget();
 }
 
 fn profile_query() -> Option<String> {
@@ -732,7 +1245,7 @@ fn open_profile(
     set_status.set("Chargement du profil…".to_string());
     spawn_local(async move {
         let result = async {
-            let mut client = Client::from_stored(&session.relay, &session.actor, &session.key)?;
+            let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
             client.profile(&actor).await
         }
         .await;
@@ -755,8 +1268,86 @@ fn is_actor_link(href: &str) -> bool {
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect();
-    (segments.len() == 2 && segments[0] == "users")
-        || (segments.len() == 1 && segments[0].starts_with('@'))
+    (segments.len() == 2
+        && matches!(segments[0], "users" | "profile" | "u" | "user" | "accounts"))
+        || (segments.len() == 1
+            && (segments[0].starts_with('@') || segments[0].starts_with('~')))
+}
+
+fn first_url(text: &str) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for scheme in ["https://", "http://"] {
+        if let Some(position) = text.find(scheme) {
+            let rest = &text[position..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | '"' | '<' | ']'))
+                .unwrap_or(rest.len());
+            let candidate = rest[..end].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'));
+            if url::Url::parse(candidate).is_ok()
+                && best
+                    .as_ref()
+                    .map(|(best_position, _)| position < *best_position)
+                    .unwrap_or(true)
+            {
+                best = Some((position, candidate.to_string()));
+            }
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn hashtag_href(tag: &str) -> String {
+    let raw = tag.trim_start_matches('#');
+    let encoded: String = url::form_urlencoded::byte_serialize(raw.as_bytes()).collect();
+    format!("{}/tags/{encoded}", default_relay().trim_end_matches('/'))
+}
+
+fn is_local_hashtag_href(href: &str) -> bool {
+    href.starts_with(&format!("{}/tags/", default_relay().trim_end_matches('/')))
+}
+
+fn hashtag_query() -> Option<String> {
+    let search = web_sys::window()?.location().search().ok()?;
+    url::form_urlencoded::parse(search.trim_start_matches('?').as_bytes())
+        .find(|(key, _)| key == "hashtag")
+        .map(|(_, value)| value.into_owned())
+}
+
+fn html_to_edit_text(html: &str) -> String {
+    let prepared = html
+        .replace("</p>", "\n\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n");
+    html_to_text(&prepared).trim().to_string()
+}
+
+fn hashtag_from_link(href: &str) -> Option<String> {
+    if let Some(query) = href.strip_prefix('?') {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if key == "hashtag" && !value.is_empty() {
+                return Some(value.into_owned());
+            }
+        }
+    }
+    let url = url::Url::parse(href).ok()?;
+    let segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let raw = match segments.as_slice() {
+        ["tags", tag] | ["tag", tag] | ["hashtag", tag] => *tag,
+        _ => return None,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = url::form_urlencoded::parse(format!("x={raw}").as_bytes())
+        .next()
+        .map(|(_, value)| value.to_string())
+        .unwrap_or_else(|| raw.to_string());
+    Some(format!("#{decoded}"))
 }
 
 fn link_from_event(event: &web_sys::MouseEvent) -> Option<String> {
@@ -791,7 +1382,7 @@ fn load_thread(
     set_status.set("Chargement de la discussion…".to_string());
     spawn_local(async move {
         let result = async {
-            let mut client = Client::from_stored(&session.relay, &session.actor, &session.key)?;
+            let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
             client.thread(&id).await
         }
         .await;
@@ -823,6 +1414,7 @@ fn embedded_post(
     quote: Value,
     label: &'static str,
     open_profile: Callback<String>,
+    open_hashtag: Callback<String>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
     set_lightbox_index: WriteSignal<usize>,
 ) -> impl IntoView {
@@ -843,16 +1435,22 @@ fn embedded_post(
         .and_then(|actor| actor.get("icon"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let display_name = actor_display_name(quote.get("_actor"));
+    let author_view = match display_name {
+        Some(name) => view! { <span class="author-name">{name}</span> }.into_any(),
+        None => view! { {format!("@{handle}")} }.into_any(),
+    };
     let content_html = quote
         .get("content")
         .and_then(Value::as_str)
-        .map(display_html)
+        .map(|html| display_html(html, quote.get("_mentions")))
         .unwrap_or_default();
     let images = post_images(&quote);
     let author_for_href = author.clone();
     let author_for_click = author.clone();
     let profile_for_author = open_profile.clone();
     let profile_for_content = open_profile;
+    let hashtag_for_content = open_hashtag;
     let avatar = match icon {
         Some(src) => view! {
             <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
@@ -872,13 +1470,14 @@ fn embedded_post(
                 <a
                     class="author"
                     href=author_for_href
+                    data-account=author_for_click.clone()
                     on:click=move |ev| {
                         ev.prevent_default();
                         ev.stop_propagation();
                         profile_for_author.run(author_for_click.clone());
                     }
                 >
-                    {format!("@{handle}")}
+                    {author_view}
                 </a>
             </div>
             <div
@@ -890,11 +1489,16 @@ fn embedded_post(
                         if is_actor_link(&href) {
                             ev.prevent_default();
                             profile_for_content.run(href);
+                        } else if let Some(tag) = hashtag_from_link(&href) {
+                            if !is_local_hashtag_href(&href) {
+                                ev.prevent_default();
+                                hashtag_for_content.run(tag);
+                            }
                         }
                     }
                 }
             ></div>
-            {quote.get("_preview").cloned().map(link_preview)}
+            {quote.get("_preview").cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
             {(!images.is_empty()).then(|| {
                 let gallery = images.clone();
                 view! {
@@ -989,7 +1593,7 @@ fn load_reactions(
     set_open.set(true);
     spawn_local(async move {
         let result = async {
-            let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+            let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
             client.reactions(&object, kind).await
         }
         .await;
@@ -1016,7 +1620,10 @@ fn PostMeta(
     open_profile: Callback<String>,
     open_thread: Callback<String>,
     open_reply: Callback<(String, String)>,
+    open_quote: Callback<(String, String)>,
     reply_count: Option<u64>,
+    initial_boost_id: Option<String>,
+    initially_boosted: bool,
 ) -> impl IntoView {
     let object_id = object
         .get("id")
@@ -1054,8 +1661,33 @@ fn PostMeta(
         .map(str::to_string)
         .filter(|updated| object.get("published").and_then(Value::as_str) != Some(updated));
 
-    let (liked, set_liked) = signal(false);
-    let (boosted, set_boosted) = signal(false);
+    let initially_liked = object.get("_likedByMe").and_then(Value::as_bool).unwrap_or(false);
+    let initial_like_id = object
+        .get("_likeId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let initial_boost_id = initial_boost_id.or_else(|| {
+        object
+            .get("_boostAnnounceId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let initially_boosted =
+        initially_boosted || object.get("_boostedByMe").and_then(Value::as_bool).unwrap_or(false);
+    let (liked, set_liked) = signal(initially_liked);
+    let (like_id, set_like_id) = signal(initial_like_id);
+    let (boosted, set_boosted) = signal(initially_boosted);
+    let (boost_id, set_boost_id) = signal(initial_boost_id);
+    let (like_pending, set_like_pending) = signal(false);
+    let (boost_pending, set_boost_pending) = signal(false);
+    let show_toast = use_context::<Callback<String>>();
+    let open_edit = use_context::<Callback<(String, String)>>();
+    let edit_object_id = object_id.clone();
+    let edit_content = object
+        .get("content")
+        .and_then(Value::as_str)
+        .map(html_to_edit_text)
+        .unwrap_or_default();
     let (status, set_status) = signal(String::new());
     let (detail_open, set_detail_open) = signal(false);
     let (detail_title, set_detail_title) = signal(String::new());
@@ -1077,46 +1709,155 @@ fn PostMeta(
         let Some(stored) = session.get() else {
             return;
         };
+        if like_pending.get() {
+            return;
+        }
         let object = like_object.clone();
         let author = like_author.clone();
-        set_status.set("Envoi…".to_string());
+        let was_liked = liked.get();
+        let existing_id = like_id.get();
+        set_liked.set(!was_liked);
+        set_like_pending.set(true);
+        set_status.set(String::new());
+        let show_toast = show_toast.clone();
         spawn_local(async move {
             let result = async {
-                let client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
-                client.like(&object, &author).await
+                let client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                if was_liked {
+                    let Some(like_id) = existing_id else {
+                        anyhow::bail!("identifiant du favori introuvable");
+                    };
+                    client.unlike(&like_id, &object, &author).await?;
+                    Ok::<Option<String>, anyhow::Error>(None)
+                } else {
+                    let response = client.like(&object, &author).await?;
+                    Ok(response["id"].as_str().map(str::to_string))
+                }
             }
             .await;
+            set_like_pending.set(false);
             match result {
-                Ok(_) => {
-                    set_liked.set(true);
-                    set_status.set("Aimé".to_string());
+                Ok(new_id) => {
+                    if was_liked {
+                        set_like_id.set(None);
+                    } else {
+                        set_like_id.set(new_id);
+                    }
                 }
-                Err(error) => set_status.set(format!("Erreur : {error}")),
+                Err(error) => {
+                    set_liked.set(was_liked);
+                    if let Some(toast) = show_toast {
+                        toast.run(format!(
+                            "Impossible de {} : {error}",
+                            if was_liked { "retirer le favori" } else { "ajouter le favori" }
+                        ));
+                    }
+                }
             }
         });
     };
 
-    let on_boost = move |_| {
+    let quote_object = object_id.clone();
+    let quote_author = author.clone();
+    let on_quote = move |_| {
+        open_quote.run((quote_object.clone(), quote_author.clone()));
+    };
+    let delete_object = object_id.clone();
+    let delete_author = author.clone();
+    let is_own_author = move || {
+        session
+            .get()
+            .map(|stored| stored.actor == delete_author)
+            .unwrap_or(false)
+    };
+    let on_delete = move |_| {
         let Some(stored) = session.get() else {
             return;
         };
-        let object = boost_object.clone();
-        let author = boost_author.clone();
-        set_status.set("Partage…".to_string());
+        let confirmed = web_sys::window()
+            .and_then(|window| {
+                window
+                    .confirm_with_message("Supprimer ce message ?")
+                    .ok()
+            })
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        let object = delete_object.clone();
+        set_status.set("Suppression…".to_string());
         spawn_local(async move {
             let result = async {
-                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
-                client.boost(&object, &author).await?;
+                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.delete(&object).await?;
                 client.timeline().await
             }
             .await;
             match result {
                 Ok(items) => {
                     set_items.set(items);
-                    set_boosted.set(true);
-                    set_status.set("Partagé".to_string());
+                    set_status.set("Message supprimé.".to_string());
                 }
                 Err(error) => set_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+    let delete_cb = Callback::new(move |_: ()| on_delete(()));
+
+    let on_boost = move |_| {
+        let Some(stored) = session.get() else {
+            return;
+        };
+        if boost_pending.get() {
+            return;
+        }
+        let object = boost_object.clone();
+        let author = boost_author.clone();
+        let was_boosted = boosted.get();
+        let existing_id = boost_id.get();
+        set_boosted.set(!was_boosted);
+        set_boost_pending.set(true);
+        set_status.set(String::new());
+        let show_toast = show_toast.clone();
+        spawn_local(async move {
+            let result = async {
+                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                let new_id = if was_boosted {
+                    let Some(announce_id) = existing_id else {
+                        anyhow::bail!("identifiant du partage introuvable");
+                    };
+                    client.unboost(&announce_id, &object, &author).await?;
+                    None
+                } else {
+                    let response = client.boost(&object, &author).await?;
+                    Some(response["id"].as_str().map(str::to_string))
+                };
+                if let Ok(items) = client.timeline().await {
+                    set_items.set(items);
+                }
+                Ok::<Option<String>, anyhow::Error>(new_id.flatten())
+            }
+            .await;
+            set_boost_pending.set(false);
+            match result {
+                Ok(new_id) => {
+                    if was_boosted {
+                        set_boost_id.set(None);
+                        set_status.set("Partage annulé".to_string());
+                    } else {
+                        set_boost_id.set(new_id);
+                        set_status.set("Partagé".to_string());
+                    }
+                }
+                Err(error) => {
+                    set_boosted.set(was_boosted);
+                    if let Some(toast) = show_toast {
+                        toast.run(format!(
+                            "Impossible de {} : {error}",
+                            if was_boosted { "annuler le partage" } else { "partager" }
+                        ));
+                    }
+                }
             }
         });
     };
@@ -1167,7 +1908,14 @@ fn PostMeta(
                 )
             >
                 {move || {
-                    let value = shares + u64::from(boosted.get());
+                    let delta = if initially_boosted {
+                        if boosted.get() { 0 } else { -1 }
+                    } else if boosted.get() {
+                        1
+                    } else {
+                        0
+                    };
+                    let value = (shares as i64 + delta).max(0) as u64;
                     format!("{value} partage{}", if value > 1 { "s" } else { "" })
                 }}
             </button>
@@ -1185,7 +1933,14 @@ fn PostMeta(
                 )
             >
                 {move || {
-                    let value = likes + u64::from(liked.get());
+                    let delta = if initially_liked {
+                        if liked.get() { 0 } else { -1 }
+                    } else if liked.get() {
+                        1
+                    } else {
+                        0
+                    };
+                    let value = (likes as i64 + delta).max(0) as u64;
                     format!("{value} favori{}", if value > 1 { "s" } else { "" })
                 }}
             </button>
@@ -1243,7 +1998,7 @@ fn PostMeta(
             <button
                 class="post-action like"
                 class:active=move || liked.get()
-                disabled=!can_act
+                disabled=move || !can_act || like_pending.get()
                 title=move || if liked.get() { "Aimé" } else { "Aimer" }
                 aria-label=move || if liked.get() { "Aimé" } else { "Aimer" }
                 on:click=on_like
@@ -1256,9 +2011,9 @@ fn PostMeta(
             <button
                 class="post-action boost"
                 class:active=move || boosted.get()
-                disabled=!can_act
-                title=move || if boosted.get() { "Partagé" } else { "Partager" }
-                aria-label=move || if boosted.get() { "Partagé" } else { "Partager" }
+                disabled=move || !can_act || boost_pending.get()
+                title=move || if boosted.get() { "Annuler le partage" } else { "Partager" }
+                aria-label=move || if boosted.get() { "Annuler le partage" } else { "Partager" }
                 on:click=on_boost
             >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1269,6 +2024,57 @@ fn PostMeta(
                     <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
                 </svg>
             </button>
+            <button
+                class="post-action quote"
+                disabled=!can_act
+                title="Citer"
+                aria-label="Citer"
+                on:click=on_quote
+            >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M7 7h4v4c0 3-1.5 5-4 6"></path>
+                    <path d="M15 7h4v4c0 3-1.5 5-4 6"></path>
+                </svg>
+            </button>
+            {move || is_own_author().then(|| {
+                let edit_id_for_btn = edit_object_id.clone();
+                let edit_content_for_btn = edit_content.clone();
+                view! {
+                <button
+                    class="post-action edit"
+                    disabled=!can_act
+                    title="Modifier"
+                    aria-label="Modifier"
+                    on:click=move |_| {
+                        if let Some(callback) = open_edit.clone() {
+                            callback.run((edit_id_for_btn.clone(), edit_content_for_btn.clone()));
+                        }
+                    }
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 20h9"></path>
+                        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+                    </svg>
+                </button>
+                <button
+                    class="post-action delete"
+                    disabled=!can_act
+                    title="Supprimer"
+                    aria-label="Supprimer"
+                    on:click=move |_| delete_cb.run(())
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 6h18"></path>
+                        <path d="M8 6V4h8v2"></path>
+                        <path d="M19 6l-1 14H6L5 6"></path>
+                        <path d="M10 11v6"></path>
+                        <path d="M14 11v6"></path>
+                    </svg>
+                </button>
+            }})}
             <span class="action-status">{move || status.get()}</span>
         </div>
         {move || detail_open.get().then(|| {
@@ -1284,8 +2090,13 @@ fn PostMeta(
                         <div class="reaction-list">
                             {items.into_iter().map(|item| {
                                 let actor = item["actor"].as_str().unwrap_or("").to_string();
-                                let name = item["name"].as_str().unwrap_or("").to_string();
                                 let handle = item["handle"].as_str().unwrap_or("").to_string();
+                                let name = item["name"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|name| !name.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| handle.clone());
                                 let icon = item["icon"].as_str().map(str::to_string);
                                 let initial = handle
                                     .trim_start_matches('@')
@@ -1309,6 +2120,7 @@ fn PostMeta(
                                 view! {
                                     <button
                                         class="reaction-row"
+                                        data-account=actor_for_click.clone()
                                         on:click=move |_| {
                                             set_detail_open.set(false);
                                             open_profile.run(actor_for_click.clone());
@@ -1317,7 +2129,6 @@ fn PostMeta(
                                         {avatar}
                                         <span class="who">
                                             <span class="name">{name}</span>
-                                            <span class="handle">{handle}</span>
                                         </span>
                                     </button>
                                 }
@@ -1356,8 +2167,10 @@ fn thread_branch(
     children: &HashMap<String, Vec<Value>>,
     focus: &str,
     open_profile: Callback<String>,
+    open_hashtag: Callback<String>,
     open_thread: Callback<String>,
     open_reply: Callback<(String, String)>,
+    open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
@@ -1370,11 +2183,34 @@ fn thread_branch(
         .unwrap_or("")
         .to_string();
     if object.get("_missing").and_then(Value::as_bool) == Some(true) {
+        let child_views = children.get(&id).map(|kids| {
+            kids.iter()
+                .cloned()
+                .map(|child| {
+                    thread_branch(
+                        child,
+                        children,
+                        focus,
+                        open_profile.clone(),
+                        open_hashtag.clone(),
+                        open_thread.clone(),
+                        open_reply.clone(),
+                        open_quote.clone(),
+                        session,
+                        set_items,
+                        set_lightbox_images,
+                        set_lightbox_index,
+                        depth + 1,
+                    )
+                })
+                .collect_view()
+        });
         return view! {
-            <div class="thread-node root">
+            <div class="thread-node" class:root=depth == 0>
                 <article class="post thread-post missing">
                     <p class="reply-context">"Message parent introuvable ou supprimé."</p>
                 </article>
+                {child_views.map(|views| view! { <div class="thread-children">{views}</div> })}
             </div>
         }
         .into_any();
@@ -1396,6 +2232,11 @@ fn thread_branch(
         .and_then(|actor| actor.get("icon"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let display_name = actor_display_name(object.get("_actor"));
+    let author_view = match display_name {
+        Some(name) => view! { <span class="author-name">{name}</span> }.into_any(),
+        None => view! { {format!("@{handle}")} }.into_any(),
+    };
     let avatar = match icon {
         Some(src) => view! {
             <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
@@ -1410,7 +2251,7 @@ fn thread_branch(
     let content_html = object
         .get("content")
         .and_then(Value::as_str)
-        .map(display_html)
+        .map(|html| display_html(html, object.get("_mentions")))
         .unwrap_or_default();
     let published = object
         .get("published")
@@ -1429,10 +2270,12 @@ fn thread_branch(
         if has_children { " has-children" } else { "" },
     );
     let element_id = if id == focus { "thread-focus" } else { "" };
+    let id_for_click = id.clone();
     let author_for_href = author.to_string();
     let author_for_click = author_for_href.clone();
     let profile_for_content = open_profile.clone();
     let profile_for_author = open_profile.clone();
+    let hashtag_for_content = open_hashtag.clone();
     let child_views = children.get(&id).map(|kids| {
         let views = kids
             .iter()
@@ -1443,8 +2286,10 @@ fn thread_branch(
                     children,
                     focus,
                     open_profile.clone(),
+                    open_hashtag.clone(),
                     open_thread.clone(),
                     open_reply.clone(),
+                    open_quote.clone(),
                     session,
                     set_items,
                     set_lightbox_images,
@@ -1480,7 +2325,16 @@ fn thread_branch(
                     {move || if collapsed.get() { "+" } else { "−" }}
                 </button>
             })}
-            <article id=element_id class=class>
+            <article
+                id=element_id
+                class=class
+                on:click=move |ev| {
+                    if link_from_event(&ev).is_some() {
+                        return;
+                    }
+                    open_thread.run(id_for_click.clone());
+                }
+            >
                 <div class="thread-avatar">{avatar}</div>
                 <div class="thread-body">
                 <header class="post-head">
@@ -1488,13 +2342,14 @@ fn thread_branch(
                         <a
                             class="author"
                             href=author_for_href
+                            data-account=author_for_click.clone()
                             on:click=move |ev| {
                                 ev.prevent_default();
                                 ev.stop_propagation();
                                 profile_for_author.run(author_for_click.clone());
                             }
                         >
-                            {format!("@{handle}")}
+                            {author_view}
                         </a>
                     </div>
                     <time>{relative_time(published)}</time>
@@ -1508,12 +2363,17 @@ fn thread_branch(
                             if is_actor_link(&href) {
                                 ev.prevent_default();
                                 profile_for_content.run(href);
+                            } else if let Some(tag) = hashtag_from_link(&href) {
+                                if !is_local_hashtag_href(&href) {
+                                    ev.prevent_default();
+                                    hashtag_for_content.run(tag);
+                                }
                             }
                         }
                     }
                 ></div>
-                {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), set_lightbox_images, set_lightbox_index))}
-                {object.get("_preview").cloned().map(link_preview)}
+                {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), open_hashtag.clone(), set_lightbox_images, set_lightbox_index))}
+                {object.get("_preview").cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
                 {(!images.is_empty()).then(|| {
                     let gallery = images.clone();
                     view! {
@@ -1544,7 +2404,10 @@ fn thread_branch(
                     open_profile=open_profile.clone()
                     open_thread=open_thread.clone()
                     open_reply=open_reply.clone()
+                    open_quote=open_quote.clone()
                     reply_count=direct_replies
+                    initial_boost_id=None
+                    initially_boosted=false
                 />
                 </div>
             </article>
@@ -1558,8 +2421,10 @@ fn thread_items_view(
     items: Vec<Value>,
     focus: &str,
     open_profile: Callback<String>,
+    open_hashtag: Callback<String>,
     open_thread: Callback<String>,
     open_reply: Callback<(String, String)>,
+    open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
@@ -1569,13 +2434,58 @@ fn thread_items_view(
         .iter()
         .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
         .collect();
+    let mut authors: HashMap<String, String> = HashMap::new();
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
+    for item in &items {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if let Some(author) = item.get("attributedTo").and_then(Value::as_str) {
+            authors.insert(id.clone(), author.to_string());
+        }
+        parents.insert(
+            id,
+            item.get("inReplyTo")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        );
+    }
     let mut children: HashMap<String, Vec<Value>> = HashMap::new();
     let mut roots = Vec::new();
     for item in items {
-        let parent = item.get("inReplyTo").and_then(Value::as_str);
+        let id = item.get("id").and_then(Value::as_str).map(str::to_string);
+        let mut parent = item
+            .get("inReplyTo")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // Un fil publié par le même auteur reste au même niveau : on remonte
+        // les réponses successives du même compte pour éviter l'imbrication.
+        if let (Some(id), Some(author)) = (id.as_deref(), item.get("attributedTo").and_then(Value::as_str)) {
+            let mut guard = 0;
+            while let Some(current) = parent.clone() {
+                if !ids.contains(&current) {
+                    parent = None;
+                    break;
+                }
+                let same_author = authors
+                    .get(&current)
+                    .map(|parent_author| parent_author == author)
+                    .unwrap_or(false);
+                if same_author {
+                    parent = parents.get(&current).cloned().flatten();
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let _ = id;
+        }
         match parent {
-            Some(parent) if ids.contains(parent) => {
-                children.entry(parent.to_string()).or_default().push(item);
+            Some(parent) if ids.contains(&parent) => {
+                children.entry(parent).or_default().push(item);
             }
             _ => roots.push(item),
         }
@@ -1608,8 +2518,10 @@ fn thread_items_view(
                 &children,
                 focus,
                 open_profile.clone(),
+                open_hashtag.clone(),
                 open_thread.clone(),
                 open_reply.clone(),
+                open_quote.clone(),
                 session,
                 set_items,
                 set_lightbox_images,
@@ -1632,7 +2544,7 @@ fn refresh(
     set_status.set("Chargement…".to_string());
     spawn_local(async move {
         let result = async {
-            let mut client = Client::from_stored(&session.relay, &session.actor, &session.key)?;
+            let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
             client.timeline().await
         }
         .await;
@@ -1656,13 +2568,34 @@ fn scroll_to_top() {
 fn App() -> impl IntoView {
     let screen = RwSignal::new(Screen::Loading);
     let session = RwSignal::new(None::<Session>);
+    let local_identities = RwSignal::new(Vec::<Session>::new());
+    let (email_input, set_email_input) = signal(String::new());
+    let (email_status, set_email_status) = signal(String::new());
+    let (email_login_code, set_email_login_code) = signal(None::<String>);
+    let (email_link_input, set_email_link_input) = signal(String::new());
+    let (linked_emails, set_linked_emails) = signal(Vec::<Value>::new());
+    let (linked_accounts, set_linked_accounts) = signal(Vec::<Value>::new());
+    let (email_link_status, set_email_link_status) = signal(String::new());
+    let (email_link_code, set_email_link_code) = signal(None::<String>);
+    let (email_confirm_token, set_email_confirm_token) = signal(None::<(String, String)>);
+    let (email_confirm_need_code, set_email_confirm_need_code) = signal(false);
+    let (email_confirm_code, set_email_confirm_code) = signal(String::new());
+    let (email_confirm_status, set_email_confirm_status) = signal(String::new());
+    let (confirmation_window, set_confirmation_window) = signal(false);
 
     let (relay, set_relay) = signal(default_relay());
     let (username, set_username) = signal(String::new());
     let (content, set_content) = signal(String::new());
+    let (edit_id, set_edit_id) = signal(None::<String>);
+    let (composer_preview_mode, set_composer_preview_mode) = signal(false);
+    let (composer_preview, set_composer_preview) = signal(None::<Value>);
+    let (composer_preview_url, set_composer_preview_url) = signal(None::<String>);
     let (reply_to, set_reply_to) = signal(None::<String>);
     let (reply_actor, set_reply_actor) = signal(None::<String>);
     let (reply_handle, set_reply_handle) = signal(None::<String>);
+    let (quote_to, set_quote_to) = signal(None::<String>);
+    let (quote_actor, set_quote_actor) = signal(None::<String>);
+    let (quote_handle, set_quote_handle) = signal(None::<String>);
     let (status, set_status) = signal(String::new());
     let (items, set_items) = signal(Vec::<Value>::new());
     let (thread_open, set_thread_open) = signal(false);
@@ -1672,6 +2605,7 @@ fn App() -> impl IntoView {
     let (thread_pushed, set_thread_pushed) = signal(false);
     let (composer_open, set_composer_open) = signal(false);
     let (search_open, set_search_open) = signal(false);
+    let search_input_ref = NodeRef::<leptos::html::Input>::new();
     let (profile_open, set_profile_open) = signal(false);
     let (lightbox_images, set_lightbox_images) = signal(Vec::<(String, String)>::new());
     let (lightbox_index, set_lightbox_index) = signal(0usize);
@@ -1682,6 +2616,11 @@ fn App() -> impl IntoView {
     let (view_pushed, set_view_pushed) = signal(false);
     let (view_posts, set_view_posts) = signal(Vec::<Value>::new());
     let (view_posts_status, set_view_posts_status) = signal(String::new());
+    let (view_following, set_view_following) = signal(Vec::<Value>::new());
+    let (view_followers, set_view_followers) = signal(Vec::<Value>::new());
+    let (view_relations_status, set_view_relations_status) = signal(String::new());
+    let (relations_loaded, set_relations_loaded) = signal(None::<String>);
+    let (hover_relation, set_hover_relation) = signal(None::<String>);
     let (view_tab, set_view_tab) = signal("posts".to_string());
 
     let open_profile_cb = Callback::new(move |actor: String| {
@@ -1711,6 +2650,7 @@ fn App() -> impl IntoView {
     });
 
     let open_reply_cb = Callback::new(move |(id, actor): (String, String)| {
+        set_edit_id.set(None);
         let handle = actor_address(&actor);
         let existing = content.get();
         let text = if existing.trim().is_empty() {
@@ -1724,10 +2664,77 @@ fn App() -> impl IntoView {
         set_reply_to.set(Some(id));
         set_reply_actor.set(Some(actor));
         set_reply_handle.set(Some(handle));
+        set_composer_preview_mode.set(false);
         set_composer_open.set(true);
         set_search_open.set(false);
         scroll_to_top();
     });
+
+    let open_quote_cb = Callback::new(move |(id, actor): (String, String)| {
+        set_edit_id.set(None);
+        let handle = actor_address(&actor);
+        set_quote_to.set(Some(id));
+        set_quote_actor.set(Some(actor));
+        set_quote_handle.set(Some(handle));
+        set_reply_to.set(None);
+        set_reply_actor.set(None);
+        set_reply_handle.set(None);
+        set_composer_preview_mode.set(false);
+        set_composer_open.set(true);
+        set_search_open.set(false);
+        scroll_to_top();
+    });
+
+    Effect::new(move |_| {
+        if !composer_preview_mode.get() {
+            return;
+        }
+        let url = first_url(&content.get());
+        if url == composer_preview_url.get() {
+            return;
+        }
+        set_composer_preview_url.set(url.clone());
+        set_composer_preview.set(None);
+        let Some(url) = url else {
+            return;
+        };
+        let Some(stored) = session.get() else {
+            return;
+        };
+        let url_for_check = url.clone();
+        spawn_local(async move {
+            let result = async {
+                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.preview(&url_for_check).await
+            }
+            .await;
+            if composer_preview_url.get().as_deref() == Some(url_for_check.as_str()) {
+                if let Ok(preview) = result {
+                    if !preview.is_null() {
+                        set_composer_preview.set(Some(preview));
+                    }
+                }
+            }
+        });
+    });
+
+    let open_edit_cb = Callback::new(move |(id, text): (String, String)| {
+        set_edit_id.set(Some(id));
+        set_reply_to.set(None);
+        set_reply_actor.set(None);
+        set_reply_handle.set(None);
+        set_quote_to.set(None);
+        set_quote_actor.set(None);
+        set_quote_handle.set(None);
+        set_content.set(text);
+        set_composer_preview_mode.set(false);
+        set_composer_preview.set(None);
+        set_composer_preview_url.set(None);
+        set_composer_open.set(true);
+        set_search_open.set(false);
+        scroll_to_top();
+    });
+    provide_context(open_edit_cb);
 
     // Après chargement du fil, amène le message cliqué dans la vue.
     Effect::new(move |_| {
@@ -1754,7 +2761,7 @@ fn App() -> impl IntoView {
         set_view_posts_status.set("Chargement des publications…".to_string());
         spawn_local(async move {
             let result = async {
-                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
                 client.profile_posts(&actor).await
             }
             .await;
@@ -1767,12 +2774,100 @@ fn App() -> impl IntoView {
             }
         });
     });
-    let (import_actor, set_import_actor) = signal(String::new());
+    Effect::new(move |_| {
+        if !view_open.get() {
+            return;
+        }
+        let tab = view_tab.get();
+        let kind = if let Some(hover) = hover_relation.get() {
+            Some(hover)
+        } else if tab == "following" || tab == "followers" {
+            Some(tab)
+        } else {
+            None
+        };
+        let Some(kind) = kind else {
+            return;
+        };
+        let Some(actor) = view_actor.get() else {
+            return;
+        };
+        let Some(stored) = session.get() else {
+            return;
+        };
+        let key = format!("{kind}:{actor}");
+        if relations_loaded.get().as_deref() == Some(key.as_str()) {
+            return;
+        }
+        set_relations_loaded.set(Some(key));
+        set_view_relations_status.set("Chargement…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                if kind == "following" {
+                    client.following(&actor).await
+                } else {
+                    client.followers(&actor).await
+                }
+            }
+            .await;
+            match result {
+                Ok(items) => {
+                    if kind == "following" {
+                        set_view_following.set(items);
+                    } else {
+                        set_view_followers.set(items);
+                    }
+                    set_view_relations_status.set(String::new());
+                }
+                Err(error) => {
+                    set_relations_loaded.set(None);
+                    set_view_relations_status.set(format!("Erreur : {error}"));
+                }
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        if !view_open.get() {
+            return;
+        }
+        let Some(stored) = session.get() else {
+            return;
+        };
+        if view_actor.get().as_deref() != Some(stored.actor.as_str()) {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(mut client) =
+                Client::from_session(&stored.relay, &stored.actor, &stored.token)
+            {
+                if let Ok(items) = client.linked_emails().await {
+                    set_linked_emails.set(items);
+                }
+                if let Ok(items) = client.linked_accounts().await {
+                    set_linked_accounts.set(items);
+                }
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        if !search_open.get() {
+            return;
+        }
+        if let Some(input) = search_input_ref.get() {
+            let _ = input.focus();
+        }
+    });
+
     let (search_query, set_search_query) = signal(String::new());
     let (search_results, set_search_results) = signal(Vec::<Value>::new());
+    let (search_statuses, set_search_statuses) = signal(Vec::<Value>::new());
+    let (search_hashtags, set_search_hashtags) = signal(Vec::<Value>::new());
     let (search_status, set_search_status) = signal(String::new());
-    let (followed, set_followed) = signal(None::<String>);
-    let (import_key, set_import_key) = signal(String::new());
+    let follow_states = RwSignal::new(HashMap::<String, bool>::new());
+    let follow_pending = RwSignal::new(None::<String>);
     let (profile_name, set_profile_name) = signal(String::new());
     let (profile_summary_html, set_profile_summary_html) = signal(String::new());
     let (profile_summary_text, set_profile_summary_text) = signal(String::new());
@@ -1787,10 +2882,33 @@ fn App() -> impl IntoView {
     let (header_type, set_header_type) = signal(String::new());
     let (header_preview, set_header_preview) = signal(None::<String>);
     let (header_pending, set_header_pending) = signal(false);
-    let (pair_code, set_pair_code) = signal(None::<String>);
-    let (pair_copy_status, set_pair_copy_status) = signal(String::new());
     let (address_copy_status, set_address_copy_status) = signal(String::new());
-    let (pair_input, set_pair_input) = signal(String::new());
+    let (hover_account, set_hover_account) = signal(None::<String>);
+    let (hover_profile, set_hover_profile) = signal(None::<Value>);
+    let (hover_status, set_hover_status) = signal(String::new());
+    let (hover_pos, set_hover_pos) = signal((0.0_f64, 0.0_f64));
+    let hover_cache = Rc::new(RefCell::new(HashMap::<String, Value>::new()));
+    let hover_hide_timer: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    let (toast_message, set_toast_message) = signal(None::<String>);
+    let toast_token = Arc::new(AtomicU32::new(0));
+    let show_toast = Callback::new(move |message: String| {
+        set_toast_message.set(Some(message));
+        let token = toast_token.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let token_check = toast_token.clone();
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            if token_check.load(Ordering::SeqCst) == token {
+                set_toast_message.set(None);
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                callback.as_ref().unchecked_ref(),
+                4000,
+            );
+        }
+        callback.forget();
+    });
+    provide_context(show_toast);
 
     Effect::new(move |_| {
         spawn_local(async move {
@@ -1801,19 +2919,83 @@ fn App() -> impl IntoView {
             }
             match session_load().await {
                 Ok(Some(found)) => {
+                    let session_for_search = found.clone();
                     session.set(Some(found));
                     screen.set(Screen::Unlocked);
-                    return;
+                    if let Some(tag) = hashtag_query() {
+                        set_search_query.set(tag.clone());
+                        set_search_open.set(true);
+                        search_accounts(
+                            Some(session_for_search),
+                            tag,
+                            set_search_results,
+                            set_search_statuses,
+                            set_search_hashtags,
+                            set_search_status,
+                        );
+                        replace_app_url();
+                    }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    screen.set(Screen::Setup);
+                }
                 Err(error) => {
                     set_status.set(format!("Stockage local indisponible : {error}"));
                     screen.set(Screen::Setup);
-                    return;
                 }
             }
 
-            screen.set(Screen::Setup);
+            let confirming_link = email_confirm_query().is_some();
+            if !confirming_link {
+                if let Some(storage) = storage() {
+                    if let Some(raw) = storage.get_item("fedivers-email-pending").ok().flatten() {
+                        if let Ok(pending) = serde_json::from_str::<Value>(&raw) {
+                            let token = pending["token"].as_str().unwrap_or("").to_string();
+                            let kind = pending["kind"].as_str().unwrap_or("login").to_string();
+                            let browser = pending["browser"].as_str().map(str::to_string);
+                            if !token.is_empty() {
+                                start_email_confirmation_poll(
+                                    token,
+                                    kind,
+                                    None,
+                                    browser,
+                                    session,
+                                    screen,
+                                    local_identities,
+                                    set_email_confirm_token,
+                                    set_email_confirm_need_code,
+                                    set_email_confirm_status,
+                                    Some(show_toast),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((token, kind)) = email_confirm_query() {
+                set_confirmation_window.set(true);
+                let browser = storage().and_then(|storage| {
+                    storage
+                        .get_item(&format!("fedivers-email-browser-{token}"))
+                        .ok()
+                        .flatten()
+                });
+                confirm_and_apply_email(
+                    token,
+                    kind,
+                    None,
+                    browser,
+                    true,
+                    session,
+                    screen,
+                    local_identities,
+                    set_email_confirm_token,
+                    set_email_confirm_need_code,
+                    set_email_confirm_status,
+                    Some(show_toast),
+                )
+                .await;
+            }
         });
     });
 
@@ -1898,14 +3080,214 @@ fn App() -> impl IntoView {
         popstate.forget();
     });
 
-    // Le profil vit sur le relais : on le rafraîchit quand l'onglet revient
-    // au premier plan et périodiquement, pour suivre les autres appareils.
+    // Carte de survol d'un compte : affiche un résumé et permet de s'abonner
+    // ou de se désabonner sans quitter la page.
+    Effect::new(move |_| {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        // Pas de carte de survol sur les appareils tactiles sans survol.
+        if let Ok(Some(media)) = window.match_media("(hover: hover)") {
+            if !media.matches() {
+                return;
+            }
+        }
+        let Some(document) = window.document() else {
+            return;
+        };
+        let cache_over = hover_cache.clone();
+        let hide_timer = hover_hide_timer.clone();
+        let over = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |ev: web_sys::MouseEvent| {
+            let Some(target) = ev
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            else {
+                return;
+            };
+            if target
+                .closest(".account-hover-card")
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                if let Some(handle) = hide_timer.take() {
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.clear_timeout_with_handle(handle);
+                    }
+                }
+                return;
+            }
+            let account = target
+                .closest("[data-account]")
+                .ok()
+                .flatten()
+                .and_then(|element| element.get_attribute("data-account"))
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    let anchor = target.closest("a[href]").ok().flatten()?;
+                    let href = anchor.get_attribute("href")?;
+                    ((href.starts_with("http://") || href.starts_with("https://"))
+                        && is_actor_link(&href))
+                    .then_some(href)
+                });
+            if let Some(handle) = hide_timer.take() {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.clear_timeout_with_handle(handle);
+                }
+            }
+            let Some(actor) = account else {
+                let hide = Closure::<dyn FnMut()>::new(move || {
+                    set_hover_account.set(None);
+                    set_hover_profile.set(None);
+                    set_hover_status.set(String::new());
+                });
+                if let Some(window) = web_sys::window() {
+                    if let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        hide.as_ref().unchecked_ref(),
+                        1000,
+                    ) {
+                        hide_timer.set(Some(handle));
+                    }
+                }
+                hide.forget();
+                return;
+            };
+            if hover_account.get().as_deref() == Some(actor.as_str()) {
+                return;
+            }
+            set_hover_account.set(Some(actor.clone()));
+            let width = web_sys::window()
+                .and_then(|window| window.inner_width().ok())
+                .and_then(|value| value.as_f64())
+                .unwrap_or(1024.0);
+            let height = web_sys::window()
+                .and_then(|window| window.inner_height().ok())
+                .and_then(|value| value.as_f64())
+                .unwrap_or(768.0);
+            let x = (ev.client_x() as f64 + 12.0)
+                .min((width - 340.0).max(8.0))
+                .max(8.0);
+            let y = (ev.client_y() as f64 + 16.0)
+                .min((height - 290.0).max(8.0))
+                .max(8.0);
+            set_hover_pos.set((x, y));
+            if let Some(cached) = cache_over.borrow().get(&actor).cloned() {
+                set_hover_profile.set(Some(cached));
+                set_hover_status.set(String::new());
+                return;
+            }
+            set_hover_profile.set(None);
+            set_hover_status.set("Chargement du profil…".to_string());
+            let Some(stored) = session.get() else {
+                return;
+            };
+            let actor_fetch = actor.clone();
+            let cache_fetch = cache_over.clone();
+            spawn_local(async move {
+                let result = async {
+                    let mut client =
+                        Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                    client.profile(&actor_fetch).await
+                }
+                .await;
+                match result {
+                    Ok(profile) => {
+                        cache_fetch
+                            .borrow_mut()
+                            .insert(actor_fetch.clone(), profile.clone());
+                        if hover_account.get().as_deref() == Some(actor_fetch.as_str()) {
+                            set_hover_profile.set(Some(profile));
+                            set_hover_status.set(String::new());
+                        }
+                    }
+                    Err(error) => {
+                        if hover_account.get().as_deref() == Some(actor_fetch.as_str()) {
+                            set_hover_status.set(format!("Profil indisponible : {error}"));
+                        }
+                    }
+                }
+            });
+        });
+        let _ = document
+            .add_event_listener_with_callback("mouseover", over.as_ref().unchecked_ref());
+        over.forget();
+
+        let click = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |ev: web_sys::MouseEvent| {
+            let inside = ev
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                .and_then(|target| target.closest(".account-hover-card").ok().flatten())
+                .is_some();
+            if !inside {
+                set_hover_account.set(None);
+                set_hover_profile.set(None);
+                set_hover_status.set(String::new());
+            }
+        });
+        let _ = document.add_event_listener_with_callback("click", click.as_ref().unchecked_ref());
+        click.forget();
+    });
+
+    // Le profil et le fil principal vivent sur le serveur : on les rafraîchit
+    // quand on est en haut de l'écran (au retour sur l'onglet, au scroll vers le
+    // haut et périodiquement). Quand on lit plus bas, on ne remplace pas le fil.
     Effect::new(move |_| {
         let Some(window) = web_sys::window() else {
             return;
         };
 
         let focus = Closure::<dyn FnMut()>::new(move || {
+            if page_at_top() {
+                sync_state(
+                    session.get(),
+                    set_items,
+                    set_status,
+                    set_profile_name,
+                    set_profile_summary_html,
+                    set_profile_summary_text,
+                    set_profile_avatar,
+                    set_profile_header,
+                    set_profile_status,
+                );
+            }
+        });
+        let _ = window.add_event_listener_with_callback("focus", focus.as_ref().unchecked_ref());
+        focus.forget();
+
+        if let Some(document) = window.document() {
+            let visibility = Closure::<dyn FnMut()>::new(move || {
+                if page_at_top() {
+                    sync_state(
+                        session.get(),
+                        set_items,
+                        set_status,
+                        set_profile_name,
+                        set_profile_summary_html,
+                        set_profile_summary_text,
+                        set_profile_avatar,
+                        set_profile_header,
+                        set_profile_status,
+                    );
+                }
+            });
+            let _ = document.add_event_listener_with_callback(
+                "visibilitychange",
+                visibility.as_ref().unchecked_ref(),
+            );
+            visibility.forget();
+        }
+
+        let last_scroll_refresh = Rc::new(Cell::new(0.0_f64));
+        let last_scroll_refresh_scroll = last_scroll_refresh.clone();
+        let scroll = Closure::<dyn FnMut()>::new(move || {
+            if !page_at_top() {
+                return;
+            }
+            let now = js_sys::Date::now();
+            if now - last_scroll_refresh_scroll.get() < 4_000.0 {
+                return;
+            }
+            last_scroll_refresh_scroll.set(now);
             sync_state(
                 session.get(),
                 set_items,
@@ -1918,31 +3300,15 @@ fn App() -> impl IntoView {
                 set_profile_status,
             );
         });
-        let _ = window.add_event_listener_with_callback("focus", focus.as_ref().unchecked_ref());
-        focus.forget();
-
-        if let Some(document) = window.document() {
-            let visibility = Closure::<dyn FnMut()>::new(move || {
-                sync_state(
-                    session.get(),
-                    set_items,
-                    set_status,
-                    set_profile_name,
-                    set_profile_summary_html,
-                    set_profile_summary_text,
-                    set_profile_avatar,
-                    set_profile_header,
-                    set_profile_status,
-                );
-            });
-            let _ = document.add_event_listener_with_callback(
-                "visibilitychange",
-                visibility.as_ref().unchecked_ref(),
-            );
-            visibility.forget();
-        }
+        let _ =
+            window.add_event_listener_with_callback("scroll", scroll.as_ref().unchecked_ref());
+        scroll.forget();
 
         let poll = Closure::<dyn FnMut()>::new(move || {
+            if !page_at_top() {
+                return;
+            }
+            last_scroll_refresh.set(js_sys::Date::now());
             sync_state(
                 session.get(),
                 set_items,
@@ -1957,7 +3323,7 @@ fn App() -> impl IntoView {
         });
         let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
             poll.as_ref().unchecked_ref(),
-            30_000,
+            15_000,
         );
         poll.forget();
     });
@@ -1971,17 +3337,16 @@ fn App() -> impl IntoView {
         }
         set_status.set("Création…".to_string());
         spawn_local(async move {
-            let identity = IdentityKey::generate();
-            match Client::register_async(&relay, &username, identity).await {
+            match Client::register_server(&relay, &username).await {
                 Ok(client) => {
                     let stored = Session {
                         relay: client.relay().to_string(),
                         actor: client.actor().to_string(),
-                        key: client.identity_base64(),
+                        token: client.session_token(),
                     };
                     match session_save(&stored).await {
                         Ok(()) => set_status.set(String::new()),
-                        Err(error) => set_status.set(format!("Identité non enregistrée : {error}")),
+                        Err(error) => set_status.set(format!("Session non enregistrée : {error}")),
                     }
                     session.set(Some(stored));
                     screen.set(Screen::Unlocked);
@@ -1989,7 +3354,7 @@ fn App() -> impl IntoView {
                 Err(error) => {
                     let message = error.to_string();
                     if message.contains("409") {
-                        set_status.set("Ce nom d’utilisateur existe déjà. Si c’est ton compte, utilise « J’ai déjà une identité » ou un code d’appairage ; sinon choisis un autre nom.".to_string());
+                        set_status.set("Ce nom d’utilisateur existe déjà ; connecte-toi avec son adresse DeltaChat/courriel.".to_string());
                     } else {
                         set_status.set(format!("Erreur : {message}"));
                     }
@@ -1998,145 +3363,176 @@ fn App() -> impl IntoView {
         });
     };
 
-    let on_import = move |_| {
-        let actor = import_actor.get().trim().to_string();
-        let key = import_key.get().trim().to_string();
-        if actor.is_empty() || key.is_empty() {
-            set_status.set("Acteur et clé sont requis.".to_string());
-            return;
-        }
-        let Ok(url) = url::Url::parse(&actor) else {
-            set_status.set("URL d’acteur invalide.".to_string());
-            return;
-        };
-        let stored = Session {
-            relay: url.origin().ascii_serialization(),
-            actor: actor.clone(),
-            key: key.clone(),
-        };
-        set_status.set("Vérification…".to_string());
+    let on_logout = move |_| {
         spawn_local(async move {
-            let result = async {
-                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
-                client.timeline().await
-            }
-            .await;
-            match result {
-                Ok(items) => {
-                    match session_save(&stored).await {
-                        Ok(()) => set_status.set(String::new()),
-                        Err(error) => set_status.set(format!("Identité non enregistrée : {error}")),
-                    }
-                    set_items.set(items);
-                    session.set(Some(stored));
-                    screen.set(Screen::Unlocked);
-                }
-                Err(error) => set_status.set(format!("Erreur : {error}")),
-            }
-        });
-    };
-
-    let on_export = move |_| {
-        if let Some(stored) = session.get() {
-            download_key(&stored.actor, &stored.key);
-            set_status.set("Clé exportée.".to_string());
-        }
-    };
-
-    let on_forget = move |_| {
-        let confirmed = web_sys::window()
-            .and_then(|window| {
-                window
-                    .confirm_with_message(
-                        "Supprimer l’identité de ce navigateur ? Sans export, la clé sera perdue.",
-                    )
-                    .ok()
-            })
-            .unwrap_or(false);
-        if !confirmed {
-            return;
-        }
-        spawn_local(async move {
-            let _ = session_delete().await;
+            let _ = session_delete(None).await;
             session.set(None);
             set_items.set(Vec::new());
-            set_status.set("Identité locale supprimée.".to_string());
+            set_view_open.set(false);
+            set_thread_open.set(false);
+            set_profile_open.set(false);
+            set_composer_open.set(false);
+            set_search_open.set(false);
+            set_hover_account.set(None);
+            set_hover_profile.set(None);
+            set_status.set(String::new());
             screen.set(Screen::Setup);
+            replace_app_url();
+            scroll_to_top();
         });
     };
 
-    let on_pair = move |_| {
+    let on_confirm_email_code = move |_| {
+        let Some((token, kind)) = email_confirm_token.get() else {
+            return;
+        };
+        let code = email_confirm_code.get().trim().to_string();
+        set_email_confirm_status.set("Vérification…".to_string());
+        spawn_local(async move {
+            confirm_and_apply_email(
+                token,
+                kind,
+                Some(code),
+                None,
+                confirmation_window.get(),
+                session,
+                screen,
+                local_identities,
+                set_email_confirm_token,
+                set_email_confirm_need_code,
+                set_email_confirm_status,
+                Some(show_toast),
+            )
+            .await;
+        });
+    };
+
+    let confirm_email_cb = Callback::new(move |_: ()| on_confirm_email_code(()));
+
+    let on_email_login = move |_| {
+        let address = email_input.get().trim().to_string();
+        if address.is_empty() {
+            set_email_status
+                .set("Indique ton adresse DeltaChat (ou lien d’invitation) ou ton courriel.".to_string());
+            return;
+        }
+        let relay = default_relay();
+        set_email_login_code.set(None);
+        set_email_status.set("Envoi du lien de confirmation…".to_string());
+        spawn_local(async move {
+            match Client::request_email_login(&relay, &address).await {
+                Ok(value) => {
+                    let token = value["token"].as_str().unwrap_or("").to_string();
+                    let code = value["code"].as_str().unwrap_or("").to_string();
+                    let browser = value["browser_token"].as_str().unwrap_or("").to_string();
+                    if let Some(storage) = storage() {
+                        let _ = storage.set_item(
+                            &format!("fedivers-email-browser-{token}"),
+                            &browser,
+                        );
+                    }
+                    if let Some(storage) = storage() {
+                        let pending = serde_json::json!({
+                            "token": token,
+                            "kind": "login",
+                            "browser": browser,
+                        });
+                        let _ = storage.set_item("fedivers-email-pending", &pending.to_string());
+                    }
+                    set_email_login_code.set(Some(code.clone()));
+                    set_email_status.set(
+                        "Lien envoyé. Ouvre-le depuis ton compte DeltaChat/courriel ; la confirmation sera reprise automatiquement ici. Sur un autre appareil, saisis le code indiqué dans le message."
+                            .to_string(),
+                    );
+                    start_email_confirmation_poll(
+                        token.clone(),
+                        "login".to_string(),
+                        Some(code.clone()),
+                        Some(browser.clone()),
+                        session,
+                        screen,
+                        local_identities,
+                        set_email_confirm_token,
+                        set_email_confirm_need_code,
+                        set_email_confirm_status,
+                        Some(show_toast),
+                    );
+                    set_email_confirm_token.set(Some((token, "login".to_string())));
+                    set_email_confirm_need_code.set(true);
+                    set_email_confirm_status.set(
+                        "Saisis le code de confirmation indiqué dans le message, ou ouvre le lien de confirmation."
+                            .to_string(),
+                    );
+                    scroll_to_top();
+                }
+                Err(error) => set_email_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+
+    let on_email_link = move |_| {
         let Some(stored) = session.get() else {
             return;
         };
-        set_status.set("Génération du code…".to_string());
-        spawn_local(async move {
-            let Some(code) = random_pairing_code() else {
-                set_status.set("Génération aléatoire indisponible.".to_string());
-                return;
-            };
-            let normalized = normalize_code(&code);
-            let result = async {
-                let plaintext = serde_json::to_vec(&stored)?;
-                let sealed = fedivers_crypto::seal(&normalized, &plaintext)?;
-                let code_id = sha256_hex(normalized.as_bytes());
-                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
-                client
-                    .pair_offer(&code_id, &sealed.salt, &sealed.nonce, &sealed.ciphertext)
-                    .await?;
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-
-            match result {
-                Ok(()) => {
-                    set_pair_code.set(Some(code));
-                    set_pair_copy_status.set(String::new());
-                    set_status.set("Code généré : valable 10 minutes, usage unique.".to_string());
-                }
-                Err(error) => set_status.set(format!("Erreur : {error}")),
-            }
-        });
-    };
-
-    let on_pair_join = move |_| {
-        let code = normalize_code(&pair_input.get());
-        if code.len() < 12 {
-            set_status.set("Code d’appairage invalide.".to_string());
+        let address = email_link_input.get().trim().to_string();
+        if address.is_empty() {
+            set_email_link_status
+                .set("Indique ton adresse DeltaChat (ou lien d’invitation) ou ton courriel.".to_string());
             return;
         }
-        let relay = relay.get();
-        set_status.set("Appairage…".to_string());
+        set_email_link_code.set(None);
+        set_email_link_status.set("Envoi du lien de confirmation…".to_string());
         spawn_local(async move {
-            let code_id = sha256_hex(code.as_bytes());
             let result = async {
-                let blob = Client::pair_fetch(&relay, &code_id).await?;
-                let salt = blob["salt"].as_str().ok_or_else(|| anyhow!("sel absent"))?;
-                let nonce = blob["nonce"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("nonce absent"))?;
-                let ciphertext = blob["ciphertext"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("chiffré absent"))?;
-                let plaintext = fedivers_crypto::open(&code, salt, nonce, ciphertext)
-                    .map_err(|_| anyhow!("Code invalide ou expiré."))?;
-                let stored: Session = serde_json::from_slice(&*plaintext)?;
-                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
-                let items = client.timeline().await?;
-                session_save(&stored).await?;
-                Ok::<_, anyhow::Error>((stored, items))
+                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.request_email_link(&address).await
             }
             .await;
-
             match result {
-                Ok((stored, items)) => {
-                    set_pair_input.set(String::new());
-                    set_items.set(items);
-                    session.set(Some(stored));
-                    screen.set(Screen::Unlocked);
-                    set_status.set("Appareil appairé.".to_string());
+                Ok(value) => {
+                    let token = value["token"].as_str().unwrap_or("").to_string();
+                    let code = value["code"].as_str().unwrap_or("").to_string();
+                    let browser = value["browser_token"].as_str().unwrap_or("").to_string();
+                    if let Some(storage) = storage() {
+                        let _ = storage.set_item(
+                            &format!("fedivers-email-browser-{token}"),
+                            &browser,
+                        );
+                    }
+                    if let Some(storage) = storage() {
+                        let pending = serde_json::json!({
+                            "token": token,
+                            "kind": "link",
+                            "browser": browser,
+                        });
+                        let _ = storage.set_item("fedivers-email-pending", &pending.to_string());
+                    }
+                    set_email_link_code.set(Some(code.clone()));
+                    set_email_link_status.set(
+                        "Lien envoyé. Ouvre-le depuis ton compte DeltaChat/courriel ; la confirmation sera reprise automatiquement ici. Sur un autre appareil, saisis le code indiqué dans le message."
+                            .to_string(),
+                    );
+                    start_email_confirmation_poll(
+                        token.clone(),
+                        "link".to_string(),
+                        Some(code.clone()),
+                        Some(browser.clone()),
+                        session,
+                        screen,
+                        local_identities,
+                        set_email_confirm_token,
+                        set_email_confirm_need_code,
+                        set_email_confirm_status,
+                        Some(show_toast),
+                    );
+                    set_email_confirm_token.set(Some((token, "link".to_string())));
+                    set_email_confirm_need_code.set(true);
+                    set_email_confirm_status.set(
+                        "Saisis le code de confirmation indiqué dans le message, ou ouvre le lien de confirmation."
+                            .to_string(),
+                    );
                 }
-                Err(error) => set_status.set(format!("Erreur : {error}")),
+                Err(error) => set_email_link_status.set(format!("Erreur : {error}")),
             }
         });
     };
@@ -2158,7 +3554,7 @@ fn App() -> impl IntoView {
         set_profile_status.set("Enregistrement…".to_string());
         spawn_local(async move {
             let result = async {
-                let mut client = Client::from_stored(&stored.relay, &stored.actor, &stored.key)?;
+                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
                 let avatar = match avatar_bytes.get() {
                     Some(bytes) => Some(client.upload_media(bytes, &avatar_type.get()).await?),
                     None => profile_avatar.get(),
@@ -2223,12 +3619,22 @@ fn App() -> impl IntoView {
         }
         let parent = reply_to.get();
         let parent_actor = reply_actor.get();
+        let quote = quote_to.get();
+        let quote_actor_value = quote_actor.get();
+        let in_thread = thread_open.get();
+        let editing = edit_id.get();
         set_status.set("Publication…".to_string());
         spawn_local(async move {
-            match Client::from_stored(&stored.relay, &stored.actor, &stored.key) {
+            match Client::from_session(&stored.relay, &stored.actor, &stored.token) {
                 Ok(client) => {
-                    let result = match (parent, parent_actor) {
-                        (Some(parent), Some(actor)) => client.reply(&text, &parent, &actor).await,
+                    let result = match (editing, quote, quote_actor_value, parent, parent_actor) {
+                        (Some(object_id), _, _, _, _) => client.edit(&object_id, &text).await,
+                        (_, Some(quote), Some(actor), _, _) => {
+                            client.quote(&quote, &actor, &text).await
+                        }
+                        (_, _, _, Some(parent), Some(actor)) => {
+                            client.reply(&text, &parent, &actor).await
+                        }
                         _ => client.post(&text).await,
                     };
                     match result {
@@ -2237,7 +3643,21 @@ fn App() -> impl IntoView {
                             set_reply_to.set(None);
                             set_reply_actor.set(None);
                             set_reply_handle.set(None);
+                            set_quote_to.set(None);
+                            set_quote_actor.set(None);
+                            set_quote_handle.set(None);
+                            set_edit_id.set(None);
+                            set_composer_preview_mode.set(false);
+                            set_composer_preview.set(None);
+                            set_composer_preview_url.set(None);
                             set_composer_open.set(false);
+                            if in_thread {
+                                close_thread(
+                                    set_thread_open,
+                                    set_thread_pushed,
+                                    thread_pushed.get(),
+                                );
+                            }
                             refresh(Some(stored), set_items, set_status);
                         }
                         Err(error) => set_status.set(format!("Erreur : {error}")),
@@ -2248,15 +3668,30 @@ fn App() -> impl IntoView {
         });
     };
 
-    let on_search = move |_| {
+    let search_cb = Callback::new(move |_: ()| {
         let query = search_query.get().trim().to_string();
         if query.is_empty() {
-            set_search_status.set("Entre un handle ou un nom.".to_string());
+            set_search_status.set("Entre un compte, un mot-clé ou un #hashtag.".to_string());
             return;
         }
-        set_followed.set(None);
-        search_accounts(session.get(), query, set_search_results, set_search_status);
-    };
+        search_accounts(
+            session.get(),
+            query,
+            set_search_results,
+            set_search_statuses,
+            set_search_hashtags,
+            set_search_status,
+        );
+    });
+    let open_hashtag_cb = Callback::new(move |tag: String| {
+        set_search_query.set(tag);
+        set_search_open.set(true);
+        set_composer_open.set(false);
+        set_hover_account.set(None);
+        set_hover_profile.set(None);
+        search_cb.run(());
+        scroll_to_top();
+    });
 
     let loading = view! {
         <main class="app">
@@ -2272,57 +3707,88 @@ fn App() -> impl IntoView {
             <header class="top">
                 <div>
                     <strong>"fedivers"</strong>
-                    <span class="muted">"relais ActivityPub expérimental"</span>
+                    <span class="muted">"serveur ActivityPub expérimental"</span>
                 </div>
             </header>
+            {move || (email_confirm_token.get().map(|(_, kind)| kind != "login").unwrap_or(false)).then(|| view! {
+                <section class="card">
+                    <h1>"Confirmation DeltaChat / courriel"</h1>
+                    {move || if email_confirm_need_code.get() {
+                        view! {
+                            <label>"Code de confirmation"
+                                <input
+                                    prop:value=move || email_confirm_code.get()
+                                    on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
+                                />
+                            </label>
+                            <button class="primary" on:click=move |_| confirm_email_cb.run(())>
+                                "Valider le code"
+                            </button>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <button on:click=move |_| {
+                                set_email_confirm_token.set(None);
+                                replace_app_url();
+                            }>"Fermer"</button>
+                        }
+                        .into_any()
+                    }}
+                    <p class="status">{move || email_confirm_status.get()}</p>
+                </section>
+            })}
             <section class="card">
-                <h1>"Crée ton identité"</h1>
+                <h1>"Créer un compte"</h1>
                 <p class="muted">
-                    "Pas de mot de passe, comme Delta Chat : la clé est créée et
-                    conservée dans ce navigateur. Un code d’appairage permet de
-                    retrouver la même identité sur un autre appareil."
+                    "Le compte est créé sur le serveur. Connecte ensuite ton adresse DeltaChat ou ton courriel pour t’y connecter depuis n’importe quel appareil."
                 </p>
                 <label>"Relais" <input
                     prop:value=move || relay.get()
                     on:input=move |ev| set_relay.set(event_target_value(&ev))
                 /></label>
                 <label>"Nom d’utilisateur" <input
-                    placeholder="martin_hamel"
+                    placeholder="mon_compte"
                     prop:value=move || username.get()
                     on:input=move |ev| set_username.set(event_target_value(&ev))
                 /></label>
                 <p class="hint">"Identifiant : " {move || slugify(&username.get())}</p>
                 <button class="primary" on:click=on_create>"Créer mon compte"</button>
 
-                <details>
-                    <summary>"J’ai déjà une identité"</summary>
-                    <label>"Acteur (https://…/users/…)" <input
-                        prop:value=move || import_actor.get()
-                        on:input=move |ev| set_import_actor.set(event_target_value(&ev))
-                    /></label>
-                    <label>"Clé (base64)" <input
-                        type="password"
-                        prop:value=move || import_key.get()
-                        on:input=move |ev| set_import_key.set(event_target_value(&ev))
-                    /></label>
-                    <p class="hint">"La clé sera conservée localement, sans phrase secrète."</p>
-                    <button on:click=on_import>"Importer"</button>
-                </details>
-
-                <details>
-                    <summary>"Ajouter cet appareil avec un code"</summary>
-                    <label>"Code d’appairage" <input
-                        placeholder="ABCD-EFGH-JKLM-NPQR"
-                        prop:value=move || pair_input.get()
-                        on:input=move |ev| set_pair_input.set(event_target_value(&ev))
-                    /></label>
-                    <p class="hint">
-                        "Sur l’appareil déjà connecté : Identité locale → Ajouter un appareil."
-                    </p>
-                    <button on:click=on_pair_join>"Appairer"</button>
-                </details>
-
                 <p class="status">{move || status.get()}</p>
+            </section>
+            <section class="card">
+                <h1>"Se connecter avec DeltaChat ou courriel"</h1>
+                <p class="hint">
+                    "Reçois un lien de confirmation sur ton compte DeltaChat (ou un courriel simple). Le lien ouvre une session sur le compte associé à cette adresse, sur cet appareil ou un autre."
+                </p>
+                <label>"Adresse DeltaChat (ou lien d’invitation) ou courriel"
+                    <input
+                        prop:value=move || email_input.get()
+                        on:input=move |ev| set_email_input.set(event_target_value(&ev))
+                    />
+                </label>
+                <button on:click=on_email_login>"Recevoir le lien de confirmation"</button>
+                <p class="status">{move || email_status.get()}</p>
+                {move || (email_confirm_need_code.get()
+                    && email_confirm_token.get().map(|(_, kind)| kind == "login").unwrap_or(false))
+                    .then(|| view! {
+                        <div class="reply-target">
+                            <span>"Confirmation de la connexion"</span>
+                        </div>
+                        <label>"Code de confirmation (indiqué dans le message)"
+                            <input
+                                inputmode="numeric"
+                                autocomplete="one-time-code"
+                                prop:value=move || email_confirm_code.get()
+                                on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
+                            />
+                        </label>
+                        <button class="primary" on:click=move |_| confirm_email_cb.run(())>
+                            "Valider le code"
+                        </button>
+                        <p class="status">{move || email_confirm_status.get()}</p>
+                    })}
             </section>
         </main>
     }
@@ -2337,16 +3803,36 @@ fn App() -> impl IntoView {
                         {move || session.get().map(|s| actor_address(&s.actor)).unwrap_or_default()}
                     </span>
                 </div>
-                <button
-                    class="icon-button"
-                    class:copied=move || address_copy_status.get() == "Copié"
-                    title=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
-                    aria-label=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
-                    on:click=on_copy_address
-                >
-                    {copy_icons()}
-                </button>
             </header>
+
+            {move || email_confirm_token.get().map(|_| view! {
+                <section class="card">
+                    <h1>"Confirmation DeltaChat / courriel"</h1>
+                    {move || if email_confirm_need_code.get() {
+                        view! {
+                            <label>"Code de confirmation"
+                                <input
+                                    prop:value=move || email_confirm_code.get()
+                                    on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
+                                />
+                            </label>
+                            <button class="primary" on:click=move |_| confirm_email_cb.run(())>
+                                "Valider le code"
+                            </button>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <button on:click=move |_| {
+                                set_email_confirm_token.set(None);
+                                replace_app_url();
+                            }>"Fermer"</button>
+                        }
+                        .into_any()
+                    }}
+                    <p class="status">{move || email_confirm_status.get()}</p>
+                </section>
+            })}
 
             {move || profile_open.get().then(|| view! {
             <section class="profile-card" id="my-profile">
@@ -2356,7 +3842,19 @@ fn App() -> impl IntoView {
                     style=move || profile_header.get().map(|url| format!("background-image:url(\"{url}\")")).unwrap_or_default()
                 ></div>
                 <div class="profile-body">
-                    <div class="profile-avatar">
+                    <div
+                        class="profile-avatar profile-avatar-zoom"
+                        on:click=move |_| {
+                            if let Some(src) = profile_avatar.get() {
+                                open_lightbox(
+                                    vec![(src, "Photo de profil".to_string())],
+                                    0,
+                                    set_lightbox_images,
+                                    set_lightbox_index,
+                                );
+                            }
+                        }
+                    >
                         {move || match profile_avatar.get() {
                             Some(src) => view! {
                                 <img class="avatar" src=src alt="" referrerpolicy="no-referrer" />
@@ -2382,7 +3880,21 @@ fn App() -> impl IntoView {
                         <span class="muted">
                             {move || session.get().map(|stored| actor_address(&stored.actor)).unwrap_or_default()}
                         </span>
-                        <div class="profile-bio" inner_html=move || safe_html(&profile_summary_html.get())></div>
+                        <div
+                            class="profile-bio"
+                            inner_html=move || safe_html(&profile_summary_html.get())
+                            on:click=move |ev| {
+                                if let Some(href) = link_from_event(&ev) {
+                                    if let Some(tag) = hashtag_from_link(&href) {
+                                        if !is_local_hashtag_href(&href) {
+                                            ev.prevent_default();
+                                            ev.stop_propagation();
+                                            open_hashtag_cb.run(tag);
+                                        }
+                                    }
+                                }
+                            }
+                        ></div>
                     </div>
                 </div>
                 <details class="profile-editor">
@@ -2422,6 +3934,19 @@ fn App() -> impl IntoView {
 
             {move || composer_open.get().then(|| view! {
             <section class="card sheet" id="composer-sheet">
+                <div class="sheet-head">
+                    <strong>{move || if edit_id.get().is_some() { "Modifier le message" } else { "Nouveau message" }}</strong>
+                    <button on:click=move |_| {
+                        set_composer_open.set(false);
+                        set_reply_to.set(None);
+                        set_reply_actor.set(None);
+                        set_reply_handle.set(None);
+                        set_quote_to.set(None);
+                        set_quote_actor.set(None);
+                        set_quote_handle.set(None);
+                        set_edit_id.set(None);
+                    }>"Fermer"</button>
+                </div>
                 {move || reply_handle.get().map(|handle| view! {
                     <div class="reply-target">
                         <span>"En réponse à " <strong>{handle}</strong></span>
@@ -2432,18 +3957,67 @@ fn App() -> impl IntoView {
                         }>"Annuler la réponse"</button>
                     </div>
                 })}
-                <label>"Nouveau message (Markdown)" <textarea
-                    rows="3"
-                    placeholder="Quoi de neuf ? **gras**, *italique*, [lien](https://…)"
-                    prop:value=move || content.get()
-                    on:input=move |ev| set_content.set(event_target_value(&ev))
-                ></textarea></label>
+                {move || quote_handle.get().map(|handle| view! {
+                    <div class="reply-target">
+                        <span>"Citation de " <strong>{handle}</strong></span>
+                        <button on:click=move |_| {
+                            set_quote_to.set(None);
+                            set_quote_actor.set(None);
+                            set_quote_handle.set(None);
+                        }>"Annuler la citation"</button>
+                    </div>
+                })}
+                <div class="composer-tabs">
+                    <button
+                        class:active=move || !composer_preview_mode.get()
+                        on:click=move |_| set_composer_preview_mode.set(false)
+                    >
+                        "Écrire"
+                    </button>
+                    <button
+                        class:active=move || composer_preview_mode.get()
+                        on:click=move |_| set_composer_preview_mode.set(true)
+                    >
+                        "Aperçu"
+                    </button>
+                </div>
+                {move || if composer_preview_mode.get() {
+                    let raw = content.get();
+                    let html = display_html(&fedivers_core::markdown::to_html(&raw), None);
+                    let empty = raw.trim().is_empty();
+                    view! {
+                        <div class="composer-preview">
+                            {empty.then(|| view! {
+                                <p class="muted">"Rien à prévisualiser pour l’instant."</p>
+                            })}
+                            <div class="post-content" inner_html=html></div>
+                            {move || composer_preview.get().map(|preview| view! {
+                                <LinkPreview preview=preview />
+                            })}
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <label>{move || if edit_id.get().is_some() { "Modifier le message (Markdown)" } else { "Nouveau message (Markdown)" }} <textarea
+                            rows="9"
+                            placeholder="Quoi de neuf ? **gras**, *italique*, [lien](https://…)"
+                            prop:value=move || content.get()
+                            on:input=move |ev| set_content.set(event_target_value(&ev))
+                        ></textarea></label>
+                    }
+                    .into_any()
+                }}
                 <button class="primary" on:click=on_post>"Publier"</button>
                 <button on:click=move |_| {
                     set_composer_open.set(false);
                     set_reply_to.set(None);
                     set_reply_actor.set(None);
                     set_reply_handle.set(None);
+                    set_quote_to.set(None);
+                    set_quote_actor.set(None);
+                    set_quote_handle.set(None);
+                    set_edit_id.set(None);
                 }>"Annuler"</button>
                 <p class="status">{move || status.get()}</p>
             </section>
@@ -2451,21 +4025,37 @@ fn App() -> impl IntoView {
 
             {move || search_open.get().then(|| view! {
             <section class="card sheet" id="search-sheet">
-                <label>"Rechercher un compte" <input
-                    placeholder="@MartinNHamel@mastodon.social"
-                    prop:value=move || search_query.get()
-                    on:input=move |ev| set_search_query.set(event_target_value(&ev))
-                /></label>
-                <p class="hint">
-                    "Handle complet, URL de profil, ou nom d’un compte local."
-                </p>
-                <button on:click=on_search>"Rechercher"</button>
+                <div class="sheet-head">
+                    <strong>"Rechercher"</strong>
+                    <button on:click=move |_| set_search_open.set(false)>"Fermer"</button>
+                </div>
+                <form on:submit=move |ev| {
+                    ev.prevent_default();
+                    search_cb.run(());
+                }>
+                    <label>"Rechercher" <input
+                        node_ref=search_input_ref
+                        autofocus=true
+                        placeholder="Compte, mot-clé ou #hashtag"
+                        prop:value=move || search_query.get()
+                        on:input=move |ev| set_search_query.set(event_target_value(&ev))
+                    /></label>
+                    <p class="hint">
+                        "Comme Mastodon : handle/URL pour un compte, mot-clé pour les messages, ou #hashtag."
+                    </p>
+                    <button type="submit">"Rechercher"</button>
+                </form>
                 <p class="status">{move || search_status.get()}</p>
                 <div class="search-results">
                     {move || search_results.get().into_iter().map(|item| {
                         let actor = item["actor"].as_str().unwrap_or("").to_string();
                         let handle = item["handle"].as_str().unwrap_or(&actor).to_string();
-                        let name = item["name"].as_str().unwrap_or(&handle).to_string();
+                        let name = item["name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| handle.clone());
                         let icon = item["icon"].as_str().map(str::to_string);
                         let initial = handle
                             .trim_start_matches('@')
@@ -2484,45 +4074,56 @@ fn App() -> impl IntoView {
                             }
                             .into_any(),
                         };
-                        let actor_for_click = actor.clone();
                         let actor_for_who = actor.clone();
-                        let actor_for_label = actor.clone();
-                        let actor_for_disabled = actor.clone();
+                        let actor_for_action = actor.clone();
+                        let actor_for_state = actor.clone();
+                        let actor_for_pending_btn = actor.clone();
+                        let actor_for_pending_label = actor.clone();
                         let label = handle.clone();
-                        let is_following = item["following"].as_bool().unwrap_or(false);
+                        let initially_following = item["following"].as_bool().unwrap_or(false);
+                        let is_following = move || {
+                            follow_states
+                                .with(|states| states.get(&actor_for_state).copied())
+                                .unwrap_or(initially_following)
+                        };
                         view! {
                             <div class="search-result">
                                 {avatar}
                                 <div
                                     class="who"
+                                    data-account=actor_for_who.clone()
                                     on:click=move |_| open_profile_cb.run(actor_for_who.clone())
                                 >
                                     <span class="name">{name}</span>
-                                    <span class="handle">{handle}</span>
                                 </div>
                                 <button
                                     disabled=move || {
-                                        is_following
-                                            || followed.get().as_deref() == Some(actor_for_disabled.as_str())
+                                        follow_pending.get().as_deref()
+                                            == Some(actor_for_pending_btn.as_str())
                                     }
                                     on:click=move |_| {
-                                        follow_account(
+                                        let following = follow_states
+                                            .with(|states| states.get(&actor_for_action).copied())
+                                            .unwrap_or(initially_following);
+                                        toggle_follow_account(
                                             session.get(),
-                                            actor_for_click.clone(),
+                                            actor_for_action.clone(),
                                             label.clone(),
+                                            following,
                                             set_search_status,
                                             set_items,
-                                            set_followed,
+                                            follow_states,
+                                            follow_pending,
                                         );
                                     }
                                 >
                                     {move || {
-                                        if is_following {
-                                            "Abonné"
-                                        } else if followed.get().as_deref()
-                                            == Some(actor_for_label.as_str())
+                                        if follow_pending.get().as_deref()
+                                            == Some(actor_for_pending_label.as_str())
                                         {
-                                            "Demandé"
+                                            "…"
+                                        } else if is_following() {
+                                            "Se désabonner"
                                         } else {
                                             "Suivre"
                                         }
@@ -2532,6 +4133,47 @@ fn App() -> impl IntoView {
                         }
                     }).collect_view()}
                 </div>
+                <div class="search-hashtags">
+                    {move || (!search_hashtags.get().is_empty()).then(|| view! {
+                        <h2>"Hashtags"</h2>
+                        <div class="hashtag-list">
+                            {search_hashtags.get().into_iter().map(|item| {
+                                let tag = item["tag"].as_str().unwrap_or("").to_string();
+                                let count = item["count"].as_u64().unwrap_or(0);
+                                let query = format!("#{tag}");
+                                let query_for_click = query.clone();
+                                view! {
+                                    <button
+                                        on:click=move |_| {
+                                            set_search_query.set(query_for_click.clone());
+                                            search_cb.run(());
+                                        }
+                                    >
+                                        {query}" · "{count}
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                    })}
+                </div>
+                {move || (!search_statuses.get().is_empty()).then(|| view! {
+                    <div class="search-statuses">
+                        <h2>"Messages"</h2>
+                        {thread_items_view(
+                            search_statuses.get(),
+                            "",
+                            open_profile_cb,
+                            open_hashtag_cb,
+                            open_thread_cb,
+                            open_reply_cb,
+                            open_quote_cb,
+                            session,
+                            set_items,
+                            set_lightbox_images,
+                            set_lightbox_index,
+                        )}
+                    </div>
+                })}
             </section>
             })}
 
@@ -2553,6 +4195,7 @@ fn App() -> impl IntoView {
                                 .and_then(|actor| actor.get("icon"))
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
+                            let booster_name = actor_display_name(item.get("_actor"));
                             let booster_avatar = match booster_icon {
                                 Some(src) => view! {
                                     <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
@@ -2576,14 +4219,22 @@ fn App() -> impl IntoView {
                                 "post boost"
                             };
                             let boosted_meta = boosted.clone();
+                            let announce_id_for_boost = item.get("id").and_then(Value::as_str).map(str::to_string);
+                            let boosted_by_me = item
+                                .get("actor")
+                                .and_then(Value::as_str)
+                                .map(|actor| session.get().map(|stored| stored.actor == actor).unwrap_or(false))
+                                .unwrap_or(false);
                             let boosted_view = boosted.map(|object| {
-                                embedded_post(object, "Partagé", open_profile_cb, set_lightbox_images, set_lightbox_index).into_any()
+                                embedded_post(object, "Partagé", open_profile_cb, open_hashtag_cb, set_lightbox_images, set_lightbox_index).into_any()
                             });
                             return Some(view! {
                                 <article
                                     class=class
-                                    title="Ouvrir la discussion"
-                                    on:click=move |_| {
+                                    on:click=move |ev| {
+                                        if link_from_event(&ev).is_some() {
+                                            return;
+                                        }
                                         if let Some(id) = boosted_id.clone() {
                                             load_thread(
                                                 session.get(),
@@ -2600,7 +4251,16 @@ fn App() -> impl IntoView {
                                 >
                                     <p class="boost-context">
                                         {booster_avatar}
-                                        <strong>{format!("@{booster_handle}")}</strong>
+                                        {match booster_name {
+                                            Some(name) => view! {
+                                                <strong class="author-name" data-account=booster.to_string()>{name}</strong>
+                                            }
+                                            .into_any(),
+                                            None => view! {
+                                                <strong data-account=booster.to_string()>{format!("@{booster_handle}")}</strong>
+                                            }
+                                            .into_any(),
+                                        }}
                                         <span>" a partagé"</span>
                                         <time>{relative_time(published)}</time>
                                     </p>
@@ -2613,7 +4273,10 @@ fn App() -> impl IntoView {
                                             open_profile=open_profile_cb
                                             open_thread=open_thread_cb
                                             open_reply=open_reply_cb
+                                            open_quote=open_quote_cb
                                             reply_count=None
+                                            initial_boost_id=if boosted_by_me { announce_id_for_boost.clone() } else { None }
+                                            initially_boosted=boosted_by_me
                                         />
                                     })}
                                 </article>
@@ -2625,7 +4288,7 @@ fn App() -> impl IntoView {
                         }
                         let object = item.get("object")?;
                         let raw = object.get("content").and_then(Value::as_str).unwrap_or("");
-                        let content_html = display_html(raw);
+                        let content_html = display_html(raw, object.get("_mentions"));
                         let author = object
                             .get("attributedTo")
                             .and_then(Value::as_str)
@@ -2643,6 +4306,13 @@ fn App() -> impl IntoView {
                             .and_then(|actor| actor.get("icon"))
                             .and_then(Value::as_str)
                             .map(str::to_string);
+                        let display_name = actor_display_name(
+                            item.get("_actor").or_else(|| object.get("_actor")),
+                        );
+                        let author_view = match display_name {
+                            Some(name) => view! { <span class="author-name">{name}</span> }.into_any(),
+                            None => view! { {format!("@{handle}")} }.into_any(),
+                        };
                         let initial = handle.chars().next().unwrap_or('?').to_uppercase().to_string();
                         let avatar = match icon {
                             Some(src) => view! {
@@ -2657,12 +4327,15 @@ fn App() -> impl IntoView {
                         let class = if clickable { "post clickable" } else { "post" };
                         let profile_for_author = open_profile_cb;
                         let profile_for_content = open_profile_cb;
+                        let hashtag_for_content = open_hashtag_cb;
                         let author_for_click = author_url.clone();
                         Some(view! {
                             <article
                                 class=class
-                                title="Ouvrir la discussion"
-                                on:click=move |_| {
+                                on:click=move |ev| {
+                                    if link_from_event(&ev).is_some() {
+                                        return;
+                                    }
                                     if let Some(id) = post_id.clone() {
                                         load_thread(
                                             session.get(),
@@ -2683,13 +4356,14 @@ fn App() -> impl IntoView {
                                         <a
                                             class="author"
                                             href=author_url
+                                            data-account=author_for_click.clone()
                                             on:click=move |ev| {
                                                 ev.prevent_default();
                                                 ev.stop_propagation();
                                                 profile_for_author.run(author_for_click.clone());
                                             }
                                         >
-                                            {format!("@{handle}")}
+                                            {author_view}
                                         </a>
                                     </div>
                                     <div class="post-meta">
@@ -2699,9 +4373,65 @@ fn App() -> impl IntoView {
                                         <time>{relative_time(published)}</time>
                                     </div>
                                 </header>
-                                {reply_to.map(|_| view! {
-                                    <p class="reply-context">"↳ Dans une discussion — clique pour voir le fil"</p>
-                                })}
+                                {match object.get("_thread_summary").and_then(Value::as_array).cloned() {
+                                    Some(summary) if !summary.is_empty() => view! {
+                                        <div class="thread-summary" on:click=|ev| ev.stop_propagation()>
+                                            <span class="thread-summary-title">"Discussion"</span>
+                                            <div class="thread-summary-list">
+                                                {summary.into_iter().map(|entry| {
+                                                    let id = entry["id"].as_str().unwrap_or("").to_string();
+                                                    let actor = entry["actor"].as_str().unwrap_or("").to_string();
+                                                    let name = entry["name"]
+                                                        .as_str()
+                                                        .map(str::trim)
+                                                        .filter(|name| !name.is_empty())
+                                                        .map(str::to_string)
+                                                        .unwrap_or_else(|| actor_address(&actor));
+                                                    let icon = entry["icon"].as_str().map(str::to_string);
+                                                    let excerpt = entry["excerpt"].as_str().unwrap_or("").to_string();
+                                                    let current = entry["current"].as_bool().unwrap_or(false);
+                                                    let href = thread_server_href(&id);
+                                                    let initial = name
+                                                        .chars()
+                                                        .next()
+                                                        .unwrap_or('?')
+                                                        .to_uppercase()
+                                                        .to_string();
+                                                    let avatar = match icon {
+                                                        Some(src) => view! {
+                                                            <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                                        }
+                                                        .into_any(),
+                                                        None => view! {
+                                                            <span class="avatar avatar-fallback small">{initial}</span>
+                                                        }
+                                                        .into_any(),
+                                                    };
+                                                    view! {
+                                                        <a
+                                                            class="thread-summary-item"
+                                                            class:current=current
+                                                            href=href
+                                                            data-account=actor
+                                                            on:click=|ev| ev.stop_propagation()
+                                                        >
+                                                            {avatar}
+                                                            <span class="thread-summary-text">
+                                                                <strong>{name}</strong>
+                                                                <span class="thread-summary-excerpt">{excerpt}</span>
+                                                            </span>
+                                                        </a>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        </div>
+                                    }
+                                    .into_any(),
+                                    _ => reply_to.map(|_| view! {
+                                        <p class="reply-context">"↳ Dans une discussion — clique pour voir le fil"</p>
+                                    })
+                                    .into_any(),
+                                }}
                                 <div
                                     class="post-content"
                                     inner_html=content_html
@@ -2711,12 +4441,17 @@ fn App() -> impl IntoView {
                                             if is_actor_link(&href) {
                                                 ev.prevent_default();
                                                 profile_for_content.run(href);
+                                            } else if let Some(tag) = hashtag_from_link(&href) {
+                                                if !is_local_hashtag_href(&href) {
+                                                    ev.prevent_default();
+                                                    hashtag_for_content.run(tag);
+                                                }
                                             }
                                         }
                                     }
                                 ></div>
-                                {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb, set_lightbox_images, set_lightbox_index))}
-                                {object.get("_preview").cloned().map(link_preview)}
+                                {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb, open_hashtag_cb, set_lightbox_images, set_lightbox_index))}
+                                {object.get("_preview").cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
                                 {(!images.is_empty()).then(|| {
                                     let gallery = images.clone();
                                     view! {
@@ -2747,7 +4482,10 @@ fn App() -> impl IntoView {
                                     open_profile=open_profile_cb
                                     open_thread=open_thread_cb
                                     open_reply=open_reply_cb
+                                    open_quote=open_quote_cb
                                     reply_count=None
+                                    initial_boost_id=None
+                                    initially_boosted=false
                                 />
                             </article>
                         }
@@ -2755,56 +4493,6 @@ fn App() -> impl IntoView {
                     }).collect_view()
                 }}
             </section>
-
-            <details class="settings">
-                <summary>"Identité locale"</summary>
-                <p class="hint">
-                    "La clé est stockée dans ce navigateur, sans phrase secrète.
-                    Exporte-la avant de vider les données du site."
-                </p>
-                <p class="address-line">
-                    <code>{move || session.get().map(|s| actor_address(&s.actor)).unwrap_or_default()}</code>
-                    <button
-                        class="icon-button"
-                        class:copied=move || address_copy_status.get() == "Copié"
-                        title=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
-                        aria-label=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
-                        on:click=on_copy_address
-                    >
-                        {copy_icons()}
-                    </button>
-                </p>
-                <button on:click=on_export>"Exporter la clé"</button>
-                <button class="danger" on:click=on_forget>"Supprimer l’identité locale"</button>
-
-                <div class="pair-box">
-                    <h2>"Ajouter un appareil"</h2>
-                    <p class="hint">
-                        "Génère un code à usage unique, puis saisis-le sur l’autre
-                        appareil. Le relais ne reçoit que l’identité chiffrée."
-                    </p>
-                    <button on:click=on_pair>"Générer un code"</button>
-                    {move || pair_code.get().map(|code| {
-                        let display = code.clone();
-                        let to_copy = code;
-                        view! {
-                            <div class="pair-row">
-                                <span class="pair-code">{display}</span>
-                                <button
-                                    class="icon-button"
-                                    class:copied=move || pair_copy_status.get() == "Copié"
-                                    title=move || if pair_copy_status.get() == "Copié" { "Code copié" } else { "Copier le code" }
-                                    aria-label=move || if pair_copy_status.get() == "Copié" { "Code copié" } else { "Copier le code" }
-                                    on:click=move |_| copy_text(to_copy.clone(), set_pair_copy_status)
-                                >
-                                    {copy_icons()}
-                                </button>
-                            </div>
-                            <p class="hint">"Valable 10 minutes, utilisable une seule fois."</p>
-                        }
-                    })}
-                </div>
-            </details>
 
             {move || thread_open.get().then(|| {
                 let focus = thread_focus.get().unwrap_or_default();
@@ -2819,7 +4507,7 @@ fn App() -> impl IntoView {
                                 <h2>"Discussion"</h2>
                             </header>
                             <p class="status">{move || thread_status.get()}</p>
-                            {thread_items_view(items, &focus, open_profile_cb, open_thread_cb, open_reply_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
+                            {thread_items_view(items, &focus, open_profile_cb, open_hashtag_cb, open_thread_cb, open_reply_cb, open_quote_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
                         </section>
                         <button
                             class="thread-close"
@@ -2845,10 +4533,17 @@ fn App() -> impl IntoView {
                             {match data {
                                 Some(profile) => {
                                     let actor = profile["actor"].as_str().unwrap_or("").to_string();
-                                    let name = profile["name"].as_str().unwrap_or("").to_string();
                                     let handle = profile["handle"].as_str().unwrap_or("").to_string();
+                                    let name = profile["name"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|name| !name.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| handle.clone());
                                     let summary = profile["summary"].as_str().unwrap_or("").to_string();
                                     let icon = profile["icon"].as_str().map(str::to_string);
+                                    let icon_for_zoom = icon.clone();
+                                    let name_for_zoom = name.clone();
                                     let image = profile["image"].as_str().map(str::to_string);
                                     let initial = handle
                                         .trim_start_matches('@')
@@ -2868,10 +4563,16 @@ fn App() -> impl IntoView {
                                         .into_any(),
                                     };
                                     let label = handle.clone();
-                                    let followed_actor = actor.clone();
-                                    let followed_actor_disabled = actor.clone();
+                                    let actor_for_state = actor.clone();
+                                    let actor_for_pending_btn = actor.clone();
+                                    let actor_for_pending_label = actor.clone();
                                     let follow_actor = actor.clone();
-                                    let is_following = profile["following"].as_bool().unwrap_or(false);
+                                    let initially_following = profile["following"].as_bool().unwrap_or(false);
+                                    let is_following = move || {
+                                        follow_states
+                                            .with(|states| states.get(&actor_for_state).copied())
+                                            .unwrap_or(initially_following)
+                                    };
                                     let banner_class = if image.is_some() {
                                         "profile-banner"
                                     } else {
@@ -2889,13 +4590,17 @@ fn App() -> impl IntoView {
                                         .map(|stored| stored.actor == actor)
                                         .unwrap_or(false);
                                     let tab = view_tab.get();
-                                    let mut notes: Vec<Value> = view_posts
-                                        .get()
+                                    let raw_posts = view_posts.get();
+                                    let shares: Vec<Value> = raw_posts
+                                        .iter()
+                                        .filter(|item| item["type"].as_str() == Some("Announce"))
+                                        .cloned()
+                                        .collect();
+                                    let mut notes: Vec<Value> = raw_posts
                                         .into_iter()
                                         .filter_map(|item| {
                                             let object = match item["type"].as_str() {
                                                 Some("Create") => item.get("object").cloned(),
-                                                Some("Announce") => item.get("_object").cloned(),
                                                 _ => None,
                                             }?;
                                             if tab == "media" && post_images(&object).is_empty() {
@@ -2911,7 +4616,83 @@ fn App() -> impl IntoView {
                                             .cmp(left["published"].as_str().unwrap_or(""))
                                     });
                                     let posts_status = view_posts_status.get();
-                                    let posts_view = if notes.is_empty() {
+                                    let shares_view = if shares.is_empty() {
+                                        view! { <p class="status">"Aucun partage."</p> }.into_any()
+                                    } else {
+                                        view! {
+                                            <div class="shares-list">
+                                                {shares.into_iter().map(|item| {
+                                                    let announce_id = item["id"].as_str().unwrap_or("").to_string();
+                                                    let object = item.get("_object").cloned();
+                                                    let target = object.as_ref().and_then(|o| o["id"].as_str()).unwrap_or("").to_string();
+                                                    let author = object.as_ref().and_then(|o| o["attributedTo"].as_str()).unwrap_or("").to_string();
+                                                    let published = item["published"].as_str().unwrap_or("").to_string();
+                                                    let body = object.map(|object| embedded_post(
+                                                        object,
+                                                        "Partagé",
+                                                        open_profile_cb,
+                                                        open_hashtag_cb,
+                                                        set_lightbox_images,
+                                                        set_lightbox_index,
+                                                    ).into_any()).unwrap_or_else(|| view! {
+                                                        <p class="status">"Message partagé indisponible."</p>
+                                                    }.into_any());
+                                                    let can_unboost = is_own && !announce_id.is_empty() && !target.is_empty() && !author.is_empty();
+                                                    let announce_for_click = announce_id.clone();
+                                                    let target_for_click = target.clone();
+                                                    let author_for_click = author.clone();
+                                                    view! {
+                                                        <article class="post share-item">
+                                                            <p class="post-meta">
+                                                                <span>"Partagé " <time>{relative_time(&published)}</time></span>
+                                                            </p>
+                                                            {body}
+                                                            {can_unboost.then(|| view! {
+                                                                <button on:click=move |_| {
+                                                                    let Some(stored) = session.get() else { return; };
+                                                                    let announce_id = announce_for_click.clone();
+                                                                    let target = target_for_click.clone();
+                                                                    let author = author_for_click.clone();
+                                                                    set_view_status.set("Annulation du partage…".to_string());
+                                                                    spawn_local(async move {
+                                                                        let result = async {
+                                                                            let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                                                                            client.unboost(&announce_id, &target, &author).await?;
+                                                                            client.timeline().await
+                                                                        }.await;
+                                                                        match result {
+                                                                            Ok(items) => {
+                                                                                set_items.set(items);
+                                                                                set_view_posts.update(|posts| posts.retain(|post| post["id"].as_str() != Some(announce_id.as_str())));
+                                                                                set_view_status.set("Partage annulé.".to_string());
+                                                                            }
+                                                                            Err(error) => set_view_status.set(format!("Erreur : {error}")),
+                                                                        }
+                                                                    });
+                                                                }>"Annuler le partage"</button>
+                                                            })}
+                                                        </article>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        }
+                                        .into_any()
+                                    };
+                                    let posts_view = if tab == "following" {
+                                        account_list_view(
+                                            view_following.get(),
+                                            view_relations_status.get(),
+                                            open_profile_cb,
+                                        )
+                                    } else if tab == "followers" {
+                                        account_list_view(
+                                            view_followers.get(),
+                                            view_relations_status.get(),
+                                            open_profile_cb,
+                                        )
+                                    } else if tab == "shares" {
+                                        shares_view
+                                    } else if notes.is_empty() {
                                         view! {
                                             <p class="status">
                                                 {if posts_status.is_empty() {
@@ -2927,8 +4708,10 @@ fn App() -> impl IntoView {
                                             notes,
                                             "",
                                             open_profile_cb,
+                                            open_hashtag_cb,
                                             open_thread_cb,
                                             open_reply_cb,
+                                            open_quote_cb,
                                             session,
                                             set_items,
                                             set_lightbox_images,
@@ -2939,18 +4722,177 @@ fn App() -> impl IntoView {
                                     view! {
                                         <div class=banner_class style=banner_style></div>
                                         <div class="profile-body">
-                                            <div class="profile-avatar">{avatar}</div>
+                                            <div
+                                                class="profile-avatar profile-avatar-zoom"
+                                                on:click=move |_| {
+                                                    if let Some(src) = icon_for_zoom.clone() {
+                                                        open_lightbox(
+                                                            vec![(src, format!("Photo de profil de {name_for_zoom}"))],
+                                                            0,
+                                                            set_lightbox_images,
+                                                            set_lightbox_index,
+                                                        );
+                                                    }
+                                                }
+                                            >{avatar}</div>
                                             <div class="profile-meta">
                                                 <h1>{name}</h1>
                                                 <span class="muted">{handle}</span>
-                                                <div class="profile-bio" inner_html=move || safe_html(&summary)></div>
+                                                <a
+                                                    class="profile-original"
+                                                    href=actor.clone()
+                                                    target="_blank"
+                                                    rel="noreferrer"
+                                                >"Voir le profil original ↗"</a>
+                                                <div
+                                                    class="profile-bio"
+                                                    inner_html=move || safe_html(&summary)
+                                                    on:click=move |ev| {
+                                                        if let Some(href) = link_from_event(&ev) {
+                                                            if let Some(tag) = hashtag_from_link(&href) {
+                                                                if !is_local_hashtag_href(&href) {
+                                                                    ev.prevent_default();
+                                                                    ev.stop_propagation();
+                                                                    open_hashtag_cb.run(tag);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                ></div>
                                             </div>
                                         </div>
                                         <div class="profile-stats">
-                                            <span><strong>{posts_count}</strong>" publications"</span>
-                                            <span><strong>{following_count}</strong>" abonnements"</span>
-                                            <span><strong>{followers_count}</strong>" abonnés"</span>
+                                            <button
+                                                class="profile-stat"
+                                                on:click=move |_| set_view_tab.set("posts".to_string())
+                                            >
+                                                <strong>{posts_count}</strong>" publications"
+                                            </button>
+                                            <span
+                                                class="relation-stat"
+                                                on:mouseenter=move |_| {
+                                                    set_hover_relation.set(Some("following".to_string()));
+                                                }
+                                                on:mouseleave=move |_| set_hover_relation.set(None)
+                                            >
+                                                <button
+                                                    class="profile-stat"
+                                                    on:click=move |_| set_view_tab.set("following".to_string())
+                                                >
+                                                    <strong>{following_count}</strong>" abonnements"
+                                                </button>
+                                                {move || {
+                                                    (hover_relation.get().as_deref() == Some("following")).then(|| {
+                                                        let items = view_following.get();
+                                                        let status = view_relations_status.get();
+                                                        view! {
+                                                            <div
+                                                                class="relation-popover"
+                                                                on:click=|ev| ev.stop_propagation()
+                                                            >
+                                                                {account_list_view(items, status, open_profile_cb)}
+                                                            </div>
+                                                        }
+                                                    })
+                                                }}
+                                            </span>
+                                            <span
+                                                class="relation-stat"
+                                                on:mouseenter=move |_| {
+                                                    set_hover_relation.set(Some("followers".to_string()));
+                                                }
+                                                on:mouseleave=move |_| set_hover_relation.set(None)
+                                            >
+                                                <button
+                                                    class="profile-stat"
+                                                    on:click=move |_| set_view_tab.set("followers".to_string())
+                                                >
+                                                    <strong>{followers_count}</strong>" abonnés"
+                                                </button>
+                                                {move || {
+                                                    (hover_relation.get().as_deref() == Some("followers")).then(|| {
+                                                        let items = view_followers.get();
+                                                        let status = view_relations_status.get();
+                                                        view! {
+                                                            <div
+                                                                class="relation-popover"
+                                                                on:click=|ev| ev.stop_propagation()
+                                                            >
+                                                                {account_list_view(items, status, open_profile_cb)}
+                                                            </div>
+                                                        }
+                                                    })
+                                                }}
+                                            </span>
                                         </div>
+                                        {is_own.then(|| view! {
+                                            <div class="profile-accounts">
+                                                <span class="section-label">"Comptes liés"</span>
+                                                <div class="account-switch-list">
+                                                    {move || linked_accounts.get().into_iter().map(|item| {
+                                                        let target = item["actor"].as_str().unwrap_or("").to_string();
+                                                        let name = item["name"].as_str().unwrap_or("").to_string();
+                                                        let username = item["username"].as_str().unwrap_or("").to_string();
+                                                        let is_current = session.get().map(|stored| stored.actor == target).unwrap_or(false);
+                                                        let target_click = target.clone();
+                                                        view! {
+                                                            <button
+                                                                class="account-switch"
+                                                                class:current=is_current
+                                                                disabled=is_current
+                                                                on:click=move |_| {
+                                                                    let Some(stored) = session.get() else { return; };
+                                                                    let target = target_click.clone();
+                                                                    if target == stored.actor { return; }
+                                                                    spawn_local(async move {
+                                                                        let result = async {
+                                                                            let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                                                                            client.switch_account(&target).await
+                                                                        }.await;
+                                                                        match result {
+                                                                            Ok(value) => {
+                                                                                let Some(token) = value["token"].as_str().map(str::to_string) else { return; };
+                                                                                let actor = value["actor"].as_str().unwrap_or(&target).to_string();
+                                                                                let new_session = Session {
+                                                                                    relay: stored.relay.clone(),
+                                                                                    actor,
+                                                                                    token,
+                                                                                };
+                                                                                let _ = session_save(&new_session).await;
+                                                                                session.set(Some(new_session.clone()));
+                                                                                set_view_open.set(false);
+                                                                                set_view_pushed.set(false);
+                                                                                set_items.set(Vec::new());
+                                                                                refresh(Some(new_session.clone()), set_items, set_status);
+                                                                                load_profile(
+                                                                                    Some(new_session),
+                                                                                    set_profile_name,
+                                                                                    set_profile_summary_html,
+                                                                                    set_profile_summary_text,
+                                                                                    set_profile_avatar,
+                                                                                    set_profile_header,
+                                                                                    set_profile_status,
+                                                                                );
+                                                                                scroll_to_top();
+                                                                            }
+                                                                            Err(error) => set_view_status.set(format!("Basculement impossible : {error}")),
+                                                                        }
+                                                                    });
+                                                                }
+                                                            >
+                                                                <span class="account-switch-name">
+                                                                    {if name.is_empty() { username.clone() } else { name }}
+                                                                </span>
+                                                                <span class="account-switch-handle">
+                                                                    {format!("@{username}@fedivers.veloinfo.quebec")}
+                                                                </span>
+                                                                {is_current.then(|| view! { <span class="account-switch-badge">"actif"</span> })}
+                                                            </button>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            </div>
+                                        })}
                                         <div class="profile-actions">
                                             {if is_own {
                                                 view! {
@@ -2962,34 +4904,46 @@ fn App() -> impl IntoView {
                                                     }>
                                                         "Modifier le profil"
                                                     </button>
+                                                    <button on:click=on_copy_address>
+                                                        {move || if address_copy_status.get() == "Copié" {
+                                                            "Adresse copiée"
+                                                        } else {
+                                                            "Copier le nom"
+                                                        }}
+                                                    </button>
+                                                    <button on:click=on_logout>"Se déconnecter"</button>
                                                 }
                                                 .into_any()
                                             } else {
                                                 view! {
                                                     <button
                                                         disabled=move || {
-                                                            is_following
-                                                                || followed.get().as_deref()
-                                                                    == Some(followed_actor_disabled.as_str())
+                                                            follow_pending.get().as_deref()
+                                                                == Some(actor_for_pending_btn.as_str())
                                                         }
                                                         on:click=move |_| {
-                                                            follow_account(
+                                                            let following = follow_states
+                                                                .with(|states| states.get(&follow_actor).copied())
+                                                                .unwrap_or(initially_following);
+                                                            toggle_follow_account(
                                                                 session.get(),
                                                                 follow_actor.clone(),
                                                                 label.clone(),
+                                                                following,
                                                                 set_view_status,
                                                                 set_items,
-                                                                set_followed,
+                                                                follow_states,
+                                                                follow_pending,
                                                             );
                                                         }
                                                     >
                                                         {move || {
-                                                            if is_following {
-                                                                "Abonné"
-                                                            } else if followed.get().as_deref()
-                                                                == Some(followed_actor.as_str())
+                                                            if follow_pending.get().as_deref()
+                                                                == Some(actor_for_pending_label.as_str())
                                                             {
-                                                                "Demandé"
+                                                                "…"
+                                                            } else if is_following() {
+                                                                "Se désabonner"
                                                             } else {
                                                                 "Suivre"
                                                             }
@@ -3000,6 +4954,60 @@ fn App() -> impl IntoView {
                                             }}
                                             <p class="status">{move || view_status.get()}</p>
                                         </div>
+                                        {is_own.then(|| view! {
+                                            <details class="pair-box profile-account" open=true>
+                                                <summary>"Adresses liées"</summary>
+                                                {move || {
+                                                    let items = linked_emails.get();
+                                                    if items.is_empty() {
+                                                        view! {
+                                                            <p class="hint">"Aucune adresse liée pour le moment."</p>
+                                                        }
+                                                        .into_any()
+                                                    } else {
+                                                        view! {
+                                                            <ul class="linked-emails">
+                                                                {items.into_iter().enumerate().map(|(index, item)| {
+                                                                    let email = item["email"].as_str().unwrap_or("").to_string();
+                                                                    view! {
+                                                                        <li class="linked-email-item" class:featured=index == 0>
+                                                                            <span class="linked-email">{email}</span>
+                                                                        </li>
+                                                                    }
+                                                                }).collect_view()}
+                                                            </ul>
+                                                        }
+                                                        .into_any()
+                                                    }
+                                                }}
+                                                <p class="hint">
+                                                    "Reçois un lien de confirmation sur ton compte DeltaChat ou ton courriel pour lier une nouvelle adresse."
+                                                </p>
+                                                <label>"Ajouter une adresse DeltaChat (ou lien d’invitation) ou un courriel"
+                                                    <input
+                                                        prop:value=move || email_link_input.get()
+                                                        on:input=move |ev| set_email_link_input.set(event_target_value(&ev))
+                                                    />
+                                                </label>
+                                                <button on:click=on_email_link>"Envoyer le lien de confirmation"</button>
+                                                <p class="status">{move || email_link_status.get()}</p>
+                                                {move || (email_confirm_need_code.get()
+                                                    && email_confirm_token.get().map(|(_, kind)| kind == "link").unwrap_or(false))
+                                                    .then(|| view! {
+                                                        <label>"Code de confirmation (dans le message)"
+                                                            <input
+                                                                inputmode="numeric"
+                                                                autocomplete="one-time-code"
+                                                                prop:value=move || email_confirm_code.get()
+                                                                on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
+                                                            />
+                                                        </label>
+                                                        <button class="primary" on:click=move |_| confirm_email_cb.run(())>
+                                                            "Valider le code"
+                                                        </button>
+                                                    })}
+                                            </details>
+                                        })}
                                         <div class="profile-tabs">
                                             <button
                                                 class:active=move || view_tab.get() == "posts"
@@ -3012,6 +5020,37 @@ fn App() -> impl IntoView {
                                                 on:click=move |_| set_view_tab.set("media".to_string())
                                             >
                                                 "Médias"
+                                            </button>
+                                            <button
+                                                class:active=move || view_tab.get() == "shares"
+                                                on:click=move |_| {
+                                                    set_view_tab.set("shares".to_string());
+                                                    if let Some(stored) = session.get() {
+                                                        spawn_local(async move {
+                                                            let result = async {
+                                                                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                                                                client.profile_posts(&stored.actor).await
+                                                            }.await;
+                                                            if let Ok(items) = result {
+                                                                set_view_posts.set(items);
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            >
+                                                "Partages"
+                                            </button>
+                                            <button
+                                                class:active=move || view_tab.get() == "following"
+                                                on:click=move |_| set_view_tab.set("following".to_string())
+                                            >
+                                                "Abonnements"
+                                            </button>
+                                            <button
+                                                class:active=move || view_tab.get() == "followers"
+                                                on:click=move |_| set_view_tab.set("followers".to_string())
+                                            >
+                                                "Abonnés"
                                             </button>
                                         </div>
                                         <div class="profile-posts">{posts_view}</div>
@@ -3111,6 +5150,10 @@ fn App() -> impl IntoView {
                     aria-label="Composer"
                     on:click=move |_| {
                         set_composer_open.update(|open| *open = !*open);
+                        if composer_open.get() {
+                            set_composer_preview_mode.set(false);
+                            set_edit_id.set(None);
+                        }
                         set_search_open.set(false);
                     }
                 >
@@ -3123,7 +5166,17 @@ fn App() -> impl IntoView {
             </div>
 
             <nav class="bottom-nav">
-                <button on:click=move |_| scroll_to_top()>
+                <button on:click=move |_| {
+                    set_view_open.set(false);
+                    set_view_pushed.set(false);
+                    set_thread_open.set(false);
+                    set_thread_pushed.set(false);
+                    set_profile_open.set(false);
+                    set_composer_open.set(false);
+                    set_search_open.set(false);
+                    replace_app_url();
+                    scroll_to_top();
+                }>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="m3 11 9-8 9 8v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path>
@@ -3199,6 +5252,173 @@ fn App() -> impl IntoView {
                     "Chercher"
                 </button>
             </nav>
+
+            {move || hover_account.get().map(|actor| {
+                let profile = hover_profile.get();
+                let status = hover_status.get();
+                let pos = hover_pos.get();
+                let handle = profile
+                    .as_ref()
+                    .and_then(|value| value["handle"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| actor_address(&actor));
+                let name = profile
+                    .as_ref()
+                    .and_then(|value| value["name"].as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| handle.clone());
+                let icon = profile
+                    .as_ref()
+                    .and_then(|value| value["icon"].as_str())
+                    .map(str::to_string);
+                let initial = handle
+                    .trim_start_matches('@')
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                let avatar = match icon {
+                    Some(src) => view! {
+                        <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                    }
+                    .into_any(),
+                    None => view! {
+                        <span class="avatar avatar-fallback">{initial}</span>
+                    }
+                    .into_any(),
+                };
+                let summary = profile
+                    .as_ref()
+                    .and_then(|value| value["summary"].as_str())
+                    .map(html_to_text)
+                    .unwrap_or_default();
+                let summary: String = summary.trim().chars().take(320).collect();
+                let followers = profile
+                    .as_ref()
+                    .and_then(|value| value.pointer("/counts/followers"))
+                    .and_then(Value::as_u64);
+                let following_count = profile
+                    .as_ref()
+                    .and_then(|value| value.pointer("/counts/following"))
+                    .and_then(Value::as_u64);
+                let following = follow_states
+                    .with(|states| states.get(&actor).copied())
+                    .or_else(|| {
+                        profile
+                            .as_ref()
+                            .and_then(|value| value["following"].as_bool())
+                    })
+                    .unwrap_or(false);
+                let pending = follow_pending.get().as_deref() == Some(actor.as_str());
+                let is_self = session
+                    .get()
+                    .map(|stored| stored.actor == actor)
+                    .unwrap_or(false);
+                let actor_open = actor.clone();
+                let actor_follow = actor.clone();
+                let actor_link = profile
+                    .as_ref()
+                    .and_then(|value| value["actor"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| actor.clone());
+                let label = handle.clone();
+                view! {
+                    <div
+                        class="account-hover-card"
+                        style=format!("left:{:.0}px; top:{:.0}px;", pos.0, pos.1)
+                        on:click=|ev| ev.stop_propagation()
+                    >
+                        <div class="hover-head">
+                            {avatar}
+                            <div class="who">
+                                <button
+                                    class="hover-name"
+                                    on:click=move |_| {
+                                        set_hover_account.set(None);
+                                        set_hover_profile.set(None);
+                                        set_hover_status.set(String::new());
+                                        open_profile_cb.run(actor_open.clone());
+                                    }
+                                >
+                                    {name}
+                                </button>
+                                <span class="handle">{handle}</span>
+                            </div>
+                        </div>
+                        {(!summary.is_empty()).then(|| view! {
+                            <p class="hover-bio">{summary}</p>
+                        })}
+                        <div class="hover-counts">
+                            {followers.map(|count| view! { <span><strong>{count}</strong>" abonnés"</span> })}
+                            {following_count.map(|count| view! { <span><strong>{count}</strong>" abonnements"</span> })}
+                        </div>
+                        <a
+                            class="hover-original"
+                            href=actor_link
+                            target="_blank"
+                            rel="noreferrer"
+                            on:click=|ev| ev.stop_propagation()
+                        >"Voir le profil original ↗"</a>
+                        <div class="hover-actions">
+                            {(!is_self).then(|| view! {
+                                <button
+                                    class="hover-follow"
+                                    class:active=following
+                                    disabled=pending
+                                    on:click=move |_| {
+                                        let profile_value = hover_profile.get();
+                                        let currently_following = follow_states
+                                            .with(|states| states.get(&actor_follow).copied())
+                                            .or_else(|| {
+                                                profile_value
+                                                    .as_ref()
+                                                    .and_then(|value| value["following"].as_bool())
+                                            })
+                                            .unwrap_or(false);
+                                        toggle_follow_account(
+                                            session.get(),
+                                            actor_follow.clone(),
+                                            label.clone(),
+                                            currently_following,
+                                            set_hover_status,
+                                            set_items,
+                                            follow_states,
+                                            follow_pending,
+                                        );
+                                    }
+                                >
+                                    {move || if follow_pending.get().as_deref() == Some(actor.as_str()) {
+                                        "…"
+                                    } else if follow_states
+                                        .with(|states| states.get(&actor).copied())
+                                        .or_else(|| hover_profile.get().and_then(|value| value["following"].as_bool()))
+                                        .unwrap_or(false)
+                                    {
+                                        "Se désabonner"
+                                    } else {
+                                        "S'abonner"
+                                    }}
+                                </button>
+                            })}
+                        </div>
+                        {(!status.is_empty()).then(|| view! {
+                            <p class="hover-status">{status}</p>
+                        })}
+                    </div>
+                }
+            })}
+
+            {move || toast_message.get().map(|message| view! {
+                <div
+                    class="toast"
+                    role="status"
+                    on:click=move |_| set_toast_message.set(None)
+                >
+                    {message}
+                </div>
+            })}
         </main>
     }
     .into_any();
@@ -3221,6 +5441,8 @@ body {
 .hidden { display: none !important; }
 .app { max-width: 44rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
 .top { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; margin-bottom: 1.2rem; }
+.top-actions { display: flex; align-items: center; gap: .4rem; }
+.logout-button { padding: .35rem .7rem; font-size: .78rem; border-radius: 999px; }
 .me { min-width: 0; }
 .top strong { font-size: 1.35rem; letter-spacing: -.02em; }
 .muted { color: #7a6a58; font-size: .92rem; margin-left: .5rem; }
@@ -3238,12 +5460,41 @@ body {
 .nav-name { max-width: 7.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .7rem; }
 .reply-target { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; padding: .45rem .6rem; margin-bottom: .6rem; border-radius: 8px; background: #f3e7da; color: #8a4b1f; font-size: .82rem; }
 .reply-target button { padding: .2rem .45rem; font-size: .75rem; }
-.sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-height: 65vh; overflow: auto; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
+.sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-height: 80vh; overflow: auto; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
+#composer-sheet textarea { min-height: 11rem; resize: vertical; }
+.sheet-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: .8rem; margin: -1.1rem -1.2rem .6rem; padding: .55rem 1.2rem; background: #fffdf9; border-bottom: 1px solid #efe7dc; border-radius: 16px 16px 0 0; }
+.sheet-head button { padding: .35rem .7rem; }
+.composer-tabs { display: flex; gap: .3rem; margin: .4rem 0 .6rem; border-bottom: 1px solid #e4dbcf; }
+.composer-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: .45rem .75rem; color: #7a6a58; }
+.composer-tabs button.active { color: #8a4b1f; border-bottom-color: #8a4b1f; font-weight: 600; }
+.composer-preview { min-height: 4.2rem; padding: .65rem .75rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #fff; }
+.composer-preview .post-content p:first-child { margin-top: 0; }
+.composer-preview .post-content p:last-child { margin-bottom: 0; }
 .profile-card { background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px; overflow: hidden; margin-bottom: 1rem; box-shadow: 0 10px 30px rgb(60 40 20 / 5%); }
 .profile-banner { height: 9rem; background-size: cover; background-position: center; background-color: #d8c7b4; }
 .profile-banner.placeholder { background-image: linear-gradient(120deg, #e8d8c4, #c9a77e); }
 .profile-body { display: flex; align-items: flex-end; gap: .9rem; padding: 0 1.1rem .7rem; margin-top: -2.4rem; }
 .profile-avatar .avatar { width: 5rem; height: 5rem; border: 3px solid #fffdf9; font-size: 1.6rem; }
+.profile-avatar-zoom { cursor: zoom-in; }
+.account-hover-card { position: fixed; z-index: 60; width: min(21rem, calc(100vw - 1rem)); padding: .8rem .9rem; border-radius: 12px; border: 1px solid #e4dbcf; background: #fffdf9; color: #1f1b16; box-shadow: 0 16px 40px rgb(0 0 0 / 24%); }
+@media (hover: none) { .account-hover-card { display: none !important; } }
+.hover-head { display: flex; align-items: center; gap: .6rem; }
+.hover-head .who { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.hover-name { border: 0; background: transparent; padding: 0; font: inherit; font-weight: 700; text-align: left; color: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.hover-name:hover { color: #8a4b1f; text-decoration: underline; }
+.hover-head .handle { color: #7a6a58; font-size: .82rem; overflow-wrap: anywhere; }
+.hover-bio { margin: .55rem 0 0; font-size: .84rem; color: #4b3f33; white-space: pre-line; overflow-wrap: anywhere; }
+.hover-counts { display: flex; gap: .8rem; flex-wrap: wrap; margin-top: .5rem; color: #7a6a58; font-size: .78rem; }
+.hover-counts strong { color: #1f1b16; }
+.hover-original { display: inline-block; margin-top: .5rem; font-size: .8rem; color: #8a4b1f; text-decoration: none; }
+.hover-original:hover { text-decoration: underline; }
+.hover-actions { margin-top: .6rem; display: flex; gap: .5rem; }
+.profile-original { display: inline-block; margin-top: .3rem; font-size: .82rem; color: #8a4b1f; text-decoration: none; }
+.profile-original:hover { text-decoration: underline; }
+.hover-follow { padding: .4rem .8rem; border-radius: 999px; border: 1px solid #8a4b1f; background: #8a4b1f; color: #fff; font-size: .82rem; cursor: pointer; }
+.hover-follow.active { background: transparent; color: #8a4b1f; }
+.hover-status { margin: .45rem 0 0; font-size: .78rem; color: #7a6a58; }
+.hover-status:empty { display: none; }
 .profile-meta { flex: 1; min-width: 0; padding-top: 2.5rem; }
 .profile-meta h1 { font-size: 1.3rem; margin: 0; }
 .profile-bio { margin-top: .4rem; font-size: .92rem; overflow-wrap: anywhere; }
@@ -3277,6 +5528,8 @@ summary { cursor: pointer; }
 .hint { color: #7a6a58; font-size: .85rem; margin: -.3rem 0 .8rem; }
 .status { min-height: 1.2rem; color: #8a4b1f; font-size: .9rem; }
 .search-results { margin-top: .4rem; }
+.hashtag-list { display: flex; flex-wrap: wrap; gap: .4rem; }
+.search-hashtags h2, .search-statuses h2 { margin: .9rem 0 .4rem; font-size: .95rem; }
 .search-result { display: flex; align-items: center; gap: .7rem; padding: .6rem 0; border-top: 1px solid #e4dbcf; }
 .search-result .who { flex: 1; min-width: 0; }
 .search-result .name { display: block; font-weight: 600; overflow-wrap: anywhere; }
@@ -3328,7 +5581,9 @@ summary { cursor: pointer; }
 .reaction-row .handle { color: #7a6a58; font-size: .82rem; }
 .post-stats button.post-action { width: 2rem; height: 2rem; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
 .post-action svg { width: 1.05rem; height: 1.05rem; }
+.post-action.like.active { color: #d62828; }
 .post-action.like.active svg { fill: currentColor; }
+.post-action.boost.active { color: #2f8a4c; }
 .post-stats button.active { color: #8a4b1f; border-color: #c9a77e; background: #f8efe5; }
 .post-stats .stat-spacer { flex: 1; }
 .post-stats .action-status { color: #8a4b1f; }
@@ -3342,6 +5597,16 @@ summary { cursor: pointer; }
 .link-preview .site { color: #8a4b1f; font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; }
 .link-preview strong { overflow-wrap: anywhere; }
 .link-preview .description { color: #6b5a48; font-size: .85rem; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.youtube-embed { margin-top: .65rem; }
+.youtube-card { border: 1px solid #e4dbcf; border-radius: 10px; overflow: hidden; background: #faf6f0; }
+.youtube-thumb { position: relative; display: block; width: 100%; padding: 0; border: 0; background: #111; aspect-ratio: 16 / 9; cursor: pointer; overflow: hidden; }
+.youtube-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: .88; }
+.youtube-play { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 3.2rem; height: 3.2rem; border-radius: 50%; display: grid; place-items: center; padding-left: .2rem; background: rgb(0 0 0 / 65%); color: #fff; font-size: 1.2rem; }
+.youtube-info { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: .15rem; padding: .8rem .8rem .55rem; text-align: left; color: #fff; background: linear-gradient(transparent, rgb(0 0 0 / 80%)); }
+.youtube-info .site { font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; }
+.youtube-info strong { font-size: .92rem; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.youtube-watch { display: block; padding: .45rem .7rem; font-size: .8rem; color: #8a4b1f; text-decoration: none; }
+.youtube-player { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 10px; background: #000; }
 .quote-card { margin-top: .6rem; padding: .65rem .75rem; border: 1px solid #e4dbcf; border-left: 4px solid #c9a77e; border-radius: 10px; background: #faf6f0; }
 .quote-head { display: flex; align-items: center; gap: .45rem; margin-bottom: .4rem; }
 .quote-label { font-size: .65rem; text-transform: uppercase; letter-spacing: .07em; color: #8a4b1f; background: #f3e7da; border-radius: 999px; padding: .08rem .4rem; }
@@ -3349,8 +5614,14 @@ summary { cursor: pointer; }
 .quote-card .media-grid { grid-template-columns: repeat(auto-fit, minmax(6rem, 1fr)); }
 .avatar-fallback { display: inline-flex; align-items: center; justify-content: center; color: #8a4b1f; font-weight: 700; font-size: .8rem; }
 .author { color: #8a4b1f; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
+.author-name { color: #1f1b16; font-weight: 700; }
+.author-handle { color: #8a4b1f; font-size: .85em; font-weight: 500; margin-left: .35rem; }
 .author:hover { text-decoration: underline; }
 .post-content { overflow-wrap: anywhere; }
+.post-content a.mention-link { display: inline-flex; align-items: center; gap: .25rem; padding: .02rem .4rem .02rem .12rem; border-radius: 999px; background: #f3e7da; text-decoration: none; vertical-align: baseline; }
+.mention-avatar { width: 1.15em; height: 1.15em; border-radius: 50%; object-fit: cover; flex: none; display: inline-block; }
+.mention-name { font-weight: 600; }
+.toast { position: fixed; left: 50%; bottom: calc(5.4rem + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 80; max-width: min(28rem, calc(100vw - 2rem)); padding: .7rem 1rem; border-radius: 999px; background: rgb(31 27 22 / 95%); color: #fff; font-size: .86rem; text-align: center; box-shadow: 0 12px 32px rgb(0 0 0 / 38%); cursor: pointer; }
 .post-content p { margin: 0 0 .5rem; }
 .post-content p:last-child { margin-bottom: 0; }
 .post-content a { color: #8a4b1f; }
@@ -3359,8 +5630,17 @@ summary { cursor: pointer; }
 .post-meta { display: flex; align-items: center; gap: .5rem; }
 .thread-badge { font-size: .68rem; text-transform: uppercase; letter-spacing: .07em; color: #8a4b1f; background: #f3e7da; border-radius: 999px; padding: .1rem .45rem; }
 .reply-context { color: #8a4b1f; font-size: .8rem; margin: 0 0 .4rem; }
-.thread-overlay { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; padding: 1rem; overflow: auto; background: rgb(31 27 22 / 45%); }
-.thread-panel { width: 100%; max-width: 44rem; max-height: calc(100vh - 2rem); overflow: auto; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.thread-summary { margin: 0 0 .6rem; padding: .5rem .65rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #faf6f0; }
+.thread-summary-title { display: block; margin-bottom: .3rem; color: #8a4b1f; font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+.thread-summary-list { display: flex; flex-direction: column; gap: .2rem; }
+.thread-summary-item { display: flex; align-items: center; gap: .5rem; padding: .2rem .25rem; border-radius: 8px; color: inherit; text-decoration: none; }
+.thread-summary-item:hover { background: #f1e7db; }
+.thread-summary-item.current { background: #f3e7da; }
+.thread-summary-text { display: flex; flex-direction: column; min-width: 0; gap: .05rem; }
+.thread-summary-text strong { font-size: .82rem; }
+.thread-summary-excerpt { color: #6b5a48; font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-overlay { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow: auto; background: rgb(31 27 22 / 45%); }
+.thread-panel { width: 100%; max-width: 44rem; max-height: calc(100vh - 8rem); overflow: auto; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .thread-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
 .thread-head h2 { margin: 0; font-size: 1.25rem; }
 .lightbox { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 2.5rem 3.5rem; background: rgb(0 0 0 / 88%); }
@@ -3371,40 +5651,75 @@ summary { cursor: pointer; }
 .lightbox-nav.prev { left: 1rem; }
 .lightbox-nav.next { right: 1rem; }
 .lightbox .thread-close { z-index: 41; }
-.profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem; overflow: auto; background: rgb(31 27 22 / 45%); }
-.profile-view-card { width: 100%; max-width: 44rem; max-height: calc(100vh - 2rem); overflow: auto; margin: 0; }
+.profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow: auto; background: rgb(31 27 22 / 45%); }
+.profile-view-card { width: 100%; max-width: 44rem; max-height: calc(100vh - 7.5rem); overflow: auto; margin: 0; }
+.share-item { margin-bottom: .7rem; }
 .profile-close { margin: 0 1.1rem 1rem; }
 .profile-stats { display: flex; gap: 1rem; flex-wrap: wrap; padding: 0 1.1rem .6rem; color: #7a6a58; font-size: .82rem; }
 .profile-stats strong { color: #1f1b16; }
+.profile-stat { background: none; border: 0; padding: .1rem .2rem; color: inherit; font: inherit; cursor: pointer; border-radius: 6px; }
+.profile-stat:hover { text-decoration: underline; }
+.relation-stat { position: relative; display: inline-block; padding-bottom: .35rem; margin-bottom: -.35rem; }
+.relation-popover {
+  position: absolute; left: 0; top: calc(100% - .3rem); z-index: 40;
+  width: min(24rem, 78vw); max-height: 20rem; overflow: auto;
+  padding: .4rem .75rem; border-radius: 12px; border: 1px solid #e4dbcf;
+  background: #fffdf9; color: #1f1b16; box-shadow: 0 12px 32px rgb(0 0 0 / 18%);
+  font-size: .9rem;
+}
+.account-row { cursor: pointer; }
+.account-list { max-height: 24rem; overflow: auto; }
 .profile-actions { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; padding: .2rem 1.1rem .7rem; }
 .profile-tabs { display: flex; gap: .3rem; padding: 0 1.1rem; border-bottom: 1px solid #e4dbcf; }
 .profile-tabs button { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: .55rem .7rem; color: #7a6a58; }
 .profile-tabs button.active { color: #8a4b1f; border-bottom-color: #8a4b1f; }
+.profile-account { margin: .2rem 1.1rem 1rem; }
+.profile-accounts { margin: .2rem 1.1rem .6rem; }
+.section-label { display: block; margin-bottom: .35rem; color: #8a4b1f; font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+.account-switch-list { display: flex; flex-direction: column; gap: .35rem; }
+.account-switch { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; width: 100%; text-align: left; padding: .45rem .65rem; border-radius: 10px; }
+.account-switch.current { background: #f3e7da; }
+.account-switch-name { font-weight: 700; }
+.account-switch-handle { color: #7a6a58; font-size: .8rem; }
+.account-switch-badge { margin-left: auto; font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; color: #8a4b1f; }
+.linked-emails { list-style: none; margin: .4rem 0 .7rem; padding: 0; display: flex; flex-direction: column; gap: .35rem; }
+.linked-email-item { display: flex; align-items: center; }
+.linked-email { display: inline-block; padding: .3rem .7rem; border-radius: 999px; background: #f3e7da; color: #5d4e3e; font-size: .88rem; overflow-wrap: anywhere; }
+.linked-email-item.featured .linked-email { background: #8a4b1f; color: #fff; font-weight: 700; font-size: .98rem; }
 .profile-posts { padding: .7rem 1.1rem 1.3rem; }
 .profile-posts .post { margin-bottom: .7rem; }
 .search-result .who { cursor: pointer; }
 .thread-close {
-  position: fixed; right: 1.2rem; bottom: 1.2rem; z-index: 30;
-  padding: .7rem 1.15rem; border-radius: 999px; border: 1px solid #8a4b1f;
-  background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 25%);
+  position: fixed; right: 1rem; top: calc(.8rem + env(safe-area-inset-top)); z-index: 50;
+  padding: .65rem 1.05rem; border-radius: 999px; border: 1px solid #8a4b1f;
+  background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  font-weight: 600;
 }
+.thread-panel .thread-head { padding-right: 5.5rem; }
 .thread-post {
   display: grid; grid-template-columns: 2.4rem minmax(0, 1fr); column-gap: .55rem;
   background: transparent; border: 0; border-radius: 0; box-shadow: none;
-  padding: .25rem 0 .55rem; margin: 0;
+  padding: .25rem 0 .55rem; margin: 0; position: relative;
 }
 .thread-avatar { grid-column: 1; padding-top: .15rem; }
 .thread-avatar .avatar { width: 2rem; height: 2rem; }
 .thread-body { grid-column: 2; min-width: 0; }
 .thread-post .post-head { margin-bottom: .2rem; }
 .thread-node { position: relative; }
-/* Rail sur ::before et connecteur sur ::after : deux pseudo-éléments
-   distincts, sinon le connecteur écrase le rail des nœuds imbriqués. */
-.thread-node.has-children::before {
-  content: ""; position: absolute; left: 1rem; top: 2.95rem; bottom: .55rem;
+/* Le rail s'arrête au connecteur du dernier enfant pour ne pas prolonger
+   une ligne dans le vide sous la dernière réponse. */
+.thread-node.has-children > .thread-post::before {
+  content: ""; position: absolute; left: 1rem; top: 2.95rem; bottom: 0;
   width: 2px; background: var(--thread-line);
 }
-.thread-node.collapsed.has-children::before { display: none; }
+.thread-node.collapsed.has-children > .thread-post::before { display: none; }
+.thread-children > .thread-node::before {
+  content: ""; position: absolute; left: -1.4rem; top: 0; bottom: 0;
+  width: 2px; background: var(--thread-line);
+}
+.thread-children > .thread-node:last-child::before {
+  bottom: auto; height: calc(1.15rem + 2px);
+}
 .thread-collapse {
   position: absolute; left: .45rem; top: 2.4rem; z-index: 1;
   width: 1.1rem; height: 1.1rem; padding: 0; display: flex;
@@ -3433,14 +5748,17 @@ summary { cursor: pointer; }
     background: #1c1916; border-color: #3a332c;
     box-shadow: 0 10px 30px rgb(0 0 0 / 35%);
   }
+  .sheet-head { background: #1c1916; border-color: #3a332c; }
   h1, .post-stats strong, .profile-stats strong { color: #f0e9df; }
   .muted, .hint, .post time, .post-stats, .profile-stats, .search-result .handle,
   .reaction-row .handle, .link-preview .description, .post-content, .profile-bio {
     color: #c9b8a4;
   }
-  input, textarea {
+  input, textarea, .composer-preview {
     background: #24201b; border-color: #4a4036; color: #f0e9df;
   }
+  .composer-tabs { border-color: #3a332c; }
+  .composer-tabs button.active { color: #e2a36e; border-bottom-color: #e2a36e; }
   input::placeholder, textarea::placeholder { color: #8f8070; }
   button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
   button.primary { background: #a8582a; border-color: #a8582a; color: #fff; }
@@ -3450,10 +5768,14 @@ summary { cursor: pointer; }
   .bottom-nav { background: rgb(18 16 14 / 96%); border-color: #3a332c; }
   .bottom-nav button { color: #c9b8a4; }
   .profile-banner.placeholder { background-image: linear-gradient(120deg, #2a241e, #45372a); }
-  .quote-card, .link-preview, .pair-code { background: #24201b; border-color: #3a332c; }
+  .quote-card, .link-preview, .pair-code, .youtube-card, .account-hover-card, .thread-summary { background: #24201b; border-color: #3a332c; }
+  .thread-summary-item:hover, .thread-summary-item.current { background: #332820; }
+  .thread-summary-excerpt { color: #c9b8a4; }
+  .youtube-watch { color: #d99a6c; }
   .media-grid img { border-color: #3a332c; background: #0d0c0b; }
   .reply-context { color: #e2a36e; }
-  .quote-label, .thread-badge { color: #e2a36e; background: #332820; }
+  .quote-label, .thread-badge, .post-content a.mention-link { color: #e2a36e; background: #332820; }
+  .toast { background: #f0e9df; color: #1f1b16; }
   .profile-tabs, .search-result, .post-stats, .reaction-row, .address-line {
     border-color: #3a332c;
   }

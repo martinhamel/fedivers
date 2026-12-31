@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke test du relais M0, sans Docker : démarre le relais, crée une identité,
+# Smoke test du serveur fedivers, sans Docker : démarre le serveur, crée une identité,
 # publie une note, lit l'outbox.
 set -euo pipefail
 
@@ -12,12 +12,12 @@ KEY="$DATA/alice.key"
 RELAY="http://127.0.0.1:$PORT"
 ACTOR="$RELAY/users/alice"
 
-export M0_BASE_URL="$RELAY"
-export M0_DOMAIN="127.0.0.1:$PORT"
-export M0_BIND="127.0.0.1:$PORT"
-export M0_ALLOW_HTTP=1
-export M0_ALLOW_PRIVATE_NETWORK=1
-export M0_DATA_DIR="$DATA/relay"
+export FEDIVERS_BASE_URL="$RELAY"
+export FEDIVERS_DOMAIN="127.0.0.1:$PORT"
+export FEDIVERS_BIND="127.0.0.1:$PORT"
+export FEDIVERS_ALLOW_HTTP=1
+export FEDIVERS_ALLOW_PRIVATE_NETWORK=1
+export FEDIVERS_DATA_DIR="$DATA/server"
 
 cleanup() {
   if [[ -n "${PID:-}" ]]; then
@@ -28,8 +28,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "→ démarrage du relais sur $RELAY"
-cargo run -q -p fedivers-m0 --bin fedivers-m0 &
+echo "→ démarrage du serveur sur $RELAY"
+cargo run -q -p fedivers-server --bin fedivers &
 PID=$!
 
 for _ in $(seq 1 300); do
@@ -40,7 +40,7 @@ for _ in $(seq 1 300); do
 done
 curl -fsS "$RELAY/health" >/dev/null
 
-CLI=(cargo run -q -p fedivers-m0 --bin fedivers-m0-cli --)
+CLI=(cargo run -q -p fedivers-server --bin fedivers --)
 
 echo "→ génération de la clé"
 "${CLI[@]}" keygen --out "$KEY" --force
@@ -49,7 +49,7 @@ echo "→ inscription"
 "${CLI[@]}" register --relay "$RELAY" --username alice --key "$KEY"
 
 echo "→ publication"
-"${CLI[@]}" post --relay "$RELAY" --actor "$ACTOR" --key "$KEY" --content "Bonjour depuis M0"
+"${CLI[@]}" post --relay "$RELAY" --actor "$ACTOR" --key "$KEY" --content "Bonjour depuis fedivers"
 
 echo "→ document d'acteur"
 "${CLI[@]}" actor --relay "$RELAY" --username alice | head -40

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIR="$ROOT/deploy/m0/certs"
+DIR="$ROOT/deploy/dev/certs"
 mkdir -p "$DIR"
 
 if ! command -v openssl >/dev/null 2>&1; then

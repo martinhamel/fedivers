@@ -3,8 +3,8 @@ target
 .jj
 .direnv
 data
-deploy/m0/certs
-deploy/m0/.env.production
-deploy/m0/postgres*
-deploy/m0/redis
-deploy/m0/public
+deploy/dev/certs
+deploy/dev/.env.production
+deploy/dev/postgres*
+deploy/dev/redis
+deploy/dev/public

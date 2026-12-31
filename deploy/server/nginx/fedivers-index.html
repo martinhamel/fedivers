@@ -43,10 +43,10 @@
 <body>
   <main>
     <h1>fedivers</h1>
-    <p class="tag">Relais ActivityPub expérimental — jalon M0.</p>
+    <p class="tag">Serveur ActivityPub et PWA — client/serveur.</p>
 
     <p>
-      Ce domaine héberge l’acteur de test
+      Ce domaine héberge l’acteur
       <strong>@alice@fedivers.veloinfo.quebec</strong>.
     </p>
 
@@ -54,13 +54,12 @@
       <li><a href="/users/alice">Document ActivityPub de l’acteur (JSON)</a></li>
       <li><a href="/.well-known/webfinger?resource=acct:alice@fedivers.veloinfo.quebec">WebFinger</a></li>
       <li><a href="/app/">Ouvrir la PWA</a></li>
-      <li><a href="/health">État du relais</a></li>
+      <li><a href="/health">État du serveur</a></li>
     </ul>
 
     <p class="note">
-      Le client PWA et le stockage persistant arrivent dans les jalons suivants.
-      Les données du M0 sont en mémoire : un redémarrage du relais efface
-      l’acteur.
+      Les comptes, clés, publications et sessions sont persistés dans SQLite
+      côté serveur ; la PWA ne conserve qu’un jeton de session.
     </p>
   </main>
 </body>

@@ -8,9 +8,10 @@
 *.db-wal
 media/
 /data/
-deploy/m0/certs/
-deploy/m0/postgres*/
-deploy/m0/redis/
-deploy/m0/public/
+deploy/dev/certs/
+deploy/dev/postgres*/
+deploy/dev/redis/
+deploy/dev/public/
 /web-dist/pkg/
 web-dist/sw.js
+__pycache__/

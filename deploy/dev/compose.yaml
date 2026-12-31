@@ -1,0 +1,145 @@
+name: fedivers-dev
+
+# Le 443 public est terminé par un ingress externe (hors compose).
+# Le compose publie uniquement INTERNAL_HTTPS_PORT (8443 par défaut).
+
+x-mastodon: &mastodon
+  image: ghcr.io/mastodon/mastodon:v4.7.0
+  restart: unless-stopped
+  env_file: .env.production
+  volumes:
+    - mastodon_public:/mastodon/public/system
+    - ./certs:/certs:ro
+  extra_hosts:
+    - "mastodon.test:host-gateway"
+    - "relay.test:host-gateway"
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  networks:
+    - external
+    - internal
+
+services:
+  db:
+    image: docker.io/library/postgres:14-alpine
+    restart: unless-stopped
+    shm_size: 256mb
+    environment:
+      POSTGRES_USER: mastodon
+      POSTGRES_PASSWORD: mastodon
+      POSTGRES_DB: mastodon_production
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mastodon -d mastodon_production"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - internal
+
+  redis:
+    image: docker.io/library/redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - internal
+
+  web:
+    <<: *mastodon
+    command: bundle exec puma -C config/puma.rb
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  streaming:
+    <<: *mastodon
+    image: ghcr.io/mastodon/mastodon-streaming:v4.7.0
+    command: node ./streaming/index.js
+    expose:
+      - "4000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:4000/api/v1/streaming/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  sidekiq:
+    <<: *mastodon
+    command: bundle exec sidekiq
+    healthcheck:
+      test: ["CMD-SHELL", "ps aux | grep '[s]idekiq' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  server:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      FEDIVERS_DOMAIN: ${RELAY_DOMAIN:-relay.test}
+      FEDIVERS_BASE_URL: https://${RELAY_HOST:-relay.test}
+      FEDIVERS_BIND: 0.0.0.0:8080
+      FEDIVERS_DATA_DIR: /data
+      FEDIVERS_ALLOW_PRIVATE_NETWORK: "1"
+      FEDIVERS_CA_FILE: /certs/ca.pem
+      FEDIVERS_RETENTION_SECS: "2592000"
+      RUST_LOG: info
+    volumes:
+      - server_data:/data
+      - ./certs:/certs:ro
+    extra_hosts:
+      - "mastodon.test:host-gateway"
+      - "relay.test:host-gateway"
+    expose:
+      - "8080"
+    networks:
+      - external
+
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      CADDY_HTTPS_PORT: "${INTERNAL_HTTPS_PORT:-8443}"
+    ports:
+      - "${INTERNAL_HTTPS_PORT:-8443}:${INTERNAL_HTTPS_PORT:-8443}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+      - streaming
+      - server
+    networks:
+      - external
+
+networks:
+  external:
+  internal:
+    internal: true
+
+volumes:
+  postgres_data:
+  redis_data:
+  mastodon_public:
+  server_data:
+  caddy_data:
+  caddy_config:

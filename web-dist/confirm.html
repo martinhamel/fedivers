@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Confirmation fedivers</title>
+  <style>
+    html, body { margin: 0; background: #f6f3ee; color: #1f1b16; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 32rem; margin: 3rem auto; padding: 1.2rem; background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px; box-shadow: 0 10px 30px rgb(60 40 20 / 5%); }
+    h1 { margin: 0 0 .8rem; font-size: 1.35rem; }
+    p { margin: .6rem 0; }
+    label { display: block; margin: 1rem 0 .4rem; font-size: .9rem; color: #5d4e3e; }
+    input { display: block; width: 100%; box-sizing: border-box; padding: .65rem .75rem; border: 1px solid #d8ccbc; border-radius: 10px; font: inherit; letter-spacing: .15em; }
+    button { margin-top: .8rem; padding: .55rem .9rem; border: 1px solid #8a4b1f; border-radius: 10px; background: #8a4b1f; color: #fff; font: inherit; cursor: pointer; }
+    #code-box[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Confirmation fedivers</h1>
+    <p id="status">Confirmation en cours…</p>
+  </main>
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get('email_login') || params.get('email_link') || params.get('token') || '';
+      const statusEl = document.getElementById('status');
+
+      function closeWindow() {
+        setTimeout(function () { window.open('', '_self'); window.close(); }, 250);
+        setTimeout(function () { window.open('', '_self'); window.close(); }, 700);
+      }
+
+      async function confirm() {
+        const body = { token: token };
+        const browser = localStorage.getItem('fedivers-email-browser-' + token);
+        if (browser) body.browser_token = browser;
+        let response;
+        try {
+          response = await fetch('/api/auth/email/confirm', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+        } catch (error) {
+          statusEl.textContent = 'Impossible de joindre le serveur : ' + error;
+          return;
+        }
+        const raw = await response.text();
+        let data = {};
+        try { data = JSON.parse(raw); } catch (error) {}
+        if (!response.ok) {
+          const message = data.error || data.message || raw || ('HTTP ' + response.status);
+          if (String(message).toLowerCase().includes('code')) {
+            statusEl.textContent = 'Lien enregistré. Saisis le code de confirmation sur l’écran qui a demandé la connexion. Cette fenêtre va se fermer.';
+            closeWindow();
+          } else {
+            statusEl.textContent = 'Lien invalide ou expiré : ' + message;
+          }
+          return;
+        }
+        localStorage.setItem('fedivers-email-confirmed-' + token, JSON.stringify({
+          email: data.email || null,
+          actor: data.actor || null,
+          purpose: data.purpose || null,
+          token: data.token || null,
+        }));
+        localStorage.removeItem('fedivers-email-pending');
+        statusEl.textContent = 'Connexion confirmée. Fermeture de cette fenêtre…';
+        closeWindow();
+      }
+
+      if (!token) {
+        statusEl.textContent = 'Lien de confirmation incomplet.';
+      } else {
+        confirm();
+      }
+    })();
+  </script>
+</body>
+</html>

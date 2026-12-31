@@ -1,10 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["m0", "crates/fedivers-core", "crates/fedivers-client", "crates/fedivers-crypto", "crates/fedivers-web"]
+members = [
+    "crates/fedivers-core",
+    "crates/fedivers-server",
+    "crates/fedivers-web",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-authors = ["Martin Hamel"]
-repository = "https://example.invalid/fedivers"
