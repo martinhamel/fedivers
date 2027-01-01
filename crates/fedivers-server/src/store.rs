@@ -447,6 +447,32 @@ impl AppState {
         if let Err(error) = self.db.prune(cutoff) {
             tracing::warn!(error = %error, "purge SQLite impossible");
         }
+        let cache_cutoff =
+            now - chrono::Duration::seconds(self.config.cache_retention_secs as i64);
+        let local_prefix = format!("{}/", self.config.base_url);
+        match self.db.prune_caches(cache_cutoff, &local_prefix) {
+            Ok(removed) if removed > 0 => {
+                tracing::info!(removed, "caches distants purgés");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "purge des caches SQLite impossible");
+            }
+        }
+        let stamp_path = self.config.data_dir.join(".vacuum");
+        let vacuum_due = std::fs::metadata(&stamp_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|elapsed| elapsed >= Duration::from_secs(7 * 24 * 3600))
+            .unwrap_or(true);
+        if vacuum_due {
+            if let Err(error) = self.db.vacuum() {
+                tracing::warn!(error = %error, "VACUUM SQLite impossible");
+            } else {
+                let _ = std::fs::write(&stamp_path, b"ok");
+            }
+        }
         for actor in self.all_actors().await {
             let mut actor = actor.lock().await;
             actor.inbox.retain(|record| record.at > cutoff);

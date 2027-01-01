@@ -23,6 +23,8 @@ pub struct Config {
     pub delivery_timeout_secs: u64,
     /// Rétention des files inbox/outbox, en secondes (30 jours par défaut).
     pub retention_secs: u64,
+    /// Rétention des caches distants (timeline, objets, index FTS), en secondes.
+    pub cache_retention_secs: u64,
 }
 
 impl Config {
@@ -41,6 +43,9 @@ impl Config {
         let delivery_attempts = env_parse("FEDIVERS_DELIVERY_ATTEMPTS").unwrap_or(3);
         let delivery_timeout_secs = env_parse("FEDIVERS_DELIVERY_TIMEOUT_SECS").unwrap_or(10);
         let retention_secs = env_parse("FEDIVERS_RETENTION_SECS").unwrap_or(30 * 24 * 3600);
+        let cache_retention_days =
+            env_parse("FEDIVERS_CACHE_RETENTION_DAYS").unwrap_or(90u64);
+        let cache_retention_secs = cache_retention_days.saturating_mul(24 * 3600);
 
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
             anyhow::bail!("FEDIVERS_BASE_URL doit commencer par http:// ou https://");
@@ -58,6 +63,7 @@ impl Config {
             delivery_attempts,
             delivery_timeout_secs,
             retention_secs,
+            cache_retention_secs,
         })
     }
 
@@ -77,6 +83,7 @@ impl Config {
             delivery_attempts: 1,
             delivery_timeout_secs: 5,
             retention_secs: 30 * 24 * 3600,
+            cache_retention_secs: 90 * 24 * 3600,
         }
     }
 }

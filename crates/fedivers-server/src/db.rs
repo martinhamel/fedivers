@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS activities (
 
 CREATE INDEX IF NOT EXISTS activities_actor_at
     ON activities (actor_id, direction, at);
+CREATE INDEX IF NOT EXISTS activities_at ON activities (at);
 
 CREATE TABLE IF NOT EXISTS follower_profiles (
     actor_id         TEXT PRIMARY KEY,
@@ -71,6 +72,8 @@ CREATE TABLE IF NOT EXISTS remote_objects (
     json       TEXT NOT NULL,
     fetched_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS remote_objects_fetched
+    ON remote_objects (fetched_at);
 
 CREATE TABLE IF NOT EXISTS legacy_objects (
     legacy_uri TEXT PRIMARY KEY,
@@ -82,6 +85,8 @@ CREATE TABLE IF NOT EXISTS link_previews (
     json       TEXT NOT NULL,
     fetched_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS link_previews_fetched
+    ON link_previews (fetched_at);
 
 CREATE TABLE IF NOT EXISTS actor_emails (
     email       TEXT PRIMARY KEY,
@@ -137,6 +142,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     actor_id   TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);
 CREATE TABLE IF NOT EXISTS quote_requests (
     request_id TEXT PRIMARY KEY,
     local_id   TEXT NOT NULL,
@@ -146,6 +152,8 @@ CREATE TABLE IF NOT EXISTS quote_requests (
 
 CREATE INDEX IF NOT EXISTS timeline_cache_local_published
     ON timeline_cache (local_id, published DESC);
+CREATE INDEX IF NOT EXISTS timeline_cache_object
+    ON timeline_cache (object_id);
 
 CREATE TABLE IF NOT EXISTS notifications (
     local_id   TEXT NOT NULL,
@@ -161,6 +169,8 @@ CREATE TABLE IF NOT EXISTS notifications (
 
 CREATE INDEX IF NOT EXISTS notifications_local_created
     ON notifications (local_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS notifications_unread
+    ON notifications (local_id) WHERE read_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS thread_cache (
     focus_id   TEXT PRIMARY KEY,
@@ -191,6 +201,7 @@ CREATE TABLE IF NOT EXISTS message_tags (
     PRIMARY KEY (tag, object_id)
 );
 CREATE INDEX IF NOT EXISTS message_tags_tag ON message_tags (tag, published DESC);
+CREATE INDEX IF NOT EXISTS message_tags_object ON message_tags (object_id);
 "#;
 
 #[derive(Debug, Clone)]
@@ -583,7 +594,14 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("ouverture SQLite {}", path.display()))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA cache_size=-16000;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA mmap_size=67108864;",
+        )?;
         conn.execute_batch(SCHEMA)?;
         for (column, kind) in [
             ("display_name", "TEXT"),
@@ -1890,6 +1908,44 @@ impl Db {
                 tracing::debug!(%error, "message d'activité non indexé");
             }
         }
+        Ok(())
+    }
+
+    /// Purge les caches distants anciens et les entrées de recherche
+    /// devenues orphelines, en conservant les objets locaux.
+    pub fn prune_caches(&self, cutoff: DateTime<Utc>, local_prefix: &str) -> Result<usize> {
+        let cutoff = cutoff.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let conn = self.conn()?;
+        let mut removed = 0usize;
+        removed += conn.execute(
+            "DELETE FROM timeline_cache WHERE published < ?1",
+            params![cutoff],
+        )?;
+        removed += conn.execute(
+            "DELETE FROM remote_objects WHERE fetched_at < ?1",
+            params![cutoff],
+        )?;
+        removed += conn.execute(
+            "DELETE FROM link_previews WHERE fetched_at < ?1",
+            params![cutoff],
+        )?;
+        for table in ["message_fts", "message_tags"] {
+            let sql = format!(
+                "DELETE FROM {table}
+                 WHERE substr(object_id, 1, length(?1)) != ?1
+                   AND object_id NOT IN (SELECT object_id FROM timeline_cache)
+                   AND object_id NOT IN (SELECT id FROM remote_objects)"
+            );
+            removed += conn.execute(&sql, params![local_prefix])?;
+        }
+        Ok(removed)
+    }
+
+    pub fn vacuum(&self) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute_batch("VACUUM")?;
+        conn.execute_batch("PRAGMA optimize")?;
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         Ok(())
     }
 
