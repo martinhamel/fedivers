@@ -904,15 +904,25 @@ pub(crate) async fn enrich_timeline_items(
                         item["_actor"] = meta;
                     }
                 }
+                let announce_id = item["id"].as_str().map(str::to_string);
                 let target = item["object"].as_str().map(str::to_string);
                 if let Some(target) = target {
                     if let Ok(mut boosted) = federation::fetch_object(&state, &target).await {
+                        if let Some(announce_id) = &announce_id {
+                            state.announce_retries.write().await.remove(announce_id);
+                        }
                         let totals = boosted["id"]
                             .as_str()
                             .and_then(|id| engagement.get(id).copied());
                         enrich_object_with_totals(&state, &mut boosted, &mut actors, totals)
                             .await;
                         item["_object"] = boosted;
+                    } else if let Some(announce_id) = &announce_id {
+                        state
+                            .announce_retries
+                            .write()
+                            .await
+                            .insert(announce_id.clone(), std::time::Instant::now());
                     }
                 } else if item["object"].is_object() {
                     let mut boosted = item["object"].clone();
@@ -1293,8 +1303,27 @@ async fn enrich_timeline_cached(
         keys.push(key.clone());
         if let Some((raw, enriched)) = cached.get(&key) {
             if raw == item {
-                results[index] = Some(enriched.clone());
-                continue;
+                let missing_boost = enriched.get("type").and_then(Value::as_str)
+                    == Some("Announce")
+                    && !enriched
+                        .get("_object")
+                        .map(Value::is_object)
+                        .unwrap_or(false);
+                let failed_recently = if missing_boost {
+                    state
+                        .announce_retries
+                        .read()
+                        .await
+                        .get(&key)
+                        .map(|at| at.elapsed() < Duration::from_secs(300))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !failed_recently {
+                    results[index] = Some(enriched.clone());
+                    continue;
+                }
             }
         }
         pending_indices.push(index);
@@ -1312,8 +1341,15 @@ async fn enrich_timeline_cached(
     for (index, raw) in items.into_iter().enumerate() {
         let mut enriched = results[index].take().unwrap_or_else(|| raw.clone());
         apply_engagement_totals(&mut enriched, &engagement);
+        let available = enriched.get("type").and_then(Value::as_str) != Some("Announce")
+            || enriched
+                .get("_object")
+                .map(Value::is_object)
+                .unwrap_or(false);
         new_cache.insert(keys[index].clone(), (raw, enriched.clone()));
-        out.push(enriched);
+        if available {
+            out.push(enriched);
+        }
     }
     state
         .timeline_views

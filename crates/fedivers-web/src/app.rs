@@ -5867,6 +5867,10 @@ fn App() -> impl IntoView {
                     items.get().into_iter().filter_map(|item| {
                         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
                         if kind == "Announce" {
+                            let boosted = item.get("_object").cloned();
+                            if !boosted.as_ref().map(Value::is_object).unwrap_or(false) {
+                                return None;
+                            }
                             let booster = item.get("actor").and_then(Value::as_str).unwrap_or("");
                             let booster_handle = actor_handle(booster);
                             let booster_initial = booster_handle
@@ -5892,7 +5896,6 @@ fn App() -> impl IntoView {
                                 .into_any(),
                             };
                             let published = item.get("published").and_then(Value::as_str).unwrap_or("");
-                            let boosted = item.get("_object").cloned();
                             let boosted_id = boosted
                                 .as_ref()
                                 .and_then(|object| object.get("id"))
