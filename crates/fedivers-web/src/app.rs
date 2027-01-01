@@ -2954,7 +2954,7 @@ fn PostMeta(
                     </button>
                 }
             })}
-            <span class="stat-spacer"></span>
+            <span class="post-actions">
             <button
                 class="post-action reply"
                 disabled=!can_act
@@ -3048,6 +3048,7 @@ fn PostMeta(
                     </svg>
                 </button>
             }})}
+            </span>
             <span class="action-status">{move || status.get()}</span>
         </div>
         {move || detail_open.get().then(|| {
@@ -7574,7 +7575,7 @@ summary { cursor: pointer; }
 .post-action.like.active svg { fill: currentColor; }
 .post-action.boost.active { color: #2f8a4c; }
 .post-stats button.active { color: #8a4b1f; border-color: #c9a77e; background: #f8efe5; }
-.post-stats .stat-spacer { flex: 1; }
+.post-stats .post-actions { display: inline-flex; align-items: center; gap: .55rem; flex: none; margin-left: auto; }
 .post-stats .action-status { color: #8a4b1f; }
 .stat-language { text-transform: uppercase; font-size: .68rem; border: 1px solid #e4dbcf; border-radius: 4px; padding: 0 .25rem; }
 .boost-context { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; margin: 0 0 .55rem; color: #7a6a58; font-size: .85rem; }
