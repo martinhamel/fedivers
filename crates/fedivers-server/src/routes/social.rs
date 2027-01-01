@@ -1,5 +1,8 @@
 use super::*;
 
+const PROFILE_POSTS_CACHE_TTL_SECS: i64 = 15 * 60;
+const REACTIONS_CACHE_TTL_SECS: i64 = 15 * 60;
+
 #[derive(Deserialize)]
 pub(crate) struct PreviewQuery {
     pub(crate) url: String,
@@ -120,6 +123,17 @@ pub(crate) async fn api_reactions(
     if query.kind != "likes" && query.kind != "shares" {
         return Err(AppError::bad("type de réaction invalide"));
     }
+    let local_prefix = format!("{}/", state.config.base_url);
+    let is_local = query.object.starts_with(&local_prefix);
+    if !is_local {
+        if let Ok(Some(items)) = state.db.get_fresh_reactions(
+            &query.object,
+            &query.kind,
+            REACTIONS_CACHE_TTL_SECS,
+        ) {
+            return Ok(Json(json!({ "items": items })));
+        }
+    }
 
     let object = federation::fetch_object(&state, &query.object)
         .await
@@ -133,10 +147,11 @@ pub(crate) async fn api_reactions(
                 items.len() as u64,
             );
         }
+        if !is_local {
+            let _ = state.db.upsert_reactions(&query.object, &query.kind, &items);
+        }
         return Ok(Json(json!({ "items": items })));
     }
-
-    let local_prefix = format!("{}/", state.config.base_url);
     let mut actors = Vec::new();
     if query.object.starts_with(&local_prefix) {
         for actor in state.all_actors().await {
@@ -197,6 +212,9 @@ pub(crate) async fn api_reactions(
             &query.kind,
             items.len() as u64,
         );
+    }
+    if !is_local {
+        let _ = state.db.upsert_reactions(&query.object, &query.kind, &items);
     }
     Ok(Json(json!({ "items": items })))
 }
@@ -380,10 +398,25 @@ pub(crate) async fn api_profile_posts(
         .await
         .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
 
-    let remote = federation::resolve_actor(&state, &query.actor)
-        .await
-        .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?;
-    let mut items = federation::fetch_outbox(&state, &remote.id)
+    let local_prefix = format!("{}/", state.config.base_url);
+    let actor_id = if query.actor.starts_with("http://") || query.actor.starts_with("https://") {
+        query.actor.trim().trim_end_matches('/').to_string()
+    } else {
+        federation::resolve_actor(&state, &query.actor)
+            .await
+            .map_err(|error| AppError::bad(format!("profil indisponible : {error}")))?
+            .id
+    };
+    let is_local = actor_id.starts_with(&local_prefix);
+    if !is_local {
+        if let Ok(Some(items)) = state
+            .db
+            .get_fresh_profile_posts(&actor_id, PROFILE_POSTS_CACHE_TTL_SECS)
+        {
+            return Ok(Json(json!({ "items": items })));
+        }
+    }
+    let mut items = federation::fetch_outbox(&state, &actor_id)
         .await
         .map_err(|error| AppError::bad(format!("publications indisponibles : {error}")))?;
 
@@ -457,6 +490,9 @@ pub(crate) async fn api_profile_posts(
         .await;
     }
     attach_thread_summaries(&state, &mut items);
+    if !is_local {
+        let _ = state.db.upsert_profile_posts(&actor_id, &items);
+    }
 
     Ok(Json(json!({ "items": items })))
 }
@@ -740,14 +776,65 @@ pub(crate) fn account_json(
     })
 }
 
+/// Métadonnées d'un acteur déjà connues localement, sans aucune requête
+/// webfinger/ActivityPub sortante (recherche locale uniquement).
+async fn local_actor_metadata(
+    state: &Arc<AppState>,
+    actor_id: &str,
+    profiles: &HashMap<String, crate::db::FollowerProfile>,
+    cache: &mut HashMap<String, Value>,
+) -> Option<Value> {
+    if let Some(meta) = cache.get(actor_id) {
+        return Some(meta.clone());
+    }
+    let meta = if let Some(local) = state.actor_by_id(actor_id).await {
+        let local = local.lock().await;
+        Some(json!({
+            "name": local.display_name.clone().unwrap_or_else(|| local.username.clone()),
+            "icon": local.avatar_url,
+        }))
+    } else {
+        let profile = profiles.get(actor_id);
+        let db_meta = state.db.get_actor_meta(actor_id).ok().flatten();
+        let name = profile
+            .and_then(|profile| profile.display_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                db_meta
+                    .as_ref()
+                    .and_then(|meta| meta["name"].as_str())
+                    .map(str::to_string)
+            });
+        let icon = profile
+            .and_then(|profile| profile.avatar_url.clone())
+            .filter(|icon| !icon.trim().is_empty())
+            .or_else(|| {
+                db_meta
+                    .as_ref()
+                    .and_then(|meta| meta["icon"].as_str())
+                    .map(str::to_string)
+            });
+        if name.is_some() || icon.is_some() {
+            Some(json!({ "name": name, "icon": icon }))
+        } else {
+            None
+        }
+    };
+    if let Some(meta) = &meta {
+        cache.insert(actor_id.to_string(), meta.clone());
+    }
+    meta
+}
+
 async fn remote_account_item(
     state: &Arc<AppState>,
     actor_id: &str,
     following: &std::collections::BTreeSet<String>,
+    profiles: &HashMap<String, crate::db::FollowerProfile>,
     cache: &mut HashMap<String, Value>,
 ) -> Value {
     let handle = handle_from_actor_id(actor_id, None);
-    let meta = actor_metadata(state, actor_id, cache).await;
+    let meta = local_actor_metadata(state, actor_id, profiles, cache).await;
     let name = meta.as_ref().and_then(|meta| meta["name"].as_str());
     let icon = meta.as_ref().and_then(|meta| meta["icon"].as_str());
     account_json(
@@ -778,6 +865,7 @@ pub(crate) async fn api_search(
             actor.followers.keys().cloned().collect::<Vec<_>>(),
         )
     };
+    let profiles = state.db.load_follower_profiles().unwrap_or_default();
 
     let q = query.q.trim();
     if q.is_empty() || q.chars().count() > 200 {
@@ -786,24 +874,6 @@ pub(crate) async fn api_search(
 
     let mut items: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
-    let looks_like_actor = q.starts_with('@')
-        || q.contains("://")
-        || (q.contains('@') && !q.contains(char::is_whitespace));
-
-    if looks_like_actor {
-        if let Ok(remote) = federation::resolve_actor(&state, q).await {
-            if seen.insert(remote.id.clone()) {
-                items.push(account_json(
-                    &remote.id,
-                    remote.name.as_deref(),
-                    actor_address(&remote.id),
-                    remote.icon.as_deref(),
-                    false,
-                    following.contains(&remote.id),
-                ));
-            }
-        }
-    }
 
     let needle = q.trim_start_matches('@').to_lowercase().replace(' ', "_");
     for actor in state.all_actors().await {
@@ -854,7 +924,16 @@ pub(crate) async fn api_search(
         if !seen.insert(actor_id.clone()) {
             continue;
         }
-        items.push(remote_account_item(&state, &actor_id, &following, &mut remote_meta_cache).await);
+        items.push(
+            remote_account_item(
+                &state,
+                &actor_id,
+                &following,
+                &profiles,
+                &mut remote_meta_cache,
+            )
+            .await,
+        );
     }
 
     let cached_remotes: Vec<_> = state
@@ -926,41 +1005,6 @@ pub(crate) async fn api_search(
                 following.contains(&message.actor),
             ));
         }
-        let content = message.object["content"]
-            .as_str()
-            .unwrap_or(&message.content);
-        for href in content_hrefs(content) {
-            if !is_actor_profile_url(&href) {
-                continue;
-            }
-            let href_handle = handle_from_actor_id(&href, None);
-            if !href.to_lowercase().contains(&needle)
-                && !href_handle.to_lowercase().contains(&needle)
-            {
-                continue;
-            }
-            if let Ok(remote) = federation::resolve_actor(&state, &href).await {
-                if !seen.insert(remote.id.clone()) {
-                    continue;
-                }
-                let handle = handle_from_actor_id(&remote.id, remote.username.as_deref());
-                items.push(account_json(
-                    &remote.id,
-                    remote.name.as_deref(),
-                    handle,
-                    remote.icon.as_deref(),
-                    false,
-                    following.contains(&remote.id),
-                ));
-            } else {
-                if !seen.insert(href.clone()) {
-                    continue;
-                }
-                items.push(
-                    remote_account_item(&state, &href, &following, &mut remote_meta_cache).await,
-                );
-            }
-        }
     }
 
     let mut statuses_matches: Vec<Value> = Vec::new();
@@ -1024,7 +1068,9 @@ pub(crate) async fn api_search(
                 "icon": message.icon,
             });
         } else if let Some(author) = object["attributedTo"].as_str().map(str::to_string) {
-            if let Some(meta) = actor_metadata(&state, &author, &mut remote_actors).await {
+            if let Some(meta) =
+                local_actor_metadata(&state, &author, &profiles, &mut remote_actors).await
+            {
                 object["_actor"] = meta;
             }
         }

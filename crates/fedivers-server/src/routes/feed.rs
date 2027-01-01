@@ -881,6 +881,7 @@ pub(crate) async fn backfill_outbox_for(
 
 /// Rattrapage initial au démarrage : seuls les comptes suivis qui n'ont encore
 /// aucun message en cache sont interrogés, une fois au maximum par jour.
+#[allow(dead_code)]
 pub(crate) async fn backfill_following(state: Arc<AppState>) {
     let mut pairs = Vec::new();
     for actor_handle in state.all_actors().await {
@@ -962,6 +963,7 @@ pub(crate) async fn api_timeline_refresh(
             .collect()
     };
     let queued = targets.len();
+    state.announce_retries.write().await.clear();
     let state_bg = state.clone();
     let local_bg = local_id.clone();
     tokio::spawn(async move {
@@ -1400,13 +1402,7 @@ async fn enrich_timeline_cached(
                         .map(Value::is_object)
                         .unwrap_or(false);
                 let failed_recently = if missing_boost {
-                    state
-                        .announce_retries
-                        .read()
-                        .await
-                        .get(&key)
-                        .map(|at| at.elapsed() < Duration::from_secs(300))
-                        .unwrap_or(false)
+                    state.announce_retries.read().await.contains_key(&key)
                 } else {
                     false
                 };

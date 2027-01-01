@@ -770,6 +770,7 @@ fn plain_mention_tokens(html: &str) -> Vec<(usize, usize, String)> {
 
 /// Répare les anciennes citations dont le texte contenait des mentions
 /// `@compte@domaine` en texte brut (sans lien, balise Mention ni cc).
+#[allow(dead_code)]
 pub(crate) async fn repair_quote_mentions(state: Arc<AppState>) {
     for actor_handle in state.all_actors().await {
         let (local_id, transport, followers, notes) = {
@@ -966,6 +967,13 @@ async fn send_quote_request(
     if !object_id.contains("/objects/") {
         return Ok(());
     }
+    let request_id = format!("{object_id}/quote");
+    if !state
+        .db
+        .claim_quote_request(&request_id, actor_id, object_id)?
+    {
+        return Ok(());
+    }
     let quoted = federation::fetch_object(state, quote_url).await?;
     let author = quoted["attributedTo"]
         .as_str()
@@ -973,13 +981,7 @@ async fn send_quote_request(
     if author == actor_id
         || author.starts_with(&format!("{}/", state.config.base_url))
     {
-        return Ok(());
-    }
-    let request_id = format!("{object_id}/quote");
-    if !state
-        .db
-        .claim_quote_request(&request_id, actor_id, object_id)?
-    {
+        let _ = state.db.complete_quote_request(&request_id);
         return Ok(());
     }
     let remote = federation::fetch_remote_actor(state, author).await?;
@@ -1002,6 +1004,7 @@ async fn send_quote_request(
 /// Réessaie les demandes d'autorisation de citation pour les messages locaux
 /// qui n'ont pas encore reçu de `QuoteAuthorization` (ex. citations publiées
 /// avant l'ajout du flux FEP-044f).
+#[allow(dead_code)]
 pub(crate) async fn retry_pending_quote_requests(state: Arc<AppState>) {
     for actor_handle in state.all_actors().await {
         let (local_id, transport, notes) = {

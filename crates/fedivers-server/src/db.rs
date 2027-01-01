@@ -155,6 +155,20 @@ CREATE TABLE IF NOT EXISTS timeline_backfill (
     PRIMARY KEY (local_id, actor_id)
 );
 
+CREATE TABLE IF NOT EXISTS profile_posts_cache (
+    actor_id   TEXT PRIMARY KEY,
+    json       TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reactions_cache (
+    object_id  TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    json       TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (object_id, kind)
+);
+
 CREATE TABLE IF NOT EXISTS actor_meta (
     id         TEXT PRIMARY KEY,
     json       TEXT NOT NULL,
@@ -2149,6 +2163,88 @@ impl Db {
         Ok(updated)
     }
 
+    fn fresh_cache_json(
+        &self,
+        query: &str,
+        params: &[&dyn rusqlite::ToSql],
+        max_age_secs: i64,
+    ) -> Result<Option<String>> {
+        let conn = self.conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(query, params, |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((json, fetched_at)) = row else {
+            return Ok(None);
+        };
+        let Ok(fetched) = DateTime::parse_from_rfc3339(&fetched_at) else {
+            return Ok(None);
+        };
+        if Utc::now() - fetched.with_timezone(&Utc) > chrono::Duration::seconds(max_age_secs) {
+            return Ok(None);
+        }
+        Ok(Some(json))
+    }
+
+    pub fn get_fresh_profile_posts(
+        &self,
+        actor_id: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(json) = self.fresh_cache_json(
+            "SELECT json, fetched_at FROM profile_posts_cache WHERE actor_id = ?1",
+            params![actor_id],
+            max_age_secs,
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&json)?))
+    }
+
+    pub fn upsert_profile_posts(&self, actor_id: &str, items: &[Value]) -> Result<()> {
+        let fetched_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let json = serde_json::to_string(items)?;
+        self.conn()?.execute(
+            "INSERT INTO profile_posts_cache (actor_id, json, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(actor_id) DO UPDATE SET
+                json = excluded.json,
+                fetched_at = excluded.fetched_at",
+            params![actor_id, json, fetched_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_fresh_reactions(
+        &self,
+        object_id: &str,
+        kind: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(json) = self.fresh_cache_json(
+            "SELECT json, fetched_at FROM reactions_cache
+             WHERE object_id = ?1 AND kind = ?2",
+            params![object_id, kind],
+            max_age_secs,
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&json)?))
+    }
+
+    pub fn upsert_reactions(&self, object_id: &str, kind: &str, items: &[Value]) -> Result<()> {
+        let fetched_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let json = serde_json::to_string(items)?;
+        self.conn()?.execute(
+            "INSERT INTO reactions_cache (object_id, kind, json, fetched_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(object_id, kind) DO UPDATE SET
+                json = excluded.json,
+                fetched_at = excluded.fetched_at",
+            params![object_id, kind, json, fetched_at],
+        )?;
+        Ok(())
+    }
+
     pub fn create_list(&self, local_id: &str, name: &str) -> Result<i64> {
         let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         let conn = self.conn()?;
@@ -2324,6 +2420,14 @@ impl Db {
         )?;
         removed += conn.execute(
             "DELETE FROM link_previews WHERE fetched_at < ?1",
+            params![cutoff],
+        )?;
+        removed += conn.execute(
+            "DELETE FROM profile_posts_cache WHERE fetched_at < ?1",
+            params![cutoff],
+        )?;
+        removed += conn.execute(
+            "DELETE FROM reactions_cache WHERE fetched_at < ?1",
             params![cutoff],
         )?;
         for table in ["message_fts", "message_tags"] {

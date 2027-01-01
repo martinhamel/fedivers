@@ -28,6 +28,7 @@ thread_local! {
     static EMAIL_POLL: RefCell<Option<(String, i32)>> = RefCell::new(None);
     static NOW_TICK: RefCell<Option<RwSignal<i64>>> = RefCell::new(None);
     static TIMELINE_LIST: RefCell<Option<RwSignal<Option<i64>>>> = RefCell::new(None);
+    static SEARCH_GEN: Cell<u32> = const { Cell::new(0) };
     static THREAD_FETCH_GEN: Cell<u32> = const { Cell::new(0) };
     static EXPANDED_POSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
@@ -1700,19 +1701,30 @@ fn search_accounts(
     set_hashtags: WriteSignal<Vec<Value>>,
     set_status: WriteSignal<String>,
 ) {
+    let generation = SEARCH_GEN.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        cell.set(next);
+        next
+    });
+    if query.trim().is_empty() {
+        set_results.set(Vec::new());
+        set_statuses.set(Vec::new());
+        set_hashtags.set(Vec::new());
+        set_status.set(String::new());
+        return;
+    }
     let Some(session) = session else {
         return;
     };
-    set_results.set(Vec::new());
-    set_statuses.set(Vec::new());
-    set_hashtags.set(Vec::new());
-    set_status.set("Recherche…".to_string());
     spawn_local(async move {
         let result = async {
             let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
             client.search_all(&query).await
         }
         .await;
+        if SEARCH_GEN.with(|cell| cell.get()) != generation {
+            return;
+        }
         match result {
             Ok(value) => {
                 let accounts = value["items"].as_array().cloned().unwrap_or_default();
@@ -4416,6 +4428,7 @@ fn App() -> impl IntoView {
     let (search_statuses, set_search_statuses) = signal(Vec::<Value>::new());
     let (search_hashtags, set_search_hashtags) = signal(Vec::<Value>::new());
     let (search_status, set_search_status) = signal(String::new());
+    let search_timer = RwSignal::new(None::<i32>);
     let (notifications, set_notifications) = signal(Vec::<Value>::new());
     let (notifications_unread, set_notifications_unread) = signal(0u64);
     let (notifications_open, set_notifications_open) = signal(false);
@@ -5485,10 +5498,6 @@ fn App() -> impl IntoView {
 
     let search_cb = Callback::new(move |_: ()| {
         let query = search_query.get().trim().to_string();
-        if query.is_empty() {
-            set_search_status.set("Entre un compte, un mot-clé ou un #hashtag.".to_string());
-            return;
-        }
         search_accounts(
             session.get(),
             query,
@@ -6331,6 +6340,12 @@ fn App() -> impl IntoView {
                 </div>
                 <form on:submit=move |ev| {
                     ev.prevent_default();
+                    if let Some(id) = search_timer.get_untracked() {
+                        search_timer.set(None);
+                        if let Some(window) = web_sys::window() {
+                            let _ = window.clear_timeout_with_handle(id);
+                        }
+                    }
                     search_cb.run(());
                 }>
                     <label>"Rechercher" <input
@@ -6338,10 +6353,33 @@ fn App() -> impl IntoView {
                         autofocus=true
                         placeholder="Compte, mot-clé ou #hashtag"
                         prop:value=move || search_query.get()
-                        on:input=move |ev| set_search_query.set(event_target_value(&ev))
+                        on:input=move |ev| {
+                            set_search_query.set(event_target_value(&ev));
+                            if let Some(id) = search_timer.get_untracked() {
+                                search_timer.set(None);
+                                if let Some(window) = web_sys::window() {
+                                    let _ = window.clear_timeout_with_handle(id);
+                                }
+                            }
+                            let callback = Closure::<dyn FnMut()>::new(move || {
+                                search_timer.set(None);
+                                search_cb.run(());
+                            });
+                            if let Some(window) = web_sys::window() {
+                                if let Ok(id) = window
+                                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                                        callback.as_ref().unchecked_ref(),
+                                        300,
+                                    )
+                                {
+                                    search_timer.set(Some(id));
+                                }
+                            }
+                            callback.forget();
+                        }
                     /></label>
                     <p class="hint">
-                        "Compte, mot-clé ou #hashtag : les comptes connus s’affichent d’abord."
+                        "Recherche locale (comptes, messages et hashtags connus du serveur), mise à jour pendant la saisie."
                     </p>
                     <button type="submit">"Rechercher"</button>
                 </form>
