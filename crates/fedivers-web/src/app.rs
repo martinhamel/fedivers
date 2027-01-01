@@ -2468,7 +2468,7 @@ fn schedule_reaction_hover_hide(
     if let Some(window) = web_sys::window() {
         if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
             callback.as_ref().unchecked_ref(),
-            1_000,
+            500,
         ) {
             timer.set(Some(id));
         }
@@ -4499,7 +4499,7 @@ fn App() -> impl IntoView {
                 if let Some(window) = web_sys::window() {
                     if let Ok(handle) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
                         hide.as_ref().unchecked_ref(),
-                        1000,
+                        500,
                     ) {
                         hide_timer.set(Some(handle));
                     }
