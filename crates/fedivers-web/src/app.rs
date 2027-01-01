@@ -7621,8 +7621,11 @@ body {
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-width: calc(100vw - 1.5rem); min-width: 0; max-height: 80vh; overflow-y: auto; overflow-x: hidden; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 #composer-sheet textarea { min-height: 11rem; resize: vertical; }
 .sheet-head {
+  position: sticky; top: 0; z-index: 6;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-  margin: .1rem 0 .4rem;
+  margin: -1.1rem -1.2rem .55rem;
+  padding: 1.1rem 1.2rem .45rem;
+  background: inherit; border-bottom: 1px solid #e4dbcf;
 }
 .sheet-head .sheet-title { margin: 0; }
 .overlay-close {
@@ -7631,8 +7634,10 @@ body {
   font-size: .84rem; font-weight: 600;
 }
 .profile-view-head {
+  position: sticky; top: 0; z-index: 6;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
   padding: .65rem 1.1rem; border-bottom: 1px solid #e4dbcf;
+  background: inherit;
 }
 .composer-tabs { display: flex; gap: .3rem; margin: .4rem 0 .6rem; border-bottom: 1px solid #e4dbcf; }
 .composer-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: .45rem .75rem; color: #7a6a58; }
@@ -7884,6 +7889,18 @@ summary { cursor: pointer; }
 .thread-overlay.above-profile { z-index: 28; }
 .thread-panel { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 8rem); overflow-y: auto; overflow-x: hidden; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .thread-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
+.thread-panel .thread-head {
+  position: sticky; top: 0; z-index: 6;
+  margin: -1rem -1.1rem .55rem;
+  padding: 1rem 1.1rem .5rem;
+  background: #f6f3ee; border-bottom: 1px solid #e4dbcf;
+}
+.meta-panel .thread-head {
+  position: sticky; top: 0; z-index: 6;
+  margin: -.8rem -.9rem .45rem;
+  padding: .8rem .9rem .45rem;
+  background: #f6f3ee; border-bottom: 1px solid #e4dbcf;
+}
 .thread-head h2 { margin: 0; font-size: 1.25rem; min-width: 0; overflow-wrap: anywhere; }
 .lightbox { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 2.5rem 3.5rem; overflow: hidden; background: rgb(0 0 0 / 88%); }
 .lightbox figure { margin: 0; width: min(94vw, 100%); max-height: 90vh; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
@@ -8068,6 +8085,8 @@ summary { cursor: pointer; }
   .avatar, .avatar-fallback { background: #332a23; color: #e2a36e; }
   .status, .action-status { color: #e2a36e; }
   .thread-overlay, .profile-overlay, .meta-overlay { background: rgb(0 0 0 / 70%); }
+  .sheet-head, .profile-view-head, .thread-panel .thread-head, .meta-panel .thread-head { border-color: #3a332c; }
+  .thread-panel .thread-head, .meta-panel .thread-head { background: #1c1916; }
   .thread-post { background: transparent; border-color: transparent; box-shadow: none; }
   .thread-post.focus { background: #2a221b; border-color: transparent; box-shadow: none; }
   .thread-collapse { background: #1c1916; color: #e2a36e; }
