@@ -244,6 +244,30 @@ pub enum EmailLoginOutcome {
     Invalid,
 }
 
+fn apply_reaction_total(object: &mut Value, field: &str, count: u64) -> bool {
+    let current = object
+        .pointer(&format!("/{field}/totalItems"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if count <= current {
+        return false;
+    }
+    object[field] = serde_json::json!({ "type": "Collection", "totalItems": count });
+    true
+}
+
+fn apply_reaction_total_item(item: &mut Value, object_id: &str, field: &str, count: u64) -> bool {
+    if item["object"]["id"].as_str() == Some(object_id) {
+        if let Some(object) = item.get_mut("object") {
+            return apply_reaction_total(object, field, count);
+        }
+    }
+    if item["id"].as_str() == Some(object_id) && item["type"].as_str() != Some("Create") {
+        return apply_reaction_total(item, field, count);
+    }
+    false
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -944,6 +968,63 @@ impl Db {
             });
         }
         Ok(out)
+    }
+
+    /// Met à jour un total de collection connu (favoris/partages) dans les
+    /// objets distants et le cache timeline, pour que les compteurs restent
+    /// cohérents avec la liste chargée.
+    pub fn update_reaction_total(&self, object_id: &str, field: &str, count: u64) -> Result<()> {
+        if count == 0 || (field != "likes" && field != "shares") {
+            return Ok(());
+        }
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let remote_json: Option<String> = conn
+            .query_row(
+                "SELECT json FROM remote_objects WHERE id = ?1",
+                params![object_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(json) = remote_json {
+            if let Ok(mut object) = serde_json::from_str::<Value>(&json) {
+                if apply_reaction_total(&mut object, field, count) {
+                    conn.execute(
+                        "UPDATE remote_objects SET json = ?1, fetched_at = ?2 WHERE id = ?3",
+                        params![serde_json::to_string(&object)?, now, object_id],
+                    )?;
+                }
+            }
+        }
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT local_id, object_id, json FROM timeline_cache WHERE object_id = ?1",
+            )?;
+            let mapped = stmt.query_map(params![object_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+        for (local_id, oid, json) in rows {
+            let Ok(mut item) = serde_json::from_str::<Value>(&json) else {
+                continue;
+            };
+            if apply_reaction_total_item(&mut item, object_id, field, count) {
+                conn.execute(
+                    "UPDATE timeline_cache SET json = ?1 WHERE local_id = ?2 AND object_id = ?3",
+                    params![serde_json::to_string(&item)?, local_id, oid],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_timeline_object(&self, object_id: &str) -> Result<Option<Value>> {

@@ -2339,6 +2339,7 @@ fn load_reactions(
     set_title: WriteSignal<String>,
     set_items: WriteSignal<Vec<Value>>,
     set_status: WriteSignal<String>,
+    set_count: WriteSignal<u64>,
 ) {
     let Some(stored) = session.get() else {
         return;
@@ -2356,6 +2357,12 @@ fn load_reactions(
         match result {
             Ok(items) => {
                 let empty = items.is_empty();
+                let count = items.len() as u64;
+                set_count.update(|current| {
+                    if count > *current {
+                        *current = count;
+                    }
+                });
                 set_items.set(items);
                 set_status.set(if empty {
                     "Aucun résultat.".to_string()
@@ -2405,9 +2412,16 @@ fn load_reaction_hover(
     set_kind: WriteSignal<Option<String>>,
     set_items: WriteSignal<Vec<Value>>,
     set_status: WriteSignal<String>,
+    set_count: WriteSignal<u64>,
 ) {
     set_kind.set(Some(kind.to_string()));
     if let Some(items) = cache.borrow().get(kind).cloned() {
+        let count = items.len() as u64;
+        set_count.update(|current| {
+            if count > *current {
+                *current = count;
+            }
+        });
         set_items.set(items);
         set_status.set(String::new());
         return;
@@ -2425,6 +2439,12 @@ fn load_reaction_hover(
         .await;
         match result {
             Ok(items) => {
+                let count = items.len() as u64;
+                set_count.update(|current| {
+                    if count > *current {
+                        *current = count;
+                    }
+                });
                 cache.borrow_mut().insert(kind.to_string(), items.clone());
                 set_items.set(items);
                 set_status.set(String::new());
@@ -2541,14 +2561,16 @@ fn PostMeta(
             .and_then(Value::as_u64)
             .unwrap_or(0)
     });
-    let shares = object
+    let initial_shares = object
         .pointer("/shares/totalItems")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let likes = object
+    let initial_likes = object
         .pointer("/likes/totalItems")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let (shares, set_shares) = signal(initial_shares);
+    let (likes, set_likes) = signal(initial_likes);
     let visibility = post_visibility(&object);
     let language = object
         .get("contentMap")
@@ -2821,6 +2843,7 @@ fn PostMeta(
                         set_hover_kind,
                         set_hover_items,
                         set_hover_status,
+                        set_shares,
                     );
                 }
                 on:mouseleave=move |_| {
@@ -2838,6 +2861,7 @@ fn PostMeta(
                         set_detail_title,
                         set_detail_items,
                         set_detail_status,
+                        set_shares,
                     )
                 >
                     {move || {
@@ -2848,7 +2872,7 @@ fn PostMeta(
                         } else {
                             0
                         };
-                        let value = (shares as i64 + delta).max(0) as u64;
+                        let value = (shares.get() as i64 + delta).max(0) as u64;
                         format!("{value} partage{}", if value > 1 { "s" } else { "" })
                     }}
                 </button>
@@ -2875,6 +2899,7 @@ fn PostMeta(
                         set_hover_kind,
                         set_hover_items,
                         set_hover_status,
+                        set_likes,
                     );
                 }
                 on:mouseleave=move |_| {
@@ -2892,6 +2917,7 @@ fn PostMeta(
                         set_detail_title,
                         set_detail_items,
                         set_detail_status,
+                        set_likes,
                     )
                 >
                     {move || {
@@ -2902,7 +2928,7 @@ fn PostMeta(
                         } else {
                             0
                         };
-                        let value = (likes as i64 + delta).max(0) as u64;
+                        let value = (likes.get() as i64 + delta).max(0) as u64;
                         format!("{value} favori{}", if value > 1 { "s" } else { "" })
                     }}
                 </button>

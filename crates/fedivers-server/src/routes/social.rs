@@ -126,6 +126,13 @@ pub(crate) async fn api_reactions(
         .map_err(|error| AppError::bad(format!("objet indisponible : {error}")))?;
 
     if let Some(items) = mastodon_reactions(&state, &object, &query.kind).await {
+        if !items.is_empty() {
+            let _ = state.db.update_reaction_total(
+                &query.object,
+                &query.kind,
+                items.len() as u64,
+            );
+        }
         return Ok(Json(json!({ "items": items })));
     }
 
@@ -184,6 +191,13 @@ pub(crate) async fn api_reactions(
         }));
     }
 
+    if !items.is_empty() {
+        let _ = state.db.update_reaction_total(
+            &query.object,
+            &query.kind,
+            items.len() as u64,
+        );
+    }
     Ok(Json(json!({ "items": items })))
 }
 
