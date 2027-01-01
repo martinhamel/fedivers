@@ -26,6 +26,7 @@ const LEGACY_KEY: &str = "fedivers.session";
 
 thread_local! {
     static EMAIL_POLL: RefCell<Option<(String, i32)>> = RefCell::new(None);
+    static NOW_TICK: RefCell<Option<RwSignal<i64>>> = RefCell::new(None);
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -450,7 +451,14 @@ fn relative_time(iso: &str) -> String {
     if timestamp.is_nan() {
         return iso.to_string();
     }
-    let seconds = ((js_sys::Date::now() - timestamp) / 1000.0).max(0.0);
+    let now = NOW_TICK.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .copied()
+            .map(|signal| signal.get() as f64)
+            .unwrap_or_else(js_sys::Date::now)
+    });
+    let seconds = ((now - timestamp) / 1000.0).max(0.0);
     if seconds < 60.0 {
         "à l’instant".to_string()
     } else if seconds < 3600.0 {
@@ -467,6 +475,11 @@ fn relative_time(iso: &str) -> String {
             date.get_full_year()
         )
     }
+}
+
+#[component]
+fn RelativeTime(iso: String) -> impl IntoView {
+    view! { <time>{move || relative_time(&iso)}</time> }
 }
 
 fn shorten_url(raw: &str) -> String {
@@ -3429,7 +3442,7 @@ fn thread_branch(
                             {author_view}
                         </a>
                     </div>
-                    <time>{relative_time(published)}</time>
+                    <RelativeTime iso=published.to_string() />
                 </header>
                 {match object.get("_thread_summary").and_then(Value::as_array).cloned() {
                     Some(summary) if !summary.is_empty() => view! {
@@ -3725,6 +3738,21 @@ fn scroll_to_top() {
 
 #[component]
 fn App() -> impl IntoView {
+    let now_tick = RwSignal::new(js_sys::Date::now() as i64);
+    NOW_TICK.with(|slot| *slot.borrow_mut() = Some(now_tick));
+    Effect::new(move |_| {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let tick = Closure::<dyn FnMut()>::new(move || {
+            now_tick.set(js_sys::Date::now() as i64);
+        });
+        let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            tick.as_ref().unchecked_ref(),
+            30_000,
+        );
+        tick.forget();
+    });
     let screen = RwSignal::new(Screen::Loading);
     let session = RwSignal::new(None::<Session>);
     let local_identities = RwSignal::new(Vec::<Session>::new());
@@ -5990,7 +6018,7 @@ fn App() -> impl IntoView {
                                     </span>
                                     <span class="handle">{actor_handle_text}</span>
                                     <span class="notification-preview">{preview}</span>
-                                    <time>{relative_time(&created_at)}</time>
+                                    <RelativeTime iso=created_at.to_string() />
                                 </span>
                                 {(!read).then(|| view! { <span class="notif-dot" aria-hidden="true"></span> })}
                             </button>
@@ -6088,7 +6116,7 @@ fn App() -> impl IntoView {
                                             .into_any(),
                                         }}
                                         <span>" a partagé"</span>
-                                        <time>{relative_time(published)}</time>
+                                        <RelativeTime iso=published.to_string() />
                                     </p>
                                     {boosted_view}
                                     {boosted_meta.map(|object| view! {
@@ -6196,7 +6224,7 @@ fn App() -> impl IntoView {
                                         {reply_to.clone().map(|_| view! {
                                             <span class="thread-badge">"fil"</span>
                                         })}
-                                        <time>{relative_time(published)}</time>
+                                        <RelativeTime iso=published.to_string() />
                                     </div>
                                 </header>
                                 {match object.get("_thread_summary").and_then(Value::as_array).cloned() {
@@ -6458,7 +6486,7 @@ fn App() -> impl IntoView {
                                                     view! {
                                                         <article class="post share-item">
                                                             <p class="post-meta">
-                                                                <span>"Partagé " <time>{relative_time(&published)}</time></span>
+                                                                <span>"Partagé " <RelativeTime iso=published.to_string() /></span>
                                                             </p>
                                                             {body}
                                                             {can_unboost.then(|| view! {
