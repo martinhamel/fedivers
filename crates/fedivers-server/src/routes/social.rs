@@ -722,7 +722,7 @@ pub(crate) fn actor_address(actor_id: &str) -> String {
     handle_from_actor_id(actor_id, None)
 }
 
-fn account_json(
+pub(crate) fn account_json(
     actor_id: &str,
     name: Option<&str>,
     handle: String,

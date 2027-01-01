@@ -391,6 +391,27 @@ pub(crate) async fn queue_for_locals(
     ) {
         invalidate_thread_caches(state, activity).await;
     }
+    match activity["type"].as_str() {
+        Some("Delete") => {
+            if let Some(object_id) = activity.get("object").and_then(|value| {
+                value
+                    .as_str()
+                    .or_else(|| value.get("id").and_then(Value::as_str))
+            }) {
+                if let Err(error) = state.db.delete_timeline_object(object_id) {
+                    tracing::debug!(%object_id, %error, "cache timeline : suppression impossible");
+                }
+            }
+        }
+        Some("Update") => {
+            if let Some(object) = activity.get("object").filter(|value| value.is_object()) {
+                if let Err(error) = state.db.update_timeline_object(object) {
+                    tracing::debug!(%error, "cache timeline : mise à jour impossible");
+                }
+            }
+        }
+        _ => {}
+    }
     let mut recipients = Vec::new();
 
     if let Some(name) = local_name {
@@ -414,9 +435,18 @@ pub(crate) async fn queue_for_locals(
         }
     }
 
-    // Un post public livré à l'inbox partagée n'adresse pas nommément chaque
-    // abonné : il faut le distribuer aux acteurs locaux qui suivent l'auteur.
-    if is_public(activity) {
+    let mut activity_addresses = addresses(activity);
+    if let Some(object) = activity.get("object") {
+        activity_addresses.extend(addresses(object));
+    }
+    // Un post public ou réservé aux abonnés livré à l'inbox partagée n'adresse
+    // pas nommément chaque abonné : il faut le distribuer aux acteurs locaux
+    // qui suivent l'auteur.
+    let timeline_shared = is_public(activity)
+        || activity_addresses
+            .iter()
+            .any(|address| address.ends_with("/followers"));
+    if timeline_shared {
         for candidate in state.all_actors().await {
             let follows_author = candidate.lock().await.following.contains(remote_id);
             if follows_author
@@ -434,9 +464,25 @@ pub(crate) async fn queue_for_locals(
         .map(str::to_string)
         .unwrap_or_else(|| format!("urn:uuid:{}", uuid::Uuid::new_v4()));
 
+    let cacheable = timeline_shared
+        && matches!(
+            activity["type"].as_str(),
+            Some("Create") | Some("Announce")
+        );
+    let timeline_object_id = if cacheable {
+        activity_timeline_object_id(activity)
+    } else {
+        None
+    };
+    let timeline_published = activity["published"]
+        .as_str()
+        .or_else(|| activity["object"]["published"].as_str())
+        .unwrap_or("")
+        .to_string();
     for recipient in recipients {
         let mut actor = recipient.lock().await;
         let actor_id = actor.id.clone();
+        let follows_remote = actor.following.contains(remote_id);
         let notification = notification_for_activity(&actor, activity);
         if !actor.inbox.iter().any(|record| record.id == id) {
             let record = ActivityRecord {
@@ -450,6 +496,18 @@ pub(crate) async fn queue_for_locals(
             }
         }
         drop(actor);
+        if follows_remote {
+            if let Some(object_id) = &timeline_object_id {
+                if let Err(error) = state.db.insert_timeline_item(
+                    &actor_id,
+                    object_id,
+                    &timeline_published,
+                    activity,
+                ) {
+                    tracing::debug!(%error, "timeline : push non mis en cache");
+                }
+            }
+        }
         if let Some((kind, object_id)) = notification {
             let created_at = activity["published"]
                 .as_str()

@@ -27,7 +27,9 @@ const LEGACY_KEY: &str = "fedivers.session";
 thread_local! {
     static EMAIL_POLL: RefCell<Option<(String, i32)>> = RefCell::new(None);
     static NOW_TICK: RefCell<Option<RwSignal<i64>>> = RefCell::new(None);
+    static TIMELINE_LIST: RefCell<Option<RwSignal<Option<i64>>>> = RefCell::new(None);
     static THREAD_FETCH_GEN: Cell<u32> = const { Cell::new(0) };
+    static EXPANDED_POSTS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -590,7 +592,9 @@ fn PostContent(
     let html = without_inline_images(&html);
     let plain = html_to_text(&html);
     let long = plain.chars().count() > limit;
-    let (expanded, set_expanded) = signal(false);
+    let expansion_key = sha256_hex(html.as_bytes());
+    let initially_expanded = EXPANDED_POSTS.with(|set| set.borrow().contains(&expansion_key));
+    let (expanded, set_expanded) = signal(initially_expanded);
     view! {
         <div class="post-content-wrap">
             <div
@@ -618,7 +622,16 @@ fn PostContent(
                     class="read-more"
                     on:click=move |ev| {
                         ev.stop_propagation();
-                        set_expanded.update(|value| *value = !*value);
+                        let next = !expanded.get_untracked();
+                        set_expanded.set(next);
+                        EXPANDED_POSTS.with(|set| {
+                            let mut set = set.borrow_mut();
+                            if next {
+                                set.insert(expansion_key.clone());
+                            } else {
+                                set.remove(&expansion_key);
+                            }
+                        });
                     }
                 >
                     {move || if expanded.get() { "Réduire" } else { "Lire plus" }}
@@ -796,6 +809,68 @@ fn actor_image(value: Option<&Value>) -> Option<String> {
         }
     }
     extract(value?)
+}
+
+const SELECTED_LIST_KEY: &str = "fedivers-selected-list";
+
+fn current_timeline_list() -> Option<i64> {
+    TIMELINE_LIST.with(|slot| slot.borrow().and_then(|signal| signal.get_untracked()))
+}
+
+fn persist_selected_list(list: Option<i64>) {
+    let Some(storage) = storage() else {
+        return;
+    };
+    match list {
+        Some(id) => {
+            let _ = storage.set_item(SELECTED_LIST_KEY, &id.to_string());
+        }
+        None => {
+            let _ = storage.remove_item(SELECTED_LIST_KEY);
+        }
+    }
+}
+
+fn read_selected_list() -> Option<i64> {
+    storage()?
+        .get_item(SELECTED_LIST_KEY)
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+fn load_lists(
+    session: Option<Session>,
+    set_lists: WriteSignal<Vec<Value>>,
+    set_status: WriteSignal<String>,
+    selected_list: RwSignal<Option<i64>>,
+) {
+    let Some(stored) = session else {
+        set_lists.set(Vec::new());
+        return;
+    };
+    spawn_local(async move {
+        let result = async {
+            let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+            client.lists().await
+        }
+        .await;
+        match result {
+            Ok(lists) => {
+                if let Some(id) = selected_list.get_untracked() {
+                    let exists = lists
+                        .iter()
+                        .any(|list| list["id"].as_i64() == Some(id));
+                    if !exists {
+                        selected_list.set(None);
+                        persist_selected_list(None);
+                    }
+                }
+                set_lists.set(lists);
+            }
+            Err(error) => set_status.set(format!("Listes indisponibles : {error}")),
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1688,8 +1763,9 @@ fn toggle_follow_account(
                 client.unfollow(&actor).await?;
             } else {
                 client.follow(&actor).await?;
+                sleep_ms(1800).await;
             }
-            client.timeline().await
+            client.timeline_for_list(current_timeline_list()).await
         }
         .await;
         follow_pending.set(None);
@@ -3033,7 +3109,7 @@ fn PostMeta(
             let result = async {
                 let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
                 client.delete(&object).await?;
-                client.timeline().await
+                client.timeline_for_list(current_timeline_list()).await
             }
             .await;
             match result {
@@ -3075,7 +3151,7 @@ fn PostMeta(
                     let response = client.boost(&object, &author).await?;
                     Some(response["id"].as_str().map(str::to_string))
                 };
-                if let Ok(items) = client.timeline().await {
+                if let Ok(items) = client.timeline_for_list(current_timeline_list()).await {
                     set_items.set(items);
                 }
                 Ok::<Option<String>, anyhow::Error>(new_id.flatten())
@@ -3616,6 +3692,11 @@ fn thread_branch(
     let profile_for_content = open_profile.clone();
     let profile_for_author = open_profile.clone();
     let hashtag_for_content = open_hashtag.clone();
+    let meta_open_thread = if allow_open_thread {
+        open_thread.clone()
+    } else {
+        Callback::new(|_| {})
+    };
     let kids_count = children.get(&id).map_or(0, Vec::len);
     let single_child = kids_count == 1;
     let child_in_branch = in_branch || kids_count > 1;
@@ -3793,7 +3874,7 @@ fn thread_branch(
                     session=session
                     set_items=set_items
                     open_profile=open_profile.clone()
-                    open_thread=open_thread.clone()
+                    open_thread=meta_open_thread
                     open_reply=open_reply.clone()
                     open_quote=open_quote.clone()
                     reply_count=direct_replies
@@ -3898,7 +3979,7 @@ fn refresh(
     spawn_local(async move {
         let result = async {
             let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
-            client.timeline().await
+            client.timeline_for_list(current_timeline_list()).await
         }
         .await;
         match result {
@@ -4027,6 +4108,16 @@ fn App() -> impl IntoView {
         }
     });
     let (items, set_items) = signal(Vec::<Value>::new());
+    let (lists, set_lists) = signal(Vec::<Value>::new());
+    let (lists_open, set_lists_open) = signal(false);
+    let (lists_status, set_lists_status) = signal(String::new());
+    let (new_list_name, set_new_list_name) = signal(String::new());
+    let (manage_list_id, set_manage_list_id) = signal(None::<i64>);
+    let (list_add_query, set_list_add_query) = signal(String::new());
+    let (list_add_results, set_list_add_results) = signal(Vec::<Value>::new());
+    let (list_add_status, set_list_add_status) = signal(String::new());
+    let selected_list = RwSignal::new(read_selected_list());
+    TIMELINE_LIST.with(|slot| *slot.borrow_mut() = Some(selected_list));
     let (thread_open, set_thread_open) = signal(false);
     let (thread_over_profile, set_thread_over_profile) = signal(false);
     let (thread_items, set_thread_items) = signal(Vec::<Value>::new());
@@ -4212,6 +4303,12 @@ fn App() -> impl IntoView {
         };
         set_view_posts.set(Vec::new());
         set_view_posts_status.set("Chargement des publications…".to_string());
+        load_lists(
+            session.get_untracked(),
+            set_lists,
+            set_lists_status,
+            selected_list,
+        );
         spawn_local(async move {
             let result = async {
                 let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
@@ -4330,6 +4427,7 @@ fn App() -> impl IntoView {
             || composer_open.get()
             || search_open.get()
             || notifications_open.get()
+            || lists_open.get()
             || !lightbox_images.get().is_empty();
         if let Some(body) = web_sys::window()
             .and_then(|window| window.document())
@@ -4373,6 +4471,17 @@ fn App() -> impl IntoView {
             15_000,
         );
         poll.forget();
+    });
+    Effect::new(move |_| {
+        let current_screen = screen.get();
+        let stored = session.get();
+        if current_screen != Screen::Unlocked {
+            set_lists.set(Vec::new());
+            set_lists_open.set(false);
+            set_manage_list_id.set(None);
+            return;
+        }
+        load_lists(stored, set_lists, set_lists_status, selected_list);
     });
     let follow_states = RwSignal::new(HashMap::<String, bool>::new());
     let follow_pending = RwSignal::new(None::<String>);
@@ -4669,6 +4778,11 @@ fn App() -> impl IntoView {
                 }
                 if notifications_open.get_untracked() {
                     set_notifications_open.set(false);
+                    ev.prevent_default();
+                    return;
+                }
+                if lists_open.get_untracked() {
+                    set_lists_open.set(false);
                     ev.prevent_default();
                     return;
                 }
@@ -4989,6 +5103,11 @@ fn App() -> impl IntoView {
             set_profile_open.set(false);
             set_composer_open.set(false);
             set_search_open.set(false);
+            set_lists_open.set(false);
+            set_manage_list_id.set(None);
+            set_lists.set(Vec::new());
+            selected_list.set(None);
+            persist_selected_list(None);
             set_hover_account.set(None);
             set_hover_profile.set(None);
             set_status.set(String::new());
@@ -5388,6 +5507,202 @@ fn App() -> impl IntoView {
         search_cb.run(());
         scroll_to_top();
     });
+
+    let select_list_cb = Callback::new(move |list: Option<i64>| {
+        selected_list.set(list);
+        persist_selected_list(list);
+        set_lists_open.set(false);
+        set_manage_list_id.set(None);
+        let stored = session.get_untracked();
+        refresh(stored.clone(), set_items, set_status);
+        if let Some(stored) = stored {
+            let selected = list;
+            spawn_local(async move {
+                sleep_ms(1200).await;
+                if selected_list.get_untracked() == selected {
+                    refresh(Some(stored), set_items, set_status);
+                }
+            });
+        }
+        scroll_to_top();
+    });
+
+    let create_list_cb = Callback::new(move |_: ()| {
+        let Some(stored) = session.get_untracked() else {
+            return;
+        };
+        let name = new_list_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            set_lists_status.set("Donne un nom à la liste.".to_string());
+            return;
+        }
+        set_lists_status.set("Création…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let mut client =
+                    Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.create_list(&name).await
+            }
+            .await;
+            match result {
+                Ok(_) => {
+                    set_new_list_name.set(String::new());
+                    set_lists_status.set("Liste créée.".to_string());
+                    load_lists(Some(stored), set_lists, set_lists_status, selected_list);
+                }
+                Err(error) => set_lists_status.set(format!("Erreur : {error}")),
+            }
+        });
+    });
+
+    let rename_list_cb = Callback::new(move |(list_id, name): (i64, String)| {
+        let Some(stored) = session.get_untracked() else {
+            return;
+        };
+        set_lists_status.set("Renommage…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let mut client =
+                    Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.rename_list(list_id, &name).await
+            }
+            .await;
+            match result {
+                Ok(_) => {
+                    set_lists_status.set("Liste renommée.".to_string());
+                    load_lists(Some(stored), set_lists, set_lists_status, selected_list);
+                }
+                Err(error) => set_lists_status.set(format!("Erreur : {error}")),
+            }
+        });
+    });
+
+    let delete_list_cb = Callback::new(move |list_id: i64| {
+        let Some(stored) = session.get_untracked() else {
+            return;
+        };
+        set_lists_status.set("Suppression…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let mut client =
+                    Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.delete_list(list_id).await
+            }
+            .await;
+            match result {
+                Ok(_) => {
+                    if selected_list.get_untracked() == Some(list_id) {
+                        selected_list.set(None);
+                        persist_selected_list(None);
+                        refresh(Some(stored.clone()), set_items, set_status);
+                    }
+                    if manage_list_id.get_untracked() == Some(list_id) {
+                        set_manage_list_id.set(None);
+                    }
+                    set_lists_status.set("Liste supprimée.".to_string());
+                    load_lists(Some(stored), set_lists, set_lists_status, selected_list);
+                }
+                Err(error) => set_lists_status.set(format!("Erreur : {error}")),
+            }
+        });
+    });
+
+    let search_list_accounts_cb =
+        Callback::new(move |(_list_id, query): (i64, String)| {
+            let query = query.trim().to_string();
+            if query.is_empty() {
+                set_list_add_status.set(String::new());
+                set_list_add_results.set(Vec::new());
+                return;
+            }
+            let Some(stored) = session.get_untracked() else {
+                return;
+            };
+            set_list_add_status.set("Recherche…".to_string());
+            spawn_local(async move {
+                let result = async {
+                    let mut client =
+                        Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                    client.search_all(&query).await
+                }
+                .await;
+                if list_add_query.get_untracked().trim() != query {
+                    return;
+                }
+                match result {
+                    Ok(value) => {
+                        let items = value["items"].as_array().cloned().unwrap_or_default();
+                        set_list_add_status.set(if items.is_empty() {
+                            "Aucun compte trouvé.".to_string()
+                        } else {
+                            String::new()
+                        });
+                        set_list_add_results.set(items);
+                    }
+                    Err(error) => set_list_add_status.set(format!("Erreur : {error}")),
+                }
+            });
+        });
+
+    let set_list_member_cb =
+        Callback::new(move |(list_id, actor, add): (i64, String, bool)| {
+            let Some(stored) = session.get_untracked() else {
+                return;
+            };
+            set_lists_status.set(
+                if add {
+                    "Ajout du compte…"
+                } else {
+                    "Retrait du compte…"
+                }
+                .to_string(),
+            );
+            spawn_local(async move {
+                let result = async {
+                    let mut client =
+                        Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                    if add {
+                        client.add_list_account(list_id, &actor).await
+                    } else {
+                        client.remove_list_account(list_id, &actor).await
+                    }
+                }
+                .await;
+                match result {
+                    Ok(_) => {
+                        let message = if add {
+                            "Compte ajouté à la liste."
+                        } else {
+                            "Compte retiré de la liste."
+                        };
+                        set_lists_status.set(message.to_string());
+                        set_view_status.set(message.to_string());
+                        load_lists(
+                            Some(stored.clone()),
+                            set_lists,
+                            set_lists_status,
+                            selected_list,
+                        );
+                        if add {
+                            let stored_delayed = stored.clone();
+                            spawn_local(async move {
+                                sleep_ms(1500).await;
+                                if selected_list.get_untracked() == Some(list_id) {
+                                    refresh(Some(stored_delayed), set_items, set_status);
+                                }
+                            });
+                        } else if selected_list.get_untracked() == Some(list_id) {
+                            refresh(Some(stored), set_items, set_status);
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("Erreur : {error}");
+                        set_lists_status.set(message.clone());
+                        set_view_status.set(message);
+                    }
+                }
+            });
+        });
 
     let loading = view! {
         <main class="app">
@@ -6316,6 +6631,303 @@ fn App() -> impl IntoView {
             </section>
             })}
 
+            <div class="timeline-picker">
+                <button
+                    class:active=move || selected_list.get().is_none()
+                    on:click=move |_| select_list_cb.run(None)
+                >
+                    "Accueil"
+                </button>
+                {move || lists.get().into_iter().map(|list| {
+                    let id = list["id"].as_i64().unwrap_or(0);
+                    let name = list["name"].as_str().unwrap_or("").to_string();
+                    let count = list["count"].as_u64().unwrap_or(0);
+                    view! {
+                        <button
+                            class:active=move || selected_list.get() == Some(id)
+                            title=format!("{count} comptes")
+                            on:click=move |_| select_list_cb.run(Some(id))
+                        >
+                            {name}
+                        </button>
+                    }
+                }).collect_view()}
+                <button
+                    class="timeline-refresh"
+                    title="Rafraîchir le fil (relire les outbox)"
+                    aria-label="Rafraîchir le fil"
+                    on:click=move |_| {
+                        let Some(stored) = session.get_untracked() else {
+                            return;
+                        };
+                        let list = selected_list.get_untracked();
+                        show_toast.run("Rafraîchissement des comptes…".to_string());
+                        spawn_local(async move {
+                            let result = async {
+                                let mut client = Client::from_session(
+                                    &stored.relay,
+                                    &stored.actor,
+                                    &stored.token,
+                                )?;
+                                client.refresh_timeline(list).await
+                            }
+                            .await;
+                            match result {
+                                Ok(value) => {
+                                    let queued = value["queued"].as_u64().unwrap_or(0);
+                                    if queued == 0 {
+                                        show_toast.run("Aucun compte à rafraîchir.".to_string());
+                                    } else {
+                                        show_toast.run(format!("Rafraîchissement de {queued} compte(s) lancé…"));
+                                        sleep_ms(2500).await;
+                                        refresh(Some(stored), set_items, set_status);
+                                    }
+                                }
+                                Err(error) => {
+                                    show_toast.run(format!("Erreur : {error}"));
+                                }
+                            }
+                        });
+                    }
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+                        <path d="M21 3v6h-6"></path>
+                    </svg>
+                </button>
+            </div>
+
+            {move || lists_open.get().then(|| view! {
+            <section class="card sheet" id="lists-sheet">
+                <div class="sheet-head">
+                    <h2 class="sheet-title">"Listes thématiques"</h2>
+                    <button class="overlay-close" on:click=move |_| set_lists_open.set(false)>"Fermer"</button>
+                </div>
+                <p class="hint">
+                    "Regroupe des comptes par thème et affiche leur fil dédié sans mélanger le reste."
+                </p>
+                <form class="list-create-form" on:submit=move |ev| {
+                    ev.prevent_default();
+                    create_list_cb.run(());
+                }>
+                    <label>"Nouvelle liste"
+                        <input
+                            placeholder="Vélos, Québec, Art…"
+                            prop:value=move || new_list_name.get()
+                            on:input=move |ev| set_new_list_name.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <button type="submit">"Créer"</button>
+                </form>
+                <p class="status">{move || lists_status.get()}</p>
+                <div class="lists-list">
+                    {move || {
+                        let all_lists = lists.get();
+                        all_lists.into_iter().map(|list| {
+                            let id = list["id"].as_i64().unwrap_or(0);
+                            let name = list["name"].as_str().unwrap_or("").to_string();
+                            let count = list["count"].as_u64().unwrap_or(0);
+                            let accounts = list["accounts"].as_array().cloned().unwrap_or_default();
+                            let name_rename = name.clone();
+                            let name_delete = name.clone();
+                            let is_managed_btn = move || manage_list_id.get() == Some(id);
+                            let is_managed_panel = move || manage_list_id.get() == Some(id);
+                            view! {
+                                <div class="list-row" class:active=move || selected_list.get() == Some(id)>
+                                    <div class="list-row-head">
+                                        <div class="list-row-title">
+                                            <strong>{name}</strong>
+                                            <span class="muted">
+                                                {format!("{count} compte{}", if count > 1 { "s" } else { "" })}
+                                            </span>
+                                        </div>
+                                        <div class="list-row-actions">
+                                            <button
+                                                class="primary"
+                                                on:click=move |_| select_list_cb.run(Some(id))
+                                            >
+                                                {move || if selected_list.get() == Some(id) { "Affiché" } else { "Afficher" }}
+                                            </button>
+                                            <button
+                                                on:click=move |_| {
+                                                    if manage_list_id.get_untracked() == Some(id) {
+                                                        set_manage_list_id.set(None);
+                                                    } else {
+                                                        set_manage_list_id.set(Some(id));
+                                                        set_list_add_query.set(String::new());
+                                                        set_list_add_results.set(Vec::new());
+                                                        set_list_add_status.set(String::new());
+                                                    }
+                                                }
+                                            >
+                                                {move || if is_managed_btn() { "Fermer" } else { "Gérer" }}
+                                            </button>
+                                        </div>
+                                    </div>
+                                    {move || is_managed_panel().then(|| view! {
+                                        <div class="list-manage">
+                                            <div class="list-manage-actions">
+                                                <button on:click={
+                                                    let current = name_rename.clone();
+                                                    move |_| {
+                                                        if let Some(window) = web_sys::window() {
+                                                            if let Ok(Some(value)) = window.prompt_with_message_and_default("Renommer la liste", &current) {
+                                                                let value = value.trim().to_string();
+                                                                if !value.is_empty() && value != current {
+                                                                    rename_list_cb.run((id, value));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }>"Renommer"</button>
+                                                <button on:click={
+                                                    let current = name_delete.clone();
+                                                    move |_| {
+                                                        if let Some(window) = web_sys::window() {
+                                                            if window
+                                                                .confirm_with_message(&format!("Supprimer la liste « {current} » ?"))
+                                                                .unwrap_or(false)
+                                                            {
+                                                                delete_list_cb.run(id);
+                                                            }
+                                                        }
+                                                    }
+                                                }>"Supprimer"</button>
+                                            </div>
+                                            <div class="list-accounts">
+                                                {if accounts.is_empty() {
+                                                    view! { <p class="hint">"Aucun compte dans cette liste."</p> }.into_any()
+                                                } else {
+                                                    accounts.clone().into_iter().map(|account| {
+                                                        let actor = account["actor"].as_str().unwrap_or("").to_string();
+                                                        let handle = account["handle"].as_str().unwrap_or("").to_string();
+                                                        let label = account["name"]
+                                                            .as_str()
+                                                            .filter(|name| !name.trim().is_empty())
+                                                            .map(str::to_string)
+                                                            .unwrap_or_else(|| handle.clone());
+                                                        let icon = account["icon"].as_str().map(str::to_string);
+                                                        let initial = handle
+                                                            .trim_start_matches('@')
+                                                            .chars()
+                                                            .next()
+                                                            .unwrap_or('?')
+                                                            .to_uppercase()
+                                                            .to_string();
+                                                        let avatar = match icon {
+                                                            Some(src) => view! {
+                                                                <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                                            }
+                                                            .into_any(),
+                                                            None => view! {
+                                                                <span class="avatar avatar-fallback small">{initial}</span>
+                                                            }
+                                                            .into_any(),
+                                                        };
+                                                        let actor_remove = actor.clone();
+                                                        view! {
+                                                            <div class="list-account">
+                                                                {avatar}
+                                                                <div class="who">
+                                                                    <span class="name">{label}</span>
+                                                                    <span class="handle">{handle}</span>
+                                                                </div>
+                                                                <button on:click=move |_| set_list_member_cb.run((id, actor_remove.clone(), false))>
+                                                                    "Retirer"
+                                                                </button>
+                                                            </div>
+                                                        }
+                                                    }).collect_view().into_any()
+                                                }}
+                                            </div>
+                                            <form class="list-add-form" on:submit=move |ev| {
+                                                ev.prevent_default();
+                                                search_list_accounts_cb.run((id, list_add_query.get_untracked()));
+                                            }>
+                                                <input
+                                                    placeholder="@compte@domaine ou URL de profil"
+                                                    prop:value=move || list_add_query.get()
+                                                    on:input=move |ev| {
+                                                        let value = event_target_value(&ev);
+                                                        set_list_add_query.set(value.clone());
+                                                        search_list_accounts_cb.run((id, value));
+                                                    }
+                                                />
+                                                <button type="submit">"Chercher"</button>
+                                            </form>
+                                            <p class="status">{move || list_add_status.get()}</p>
+                                            <div class="list-add-results">
+                                                {move || {
+                                                    let list_id = id;
+                                                    let current_lists = lists.get();
+                                                    let members: HashSet<String> = current_lists
+                                                        .iter()
+                                                        .find(|item| item["id"].as_i64() == Some(list_id))
+                                                        .and_then(|item| item["accounts"].as_array())
+                                                        .map(|accounts| {
+                                                            accounts
+                                                                .iter()
+                                                                .filter_map(|account| account["actor"].as_str().map(str::to_string))
+                                                                .collect()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    list_add_results.get().into_iter().map(|account| {
+                                                        let actor = account["actor"].as_str().unwrap_or("").to_string();
+                                                        let handle = account["handle"].as_str().unwrap_or("").to_string();
+                                                        let label = account["name"]
+                                                            .as_str()
+                                                            .filter(|name| !name.trim().is_empty())
+                                                            .map(str::to_string)
+                                                            .unwrap_or_else(|| handle.clone());
+                                                        let icon = account["icon"].as_str().map(str::to_string);
+                                                        let initial = handle
+                                                            .trim_start_matches('@')
+                                                            .chars()
+                                                            .next()
+                                                            .unwrap_or('?')
+                                                            .to_uppercase()
+                                                            .to_string();
+                                                        let avatar = match icon {
+                                                            Some(src) => view! {
+                                                                <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                                            }
+                                                            .into_any(),
+                                                            None => view! {
+                                                                <span class="avatar avatar-fallback small">{initial}</span>
+                                                            }
+                                                            .into_any(),
+                                                        };
+                                                        let already = members.contains(&actor);
+                                                        let actor_add = actor.clone();
+                                                        view! {
+                                                            <div class="list-account">
+                                                                {avatar}
+                                                                <div class="who">
+                                                                    <span class="name">{label}</span>
+                                                                    <span class="handle">{handle}</span>
+                                                                </div>
+                                                                <button
+                                                                    disabled=already
+                                                                    on:click=move |_| set_list_member_cb.run((list_id, actor_add.clone(), true))
+                                                                >
+                                                                    {if already { "Ajouté" } else { "Ajouter" }}
+                                                                </button>
+                                                            </div>
+                                                        }
+                                                    }).collect_view()
+                                                }}
+                                            </div>
+                                        </div>
+                                    })}
+                                </div>
+                            }
+                        }).collect_view()
+                    }}
+                </div>
+            </section>
+            })}
+
             <section class="timeline" id="timeline">
                 {move || {
                     items.get().into_iter().filter_map(|item| {
@@ -6498,8 +7110,6 @@ fn App() -> impl IntoView {
                                         >
                                             {author_view}
                                         </a>
-                                    </div>
-                                    <div class="post-meta">
                                         {reply_to.clone().map(|_| view! {
                                             <span class="thread-badge" title="Dans une discussion">
                                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -6509,6 +7119,8 @@ fn App() -> impl IntoView {
                                                 "fil"
                                             </span>
                                         })}
+                                    </div>
+                                    <div class="post-meta">
                                         <RelativeTime iso=published.to_string() />
                                     </div>
                                 </header>
@@ -6708,6 +7320,8 @@ fn App() -> impl IntoView {
                                     let actor_for_pending_btn = actor.clone();
                                     let actor_for_pending_label = actor.clone();
                                     let follow_actor = actor.clone();
+                                    let list_picker_actor = actor.clone();
+                                    let profile_actor_for_shares = actor.clone();
                                     let initially_following = profile["following"].as_bool().unwrap_or(false);
                                     let is_following = move || {
                                         follow_states
@@ -6799,7 +7413,7 @@ fn App() -> impl IntoView {
                                                                         let result = async {
                                                                             let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
                                                                             client.unboost(&announce_id, &target, &author).await?;
-                                                                            client.timeline().await
+                                                                            client.timeline_for_list(current_timeline_list()).await
                                                                         }.await;
                                                                         match result {
                                                                             Ok(items) => {
@@ -7096,6 +7710,60 @@ fn App() -> impl IntoView {
                                             }}
                                             <p class="status">{move || view_status.get()}</p>
                                         </div>
+                                        <section class="list-picker" aria-label="Ajouter à une liste">
+                                            <div class="list-picker-title">"Ajouter à une liste"</div>
+                                            {move || {
+                                                let actor_id = list_picker_actor.clone();
+                                                let lists_now = lists.get();
+                                                if lists_now.is_empty() {
+                                                    return view! {
+                                                        <div class="list-picker-empty">
+                                                            <p class="hint">"Aucune liste pour le moment."</p>
+                                                            <button on:click=move |_| {
+                                                                set_lists_open.set(true);
+                                                                set_manage_list_id.set(None);
+                                                                load_lists(
+                                                                    session.get_untracked(),
+                                                                    set_lists,
+                                                                    set_lists_status,
+                                                                    selected_list,
+                                                                );
+                                                            }>"Créer une liste"</button>
+                                                        </div>
+                                                    }
+                                                    .into_any();
+                                                }
+                                                view! {
+                                                    <div class="list-picker-list">
+                                                        {lists_now.into_iter().map(|list| {
+                                                            let list_id = list["id"].as_i64().unwrap_or(0);
+                                                            let name = list["name"].as_str().unwrap_or("").to_string();
+                                                            let member = list["accounts"]
+                                                                .as_array()
+                                                                .map(|accounts| {
+                                                                    accounts.iter().any(|account| {
+                                                                        account["actor"].as_str() == Some(actor_id.as_str())
+                                                                    })
+                                                                })
+                                                                .unwrap_or(false);
+                                                            let actor_click = actor_id.clone();
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class:selected=member
+                                                                    aria-pressed=member.to_string()
+                                                                    title=if member { "Retirer de cette liste" } else { "Ajouter à cette liste" }
+                                                                    on:click=move |_| set_list_member_cb.run((list_id, actor_click.clone(), !member))
+                                                                >
+                                                                    {if member { "✓ " } else { "+ " }}{name}
+                                                                </button>
+                                                            }
+                                                        }).collect_view()}
+                                                    </div>
+                                                }
+                                                .into_any()
+                                            }}
+                                        </section>
                                         {is_own.then(|| view! {
                                             <details class="pair-box profile-account" open=true>
                                                 <summary>"Adresses liées"</summary>
@@ -7165,18 +7833,22 @@ fn App() -> impl IntoView {
                                             </button>
                                             <button
                                                 class:active=move || view_tab.get() == "shares"
-                                                on:click=move |_| {
-                                                    set_view_tab.set("shares".to_string());
-                                                    if let Some(stored) = session.get() {
-                                                        spawn_local(async move {
-                                                            let result = async {
-                                                                let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
-                                                                client.profile_posts(&stored.actor).await
-                                                            }.await;
-                                                            if let Ok(items) = result {
-                                                                set_view_posts.set(items);
-                                                            }
-                                                        });
+                                                on:click={
+                                                    let viewed_actor = profile_actor_for_shares.clone();
+                                                    move |_| {
+                                                        set_view_tab.set("shares".to_string());
+                                                        if let Some(stored) = session.get() {
+                                                            let viewed_actor = viewed_actor.clone();
+                                                            spawn_local(async move {
+                                                                let result = async {
+                                                                    let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                                                                    client.profile_posts(&viewed_actor).await
+                                                                }.await;
+                                                                if let Ok(items) = result {
+                                                                    set_view_posts.set(items);
+                                                                }
+                                                            });
+                                                        }
                                                     }
                                                 }
                                             >
@@ -7495,6 +8167,7 @@ fn App() -> impl IntoView {
                         }
                         set_search_open.set(false);
                         set_notifications_open.set(false);
+                        set_lists_open.set(false);
                     }
                 >
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -7515,6 +8188,7 @@ fn App() -> impl IntoView {
                     set_composer_open.set(false);
                     set_search_open.set(false);
                     set_notifications_open.set(false);
+                    set_lists_open.set(false);
                     replace_app_url();
                     scroll_to_top();
                 }>
@@ -7544,6 +8218,7 @@ fn App() -> impl IntoView {
                         set_composer_open.set(false);
                         set_search_open.set(false);
                         set_notifications_open.set(false);
+                        set_lists_open.set(false);
                     }
                 >
                     {move || {
@@ -7585,6 +8260,7 @@ fn App() -> impl IntoView {
                         set_notifications_open.update(|open| *open = !*open);
                         set_composer_open.set(false);
                         set_search_open.set(false);
+                        set_lists_open.set(false);
                         if notifications_open.get() {
                             load_notifications(
                                 session.get(),
@@ -7617,6 +8293,7 @@ fn App() -> impl IntoView {
                         set_search_open.update(|open| *open = !*open);
                         set_composer_open.set(false);
                         set_notifications_open.set(false);
+                        set_lists_open.set(false);
                     }
                 >
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -7625,6 +8302,34 @@ fn App() -> impl IntoView {
                         <path d="m20 20-3.5-3.5"></path>
                     </svg>
                     "Chercher"
+                </button>
+                <button
+                    class:active=move || lists_open.get()
+                    on:click=move |_| {
+                        set_lists_open.update(|open| *open = !*open);
+                        set_composer_open.set(false);
+                        set_notifications_open.set(false);
+                        set_search_open.set(false);
+                        if lists_open.get() {
+                            load_lists(
+                                session.get(),
+                                set_lists,
+                                set_lists_status,
+                                selected_list,
+                            );
+                        }
+                    }
+                >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M8 6h13"></path>
+                        <path d="M8 12h13"></path>
+                        <path d="M8 18h13"></path>
+                        <path d="M3 6h.01"></path>
+                        <path d="M3 12h.01"></path>
+                        <path d="M3 18h.01"></path>
+                    </svg>
+                    "Listes"
                 </button>
             </nav>
 
@@ -8213,8 +8918,9 @@ summary { cursor: pointer; }
 .account-row { cursor: pointer; }
 .account-list { max-height: 24rem; overflow: auto; }
 .profile-actions { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; padding: .2rem 1.1rem .7rem; }
-.profile-tabs { display: flex; gap: .3rem; padding: 0 1.1rem; border-bottom: 1px solid #e4dbcf; }
-.profile-tabs button { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: .55rem .7rem; color: #7a6a58; }
+.profile-tabs { display: flex; gap: .1rem; padding: 0 .6rem; border-bottom: 1px solid #e4dbcf; overflow-x: auto; scrollbar-width: none; }
+.profile-tabs::-webkit-scrollbar { display: none; }
+.profile-tabs button { flex: 1 1 auto; min-width: 0; border: 0; border-bottom: 2px solid transparent; background: transparent; padding: .5rem .16rem; color: #7a6a58; font-size: .76rem; line-height: 1.2; text-align: center; white-space: nowrap; }
 .profile-tabs button.active { color: #8a4b1f; border-bottom-color: #8a4b1f; }
 .profile-account { margin: .2rem 1.1rem 1rem; }
 .profile-accounts { margin: .2rem 1.1rem .6rem; }
@@ -8297,6 +9003,42 @@ summary { cursor: pointer; }
 .media-grid img { display: block; width: auto; max-width: 100%; max-height: 22rem; height: auto; object-fit: contain; border-radius: 10px; border: 1px solid #e4dbcf; background: #f0ebe4; }
 .post time { color: #8b7b69; font-size: .78rem; white-space: nowrap; }
 
+.timeline-picker { display: flex; align-items: center; gap: .4rem; overflow-x: auto; padding: .1rem 0 .6rem; margin-bottom: .1rem; scrollbar-width: none; }
+.timeline-picker::-webkit-scrollbar { display: none; }
+.timeline-picker button { flex: none; border: 1px solid #e1d6c7; background: #fbf8f3; color: #5d4e3e; border-radius: 999px; padding: .32rem .75rem; font-size: .82rem; white-space: nowrap; }
+.timeline-picker button.active { background: #8a4b1f; border-color: #8a4b1f; color: #fff; }
+.timeline-picker .timeline-refresh { margin-left: auto; position: sticky; right: 0; width: 2.1rem; height: 2.1rem; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: #f6f3ee; }
+.timeline-refresh svg { width: 1rem; height: 1rem; }
+.list-create-form { display: flex; gap: .5rem; align-items: flex-end; margin: .4rem 0; }
+.list-create-form label { flex: 1; margin: 0; }
+.lists-list { display: flex; flex-direction: column; gap: .55rem; margin-top: .5rem; }
+.list-row { border: 1px solid #e4dbcf; border-radius: 12px; padding: .6rem .7rem; background: #fbf8f3; }
+.list-row.active { border-color: #c58a5a; background: #faf1e6; }
+.list-row-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+.list-row-title { display: flex; align-items: baseline; gap: .4rem; min-width: 0; }
+.list-row-title .muted { margin-left: 0; font-size: .78rem; }
+.list-row-actions, .list-manage-actions { display: flex; gap: .35rem; flex-wrap: wrap; }
+.list-row-actions button, .list-manage-actions button { padding: .28rem .6rem; font-size: .78rem; border-radius: 999px; }
+.list-manage { margin-top: .6rem; border-top: 1px solid #e4dbcf; padding-top: .55rem; display: flex; flex-direction: column; gap: .5rem; }
+.list-accounts, .list-add-results { display: flex; flex-direction: column; gap: .3rem; }
+.list-account { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.list-account .who { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+.list-account .name { font-size: .86rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-account .handle { font-size: .76rem; color: #7a6a58; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-account button { padding: .22rem .55rem; font-size: .76rem; border-radius: 999px; flex: none; }
+.list-account button:disabled { opacity: .6; }
+.list-add-form { display: flex; gap: .4rem; margin: 0; }
+.list-add-form input { flex: 1; min-width: 0; margin: 0; }
+.list-add-form button { flex: none; padding: .35rem .7rem; }
+.list-picker { margin: .55rem 0 .2rem; border: 1px solid #e4dbcf; border-radius: 10px; padding: .55rem .65rem; background: #fbf8f3; }
+.list-picker-title { font-size: .86rem; font-weight: 600; color: #5d4e3e; }
+.list-picker-empty { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+.list-picker-empty .hint { margin: .45rem 0 .1rem; }
+.list-picker-empty button { padding: .28rem .6rem; font-size: .78rem; border-radius: 999px; }
+.list-picker-list { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .5rem; }
+.list-picker-list button { padding: .28rem .6rem; font-size: .78rem; border-radius: 999px; }
+.list-picker-list button.selected { background: #f3e7da; border-color: #c58a5a; color: #8a4b1f; }
+
 @media (prefers-color-scheme: dark) {
   :root { --thread-line: #7a5f47; }
   body { background: #12100e; color: #f0e9df; }
@@ -8362,6 +9104,14 @@ summary { cursor: pointer; }
   .thread-collapse { background: #1c1916; color: #e2a36e; }
   .search-result button, .profile-actions button, .settings button { color: #f0e9df; }
   .search-result button:disabled, .profile-actions button:disabled { opacity: .5; }
+  .timeline-picker button, .list-row, .list-picker { background: #1c1916; border-color: #3a332c; color: #e8ddd0; }
+  .timeline-picker button.active { background: #a8582a; border-color: #a8582a; color: #fff; }
+  .timeline-picker .timeline-refresh { background: #12100e; }
+  .list-row.active { background: #2a221b; border-color: #a8582a; }
+  .list-manage { border-color: #3a332c; }
+  .list-account .handle { color: #c9b8a4; }
+  .list-picker-title { color: #e8ddd0; }
+  .list-picker-list button.selected { background: #332820; border-color: #e2a36e; color: #e2a36e; }
 }
 "#;
 

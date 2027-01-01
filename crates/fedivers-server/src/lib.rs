@@ -23,7 +23,8 @@ pub async fn serve() -> Result<()> {
         let state = state.clone();
         tokio::spawn(async move {
             routes::retry_pending_quote_requests(state.clone()).await;
-            routes::repair_quote_mentions(state).await;
+            routes::repair_quote_mentions(state.clone()).await;
+            routes::backfill_following(state).await;
         });
     }
 

@@ -48,7 +48,7 @@ Déploiement de production : <https://fedivers.veloinfo.quebec/>.
 
 PWA : <https://fedivers.veloinfo.quebec/> — création de compte côté
 serveur, connexion par lien **DeltaChat/courriel**, publication en
-**Markdown**, abonnements par recherche, timeline d'accueil, **fils de
+**Markdown**, abonnements par recherche, timeline d'accueil, **listes thématiques**, **fils de
 discussion**, images/avatars et **profil** (nom, description, avatar, image de
 fond), synchronisé entre appareils via le serveur.
 Build : `./scripts/build-web.sh`.

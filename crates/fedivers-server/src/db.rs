@@ -128,7 +128,31 @@ CREATE TABLE IF NOT EXISTS timeline_cache (
     object_id TEXT NOT NULL,
     published TEXT NOT NULL,
     json      TEXT NOT NULL,
+    actor_id  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (local_id, object_id)
+);
+
+CREATE TABLE IF NOT EXISTS lists (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    local_id   TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (local_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS list_accounts (
+    list_id  INTEGER NOT NULL,
+    actor_id TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (list_id, actor_id)
+);
+CREATE INDEX IF NOT EXISTS list_accounts_actor ON list_accounts (actor_id);
+
+CREATE TABLE IF NOT EXISTS timeline_backfill (
+    local_id   TEXT NOT NULL,
+    actor_id   TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (local_id, actor_id)
 );
 
 CREATE TABLE IF NOT EXISTS actor_meta (
@@ -504,6 +528,49 @@ fn index_message_conn(
     Ok(())
 }
 
+fn timeline_item_actor(item: &Value) -> String {
+    item.get("actor")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            item.get("object")
+                .and_then(|object| object.get("attributedTo"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+fn backfill_timeline_actor_ids(conn: &Connection) -> Result<()> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("SELECT rowid, json FROM timeline_cache WHERE actor_id = ''")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut rows = Vec::new();
+        for row in mapped {
+            rows.push(row?);
+        }
+        rows
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (rowid, json) in rows {
+        let actor = serde_json::from_str::<Value>(&json)
+            .map(|item| timeline_item_actor(&item))
+            .unwrap_or_default();
+        if !actor.is_empty() {
+            tx.execute(
+                "UPDATE timeline_cache SET actor_id = ?1 WHERE rowid = ?2",
+                params![actor, rowid],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn backfill_message_index(conn: &Connection) -> Result<()> {
     let mut documents: HashMap<String, (Value, Option<String>, Option<String>)> = HashMap::new();
     let mut push_document = |note: &Value, meta: Option<(Option<String>, Option<String>)>| {
@@ -620,6 +687,19 @@ impl Db {
             "TEXT NOT NULL DEFAULT ''",
         )?;
         ensure_column(&conn, "follower_profiles", "last_activity_at", "TEXT")?;
+        ensure_column(
+            &conn,
+            "timeline_cache",
+            "actor_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS timeline_cache_local_actor_published
+                ON timeline_cache (local_id, actor_id, published DESC);",
+        )?;
+        if let Err(error) = backfill_timeline_actor_ids(&conn) {
+            tracing::warn!(%error, "migration des auteurs du cache de timeline impossible");
+        }
         let _ = conn.execute(
             "INSERT OR IGNORE INTO email_accounts (email, actor_id, verified_at)
              SELECT email, actor_id, verified_at FROM actor_emails",
@@ -1874,10 +1954,17 @@ impl Db {
         if already_cached {
             return Ok(());
         }
+        let actor_id = timeline_item_actor(item);
         conn.execute(
-            "INSERT OR REPLACE INTO timeline_cache (local_id, object_id, published, json)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![local_id, object_id, published, serde_json::to_string(item)?],
+            "INSERT OR REPLACE INTO timeline_cache (local_id, object_id, published, json, actor_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                local_id,
+                object_id,
+                published,
+                serde_json::to_string(item)?,
+                actor_id
+            ],
         )?;
         let note = if item["type"].as_str() == Some("Create") {
             item.get("object").filter(|value| value.is_object())
@@ -1922,6 +2009,267 @@ impl Db {
             }
         }
         Ok(items)
+    }
+
+    pub fn load_timeline_items_for_accounts(
+        &self,
+        local_id: &str,
+        accounts: &[String],
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let placeholders = std::iter::repeat("?")
+            .take(accounts.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT json FROM timeline_cache
+             WHERE local_id = ?1 AND actor_id IN ({placeholders})
+             ORDER BY published DESC LIMIT ?{}",
+            accounts.len() + 2
+        );
+        let mut values: Vec<String> = Vec::new();
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        let limit_i64 = limit as i64;
+        values.push(local_id.to_string());
+        values.extend(accounts.iter().cloned());
+        for value in &values {
+            params_vec.push(value);
+        }
+        params_vec.push(&limit_i64);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_vec.as_slice(), |row| row.get::<_, String>(0))?;
+        let mut items = Vec::new();
+        for row in rows {
+            let json = row?;
+            if let Ok(value) = serde_json::from_str(&json) {
+                items.push(value);
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn timeline_has_actor(&self, local_id: &str, actor_id: &str) -> Result<bool> {
+        let conn = self.conn()?;
+        let found: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline_cache WHERE local_id = ?1 AND actor_id = ?2)",
+            params![local_id, actor_id],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
+    pub fn record_timeline_backfill(&self, local_id: &str, actor_id: &str) -> Result<()> {
+        let fetched_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        self.conn()?.execute(
+            "INSERT INTO timeline_backfill (local_id, actor_id, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(local_id, actor_id) DO UPDATE SET fetched_at = excluded.fetched_at",
+            params![local_id, actor_id, fetched_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn timeline_backfill_recent(
+        &self,
+        local_id: &str,
+        actor_id: &str,
+        max_age_secs: i64,
+    ) -> Result<bool> {
+        let conn = self.conn()?;
+        let fetched_at: Option<String> = conn
+            .query_row(
+                "SELECT fetched_at FROM timeline_backfill WHERE local_id = ?1 AND actor_id = ?2",
+                params![local_id, actor_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(fetched_at) = fetched_at else {
+            return Ok(false);
+        };
+        let Ok(fetched) = DateTime::parse_from_rfc3339(&fetched_at) else {
+            return Ok(false);
+        };
+        Ok(Utc::now() - fetched.with_timezone(&Utc)
+            <= chrono::Duration::seconds(max_age_secs))
+    }
+
+    pub fn delete_timeline_object(&self, object_id: &str) -> Result<usize> {
+        let removed = self.conn()?.execute(
+            "DELETE FROM timeline_cache WHERE object_id = ?1 OR instr(json, ?1) > 0",
+            params![object_id],
+        )?;
+        Ok(removed)
+    }
+
+    pub fn update_timeline_object(&self, object: &Value) -> Result<usize> {
+        let Some(object_id) = object.get("id").and_then(Value::as_str) else {
+            return Ok(0);
+        };
+        let conn = self.conn()?;
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT local_id, object_id, json FROM timeline_cache
+                 WHERE object_id = ?1 OR instr(json, ?1) > 0",
+            )?;
+            let mapped = stmt.query_map(params![object_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+        let mut updated = 0usize;
+        for (local_id, cached_id, json) in rows {
+            let Ok(mut item) = serde_json::from_str::<Value>(&json) else {
+                continue;
+            };
+            let matches = item.get("object").map(|value| {
+                value.get("id").and_then(Value::as_str) == Some(object_id)
+            }).unwrap_or(false);
+            if !matches {
+                continue;
+            }
+            item["object"] = object.clone();
+            conn.execute(
+                "UPDATE timeline_cache SET json = ?1 WHERE local_id = ?2 AND object_id = ?3",
+                params![serde_json::to_string(&item)?, local_id, cached_id],
+            )?;
+            updated += 1;
+        }
+        Ok(updated)
+    }
+
+    pub fn create_list(&self, local_id: &str, name: &str) -> Result<i64> {
+        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO lists (local_id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![local_id, name, created_at],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn rename_list(&self, local_id: &str, id: i64, name: &str) -> Result<bool> {
+        let updated = self.conn()?.execute(
+            "UPDATE lists SET name = ?1 WHERE id = ?2 AND local_id = ?3",
+            params![name, id, local_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn delete_list(&self, local_id: &str, id: i64) -> Result<bool> {
+        let conn = self.conn()?;
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lists WHERE id = ?1 AND local_id = ?2)",
+            params![id, local_id],
+            |row| row.get(0),
+        )?;
+        if !owned {
+            return Ok(false);
+        }
+        conn.execute("DELETE FROM list_accounts WHERE list_id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM lists WHERE id = ?1 AND local_id = ?2",
+            params![id, local_id],
+        )?;
+        Ok(true)
+    }
+
+    pub fn load_lists(&self, local_id: &str) -> Result<Vec<(i64, String, String)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, created_at FROM lists WHERE local_id = ?1 ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map(params![local_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut lists = Vec::new();
+        for row in rows {
+            lists.push(row?);
+        }
+        Ok(lists)
+    }
+
+    pub fn list_owned_by(&self, local_id: &str, id: i64) -> Result<bool> {
+        let conn = self.conn()?;
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lists WHERE id = ?1 AND local_id = ?2)",
+            params![id, local_id],
+            |row| row.get(0),
+        )?;
+        Ok(owned)
+    }
+
+    pub fn list_name_exists(&self, local_id: &str, name: &str, except_id: Option<i64>) -> Result<bool> {
+        let conn = self.conn()?;
+        let exists: bool = match except_id {
+            Some(id) => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lists WHERE local_id = ?1 AND name = ?2 AND id != ?3)",
+                params![local_id, name, id],
+                |row| row.get(0),
+            )?,
+            None => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lists WHERE local_id = ?1 AND name = ?2)",
+                params![local_id, name],
+                |row| row.get(0),
+            )?,
+        };
+        Ok(exists)
+    }
+
+    pub fn list_accounts(&self, local_id: &str, list_id: i64) -> Result<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT list_accounts.actor_id
+             FROM list_accounts
+             JOIN lists ON lists.id = list_accounts.list_id
+             WHERE lists.local_id = ?1 AND lists.id = ?2
+             ORDER BY list_accounts.added_at, list_accounts.actor_id",
+        )?;
+        let rows = stmt.query_map(params![local_id, list_id], |row| row.get::<_, String>(0))?;
+        let mut accounts = Vec::new();
+        for row in rows {
+            accounts.push(row?);
+        }
+        Ok(accounts)
+    }
+
+    pub fn add_list_account(&self, local_id: &str, list_id: i64, actor_id: &str) -> Result<bool> {
+        if !self.list_owned_by(local_id, list_id)? {
+            return Ok(false);
+        }
+        let added_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let inserted = self.conn()?.execute(
+            "INSERT OR IGNORE INTO list_accounts (list_id, actor_id, added_at)
+             VALUES (?1, ?2, ?3)",
+            params![list_id, actor_id, added_at],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn remove_list_account(&self, local_id: &str, list_id: i64, actor_id: &str) -> Result<bool> {
+        if !self.list_owned_by(local_id, list_id)? {
+            return Ok(false);
+        }
+        let removed = self.conn()?.execute(
+            "DELETE FROM list_accounts WHERE list_id = ?1 AND actor_id = ?2",
+            params![list_id, actor_id],
+        )?;
+        Ok(removed > 0)
     }
 
     pub fn delete_activity(&self, id: &str) -> Result<()> {

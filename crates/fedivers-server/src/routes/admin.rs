@@ -426,6 +426,18 @@ pub(crate) async fn api_create(
                 if let Err(error) = state.db.upsert_following(&actor.id, object) {
                     tracing::warn!(error = %error, "persistance du following impossible");
                 }
+                let backfill_state = state.clone();
+                let local_for_backfill = actor.id.clone();
+                let target_for_backfill = object.to_string();
+                tokio::spawn(async move {
+                    backfill_outbox_for(
+                        &backfill_state,
+                        &local_for_backfill,
+                        &target_for_backfill,
+                        false,
+                    )
+                    .await;
+                });
             }
         }
         if target == "Undo" {

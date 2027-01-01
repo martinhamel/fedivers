@@ -791,97 +791,197 @@ pub(crate) async fn enrich_object_with_totals(
     enrich_preview(state, object).await;
 }
 
-pub(crate) async fn refresh_timeline(state: Arc<AppState>, local_id: String, remote_targets: Vec<String>) {
-    if !remote_targets.is_empty() {
-        // On récupère un lot tournant de 80 outbox à chaque rafraîchissement
-        // et on accumule les publications en cache SQLite : avec ~380 comptes
-        // suivis, chaque compte est ainsi revu en environ une minute sans
-        // rafale CPU trop importante.
-        let offset = {
-            let mut offsets = state.timeline_offsets.write().await;
-            let entry = offsets.entry(local_id.clone()).or_insert(0);
-            let start = *entry % remote_targets.len();
-            *entry = (start + 80) % remote_targets.len();
-            start
-        };
-        let targets: Vec<String> = remote_targets
-            .iter()
-            .cycle()
-            .skip(offset)
-            .take(80)
-            .cloned()
-            .collect();
+#[derive(Deserialize)]
+pub(crate) struct TimelineQuery {
+    #[serde(default)]
+    pub(crate) list: Option<i64>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) ts: Option<String>,
+}
 
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
-        let mut tasks = tokio::task::JoinSet::new();
-        for target in targets {
-            let state = state.clone();
-            let semaphore = semaphore.clone();
-            tasks.spawn(async move {
-                let _permit = semaphore.acquire_owned().await;
-                let result = async {
-                    let remote = federation::resolve_actor(&state, &target).await?;
-                    federation::fetch_outbox(&state, &remote.id).await
-                }
-                .await;
-                (target, result)
-            });
-        }
+#[derive(Deserialize, Default)]
+pub(crate) struct TimelineRefreshRequest {
+    #[serde(default)]
+    pub(crate) list_id: Option<i64>,
+}
 
-        let mut fetched = Vec::new();
-        let collected = tokio::time::timeout(Duration::from_secs(30), async {
-            while let Some(result) = tasks.join_next().await {
-                match result {
-                    Ok((_target, Ok(mut items))) => fetched.append(&mut items),
-                    Ok((target, Err(error))) => {
-                        tracing::debug!(%target, %error, "timeline : outbox distante illisible");
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, "timeline : tâche de récupération interrompue");
-                    }
-                }
-            }
-        })
-        .await;
-        if collected.is_err() {
-            tasks.abort_all();
-            tracing::debug!("timeline : délai de récupération dépassé");
-        }
-        let mut known = state
+pub(crate) fn activity_timeline_object_id(activity: &Value) -> Option<String> {
+    activity
+        .get("object")
+        .and_then(|object| object.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| activity.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// Récupère une seule fois l'outbox d'un compte pour amorcer son historique
+/// dans le cache de timeline. Le flux normal vient ensuite du push ActivityPub.
+pub(crate) async fn backfill_outbox_for(
+    state: &Arc<AppState>,
+    local_id: &str,
+    target_id: &str,
+    force: bool,
+) {
+    if !force {
+        if state
             .db
-            .timeline_object_ids(&local_id)
-            .unwrap_or_default();
-        for item in fetched {
-            let object = item.get("object");
-            let object_id = object
-                .and_then(|value| value["id"].as_str())
-                .or_else(|| item["id"].as_str());
-            let published = object
-                .and_then(|value| value["published"].as_str())
-                .or_else(|| item["published"].as_str())
-                .unwrap_or("");
-            if let Some(object_id) = object_id {
-                if !known.insert(object_id.to_string()) {
-                    continue;
-                }
-                if let Err(error) =
-                    state
-                        .db
-                        .insert_timeline_item(&local_id, object_id, published, &item)
-                {
-                    tracing::debug!(%error, "timeline : cache SQLite impossible");
-                }
-            }
+            .timeline_has_actor(local_id, target_id)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if state
+            .db
+            .timeline_backfill_recent(local_id, target_id, 24 * 3600)
+            .unwrap_or(false)
+        {
+            return;
         }
     }
-    state.timelines.write().await.insert(
-        local_id.clone(),
-        CachedTimeline {
-            at: Instant::now(),
-            items: Vec::new(),
-        },
-    );
-    state.timeline_refreshing.write().await.remove(&local_id);
+    if let Some(local) = state.actor_by_id(target_id).await {
+        let local = local.lock().await;
+        if let Err(error) = state.db.upsert_actor_meta(
+            target_id,
+            &json!({
+                "name": local.display_name.clone().unwrap_or_else(|| local.username.clone()),
+                "icon": local.avatar_url,
+            }),
+        ) {
+            tracing::debug!(actor = %target_id, %error, "méta locale non persistée");
+        }
+    } else if let Ok(remote) = federation::resolve_actor(state, target_id).await {
+        let _ = state.db.upsert_actor_meta(
+            &remote.id,
+            &json!({ "name": remote.name, "icon": remote.icon }),
+        );
+    }
+    let items = match federation::fetch_outbox(state, target_id).await {
+        Ok(items) => items,
+        Err(error) => {
+            tracing::debug!(%target_id, %error, "backfill : outbox distante illisible");
+            let _ = state.db.record_timeline_backfill(local_id, target_id);
+            return;
+        }
+    };
+    for item in items {
+        let Some(object_id) = activity_timeline_object_id(&item) else {
+            continue;
+        };
+        let published = published_key(&item);
+        if let Err(error) = state
+            .db
+            .insert_timeline_item(local_id, &object_id, published, &item)
+        {
+            tracing::debug!(%error, "backfill : cache SQLite impossible");
+        }
+    }
+    let _ = state.db.record_timeline_backfill(local_id, target_id);
+}
+
+/// Rattrapage initial au démarrage : seuls les comptes suivis qui n'ont encore
+/// aucun message en cache sont interrogés, une fois au maximum par jour.
+pub(crate) async fn backfill_following(state: Arc<AppState>) {
+    let mut pairs = Vec::new();
+    for actor_handle in state.all_actors().await {
+        let (local_id, following) = {
+            let actor = actor_handle.lock().await;
+            (
+                actor.id.clone(),
+                actor.following.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        for target in following {
+            if target == local_id {
+                continue;
+            }
+            if state
+                .db
+                .timeline_has_actor(&local_id, &target)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if state
+                .db
+                .timeline_backfill_recent(&local_id, &target, 24 * 3600)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            pairs.push((local_id.clone(), target));
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    tracing::info!(count = pairs.len(), "rattrapage initial des outbox");
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (local_id, target) in pairs {
+        let state = state.clone();
+        let semaphore = semaphore.clone();
+        tasks.spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            backfill_outbox_for(&state, &local_id, &target, false).await;
+        });
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+/// Rafraîchissement manuel : relit les outbox d'une liste ou de tous les
+/// comptes suivis, à la demande explicite de l'utilisateur.
+pub(crate) async fn api_timeline_refresh(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<TimelineRefreshRequest>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let handle = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let (local_id, following) = {
+        let actor = handle.lock().await;
+        (
+            actor.id.clone(),
+            actor.following.iter().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let targets: Vec<String> = if let Some(list_id) = request.list_id {
+        if !state.db.list_owned_by(&local_id, list_id)? {
+            return Err(AppError::not_found("liste"));
+        }
+        state.db.list_accounts(&local_id, list_id)?
+    } else {
+        following
+            .into_iter()
+            .filter(|target| target != &local_id)
+            .collect()
+    };
+    let queued = targets.len();
+    let state_bg = state.clone();
+    let local_bg = local_id.clone();
+    tokio::spawn(async move {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut tasks = tokio::task::JoinSet::new();
+        for target in targets {
+            let state = state_bg.clone();
+            let semaphore = semaphore.clone();
+            let local_id = local_bg.clone();
+            tasks.spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    return;
+                };
+                backfill_outbox_for(&state, &local_id, &target, true).await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        tracing::info!(actor = %local_bg, queued, "rafraîchissement manuel terminé");
+    });
+    Ok(Json(json!({ "queued": queued })))
 }
 
 /// Enrichit les éléments du fil en parallèle avec un budget de temps borné :
@@ -1171,6 +1271,7 @@ pub(crate) fn attach_thread_summaries(state: &AppState, items: &mut [Value]) {
 pub(crate) async fn api_timeline(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(query): Query<TimelineQuery>,
 ) -> ApiResult<Json<Value>> {
     let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
     let handle = state
@@ -1178,7 +1279,7 @@ pub(crate) async fn api_timeline(
         .await
         .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
 
-    let (local_id, following, mut items) = {
+    let (local_id, following, own_items) = {
         let actor = handle.lock().await;
         (
             actor.id.clone(),
@@ -1190,69 +1291,54 @@ pub(crate) async fn api_timeline(
                 .collect::<Vec<_>>(),
         )
     };
+    let list_accounts: Option<Vec<String>> = if let Some(list_id) = query.list {
+        if !state.db.list_owned_by(&local_id, list_id)? {
+            return Err(AppError::not_found("liste"));
+        }
+        Some(state.db.list_accounts(&local_id, list_id)?)
+    } else {
+        None
+    };
+    let list_set: Option<HashSet<String>> = list_accounts
+        .as_ref()
+        .map(|accounts| accounts.iter().cloned().collect());
+    let mut items = Vec::new();
+    if list_set
+        .as_ref()
+        .map_or(true, |accounts| accounts.contains(&local_id))
+    {
+        items.extend(own_items);
+    }
 
-    // Les comptes locaux suivis ne passent pas par le cache tournant des
-    // outbox distantes : leurs publications sont ajoutées directement au fil.
+    // Les comptes locaux suivis ne passent pas par le cache des outbox
+    // distantes : leurs publications sont ajoutées directement au fil.
     let mut local_following = HashSet::new();
     for target in &following {
         if let Some(actor_handle) = state.actor_by_id(target).await {
-            let actor = actor_handle.lock().await;
-            items.extend(actor.outbox.iter().map(|record| record.activity.clone()));
+            if list_set
+                .as_ref()
+                .map_or(true, |accounts| accounts.contains(target))
+            {
+                let actor = actor_handle.lock().await;
+                items.extend(actor.outbox.iter().map(|record| record.activity.clone()));
+            }
             local_following.insert(target.clone());
         }
     }
+    let _ = &local_following;
+    let _ = &following;
 
-    let recently_fetched = {
-        let timelines = state.timelines.read().await;
-        timelines
-            .get(&local_id)
-            .map(|cached| cached.at.elapsed() < Duration::from_secs(10))
-            .unwrap_or(false)
+    let cached_remote = if let Some(accounts) = &list_accounts {
+        state
+            .db
+            .load_timeline_items_for_accounts(&local_id, accounts, 150)
+            .unwrap_or_default()
+    } else {
+        state
+            .db
+            .load_timeline_items(&local_id, 150)
+            .unwrap_or_default()
     };
-    if !recently_fetched {
-        let remote_targets: Vec<String> = following
-            .iter()
-            .filter(|target| *target != &local_id && !local_following.contains(*target))
-            .cloned()
-            .collect();
-        if remote_targets.is_empty() {
-            state.timelines.write().await.insert(
-                local_id.clone(),
-                CachedTimeline {
-                    at: Instant::now(),
-                    items: Vec::new(),
-                },
-            );
-        } else {
-            let should_refresh = state
-                .timeline_refreshing
-                .write()
-                .await
-                .insert(local_id.clone());
-            if should_refresh {
-                let has_cache = !state
-                    .db
-                    .load_timeline_items(&local_id, 1)
-                    .unwrap_or_default()
-                    .is_empty();
-                if has_cache {
-                    // Le fil en cache est renvoyé immédiatement ; la mise à jour
-                    // distante s'effectue en arrière-plan.
-                    tokio::spawn(refresh_timeline(
-                        state.clone(),
-                        local_id.clone(),
-                        remote_targets,
-                    ));
-                } else {
-                    refresh_timeline(state.clone(), local_id.clone(), remote_targets).await;
-                }
-            }
-        }
-    }
-    let cached_remote = state
-        .db
-        .load_timeline_items(&local_id, 150)
-        .unwrap_or_default();
     items.extend(cached_remote);
 
     // Une activité peut apparaître dans l'outbox locale et chez un abonné.
@@ -1265,7 +1351,11 @@ pub(crate) async fn api_timeline(
     });
     items.sort_by(|left, right| published_key(right).cmp(published_key(left)));
     items.truncate(150);
-    let mut items = enrich_timeline_cached(&state, &local_id, items).await;
+    let view_key = match query.list {
+        Some(list_id) => format!("{local_id}#list{list_id}"),
+        None => local_id.clone(),
+    };
+    let mut items = enrich_timeline_cached(&state, &view_key, items).await;
     annotate_local_state(&state, &local_id, &mut items).await;
     attach_thread_summaries(&state, &mut items);
 
@@ -1274,7 +1364,7 @@ pub(crate) async fn api_timeline(
 
 async fn enrich_timeline_cached(
     state: &Arc<AppState>,
-    local_id: &str,
+    view_key: &str,
     items: Vec<Value>,
 ) -> Vec<Value> {
     let engagement = Arc::new(engagement_counts(state, &items).await);
@@ -1282,7 +1372,7 @@ async fn enrich_timeline_cached(
         .timeline_views
         .read()
         .await
-        .get(local_id)
+        .get(view_key)
         .cloned()
         .unwrap_or_default();
     let mut results: Vec<Option<Value>> = vec![None; items.len()];
@@ -1355,7 +1445,7 @@ async fn enrich_timeline_cached(
         .timeline_views
         .write()
         .await
-        .insert(local_id.to_string(), new_cache);
+        .insert(view_key.to_string(), new_cache);
     out
 }
 

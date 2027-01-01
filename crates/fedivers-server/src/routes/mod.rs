@@ -22,7 +22,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use crate::{
     federation, keys, proof,
     store::{
-        ActivityRecord, AppState, CachedPreview, CachedTimeline, Follower, Pairing, RemoteActor,
+        ActivityRecord, AppState, CachedPreview, Follower, Pairing, RemoteActor,
         Session,
     },
 };
@@ -52,6 +52,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/inbox", get(api_inbox))
         .route("/api/outbox", get(api_outbox).post(api_create))
         .route("/api/timeline", get(api_timeline))
+        .route("/api/timeline/refresh", post(api_timeline_refresh))
+        .route("/api/lists", get(api_lists).post(api_create_list))
+        .route("/api/lists/{id}/rename", post(api_rename_list))
+        .route("/api/lists/{id}/delete", post(api_delete_list))
+        .route("/api/lists/{id}/accounts/add", post(api_add_list_account))
+        .route("/api/lists/{id}/accounts/remove", post(api_remove_list_account))
         .route("/api/resolve", get(api_resolve))
         .route("/api/thread", get(api_thread))
         .route("/api/thread/progress", get(api_thread_progress))
@@ -338,5 +344,7 @@ mod pages;
 pub(crate) use pages::*;
 mod admin;
 pub(crate) use admin::*;
+mod lists;
+pub(crate) use lists::*;
 mod notifications;
 pub(crate) use notifications::*;

@@ -144,7 +144,7 @@ cargo check -p fedivers-core --no-default-features --target wasm32-unknown-unkno
 
 PWA Leptos CSR. Onboarding, création de compte côté serveur, connexion par
 lien DeltaChat/courriel, recherche de comptes, composition en Markdown avec
-aperçu, timeline d'accueil (posts locaux + outbox des comptes suivis), résumés
+aperçu, timeline d'accueil (posts locaux, activités poussées dans l'inbox et rattrapage ponctuel des outbox suivies), listes thématiques, résumés
 de discussions avec liens directs, fils de discussion, images et avatars,
 profil éditable (nom, description Markdown, avatar, bannière), synchronisé au
 retour sur l'onglet et toutes les 15 s, manifest + service worker. Le
@@ -165,8 +165,10 @@ fenêtre d'origine (qui a enregistré `fedivers-email-pending` dans
 appareil, le code du message est demandé par la page de confirmation.
 
 Limites de la PWA : la timeline et les files vivent sur le serveur, pas
-d'archive locale synchronisée hors ligne. Timeline limitée à la première page
-de chaque outbox suivie (cache serveur), pas encore de DM.
+d'archive locale synchronisée hors ligne. La timeline est alimentée par le push
+ActivityPub (inbox) et par un rattrapage ponctuel de l'outbox d'un compte suivi
+(à l'abonnement, à l'ajout à une liste, au démarrage ou sur rafraîchissement
+manuel) ; pas encore de DM.
 
 ### `crates/fedivers-server/`
 
@@ -190,6 +192,9 @@ l'arborescence). `store.rs` est le cache mémoire ; `db.rs` persiste dans SQLite
 | `link_previews` | aperçus Open Graph / Twitter Card mis en cache (y compris échecs) |
 | `sessions` | jetons de session serveur (acteur, expiration) pour survivre aux redémarrages |
 | `thread_cache` | fils assemblés et enrichis, TTL 7 jours, invalidés lors des nouvelles activités |
+| `timeline_cache` | messages du fil d'accueil par acteur local et par auteur (`actor_id`), alimenté par le push et le backfill |
+| `timeline_backfill` | comptes déjà rattrapés (une tentative par jour maximum) |
+| `lists`, `list_accounts` | listes thématiques par acteur local et comptes associés |
 | `mail_outbox` | courriels de confirmation en attente d'envoi |
 | `message_fts`, `message_tags` | index de recherche plein texte et tags |
 

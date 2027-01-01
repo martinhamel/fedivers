@@ -259,7 +259,11 @@ acceptés pour la CLI et les tests ; la PWA ne les utilise plus.
 | `POST /api/email/link/request` | lier une adresse DeltaChat/courriel au compte connecté |
 | `GET /api/inbox?since=…` | activités reçues (file non destructive, TTL) |
 | `GET /api/outbox?since=…` | activités émises |
-| `GET /api/timeline` | timeline d'accueil : outbox locale + première page des outbox suivies (cache 60 s) |
+| `GET /api/timeline?list=<id>` | timeline d'accueil (ou d'une liste) : outbox locale + cache SQLite alimenté par le push ActivityPub et le rattrapage des outbox |
+| `POST /api/timeline/refresh` | rafraîchissement manuel des outbox (tous les abonnements ou `{list_id}`) |
+| `GET /api/lists`, `POST /api/lists` | lister / créer une liste thématique |
+| `POST /api/lists/{id}/rename`, `POST /api/lists/{id}/delete` | renommer / supprimer une liste |
+| `POST /api/lists/{id}/accounts/add`, `POST /api/lists/{id}/accounts/remove` | ajouter / retirer un compte d'une liste |
 | `GET /api/thread?id=…` | fil complet d'un objet : ancêtres + objet + réponses |
 | `GET /api/search?q=…` | recherche un compte par handle/URL ou nom local |
 | `GET /api/profile?actor=…` | profil normalisé d'un acteur (nom, bio, avatar, bannière) |
@@ -349,7 +353,7 @@ compteur et rend les aperçus de liens.
   `follower_profiles` (métadonnées des abonnés distants), `remote_objects`
   (cache des objets ActivityPub distants), `legacy_objects` (correspondance
   d'anciennes URLs importées vers les objets locaux) et `link_previews`
-  (aperçus Open Graph). Les timelines distantes sont un cache mémoire de 60 s.
+  (aperçus Open Graph). Les timelines et les listes thématiques sont persistées dans SQLite ; la timeline est alimentée par le push ActivityPub et un backfill ponctuel des outbox.
 - **Rétention** : `FEDIVERS_RETENTION_SECS` configure la purge des activités
   (30 jours par défaut ; `3153600000`, 100 ans, est utilisé en production pour
   `fedivers.veloinfo.quebec`).

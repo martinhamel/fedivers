@@ -1170,12 +1170,86 @@ impl Client {
     }
 
     pub async fn timeline(&mut self) -> Result<Vec<Value>> {
+        self.timeline_for_list(None).await
+    }
+
+    pub async fn timeline_for_list(&mut self, list_id: Option<i64>) -> Result<Vec<Value>> {
         self.ensure_token().await?;
         let stamp = Utc::now().timestamp_millis();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("ts", &stamp.to_string());
+        if let Some(list_id) = list_id {
+            query.append_pair("list", &list_id.to_string());
+        }
+        let query = query.finish();
         let value = self
-            .get_json(&format!("/api/timeline?ts={stamp}"), self.token.as_deref())
+            .get_json(&format!("/api/timeline?{query}"), self.token.as_deref())
             .await?;
         Ok(value["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn lists(&mut self) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let value = self.get_json("/api/lists", self.token.as_deref()).await?;
+        Ok(value["lists"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn create_list(&mut self, name: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        self.post_json_auth("/api/lists", &json!({ "name": name }), &token)
+            .await
+    }
+
+    pub async fn rename_list(&mut self, id: i64, name: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        self.post_json_auth(
+            &format!("/api/lists/{id}/rename"),
+            &json!({ "name": name }),
+            &token,
+        )
+        .await
+    }
+
+    pub async fn delete_list(&mut self, id: i64) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        self.post_json_auth(&format!("/api/lists/{id}/delete"), &json!({}), &token)
+            .await
+    }
+
+    pub async fn add_list_account(&mut self, id: i64, actor: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        self.post_json_auth(
+            &format!("/api/lists/{id}/accounts/add"),
+            &json!({ "actor": actor }),
+            &token,
+        )
+        .await
+    }
+
+    pub async fn remove_list_account(&mut self, id: i64, actor: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        self.post_json_auth(
+            &format!("/api/lists/{id}/accounts/remove"),
+            &json!({ "actor": actor }),
+            &token,
+        )
+        .await
+    }
+
+    pub async fn refresh_timeline(&mut self, list_id: Option<i64>) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        let mut body = serde_json::Map::new();
+        if let Some(list_id) = list_id {
+            body.insert("list_id".to_string(), json!(list_id));
+        }
+        self.post_json_auth("/api/timeline/refresh", &Value::Object(body), &token)
+            .await
     }
 
     pub async fn inbox(&mut self) -> Result<Vec<Value>> {
