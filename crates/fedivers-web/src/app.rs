@@ -533,6 +533,53 @@ fn display_html(html: &str, mentions: Option<&Value>) -> String {
 }
 
 #[component]
+fn PostContent(
+    html: String,
+    open_profile: Callback<String>,
+    open_hashtag: Callback<String>,
+    #[prop(optional, default = 420)] limit: usize,
+) -> impl IntoView {
+    let plain = html_to_text(&html);
+    let long = plain.chars().count() > limit;
+    let (expanded, set_expanded) = signal(false);
+    view! {
+        <div class="post-content-wrap">
+            <div
+                class="post-content"
+                class:clamped=move || (long && !expanded.get())
+                inner_html=html
+                on:click=move |ev| {
+                    if let Some(href) = link_from_event(&ev) {
+                        ev.stop_propagation();
+                        if is_actor_link(&href) {
+                            ev.prevent_default();
+                            open_profile.run(href);
+                        } else if let Some(tag) = hashtag_from_link(&href) {
+                            if !is_local_hashtag_href(&href) {
+                                ev.prevent_default();
+                                open_hashtag.run(tag);
+                            }
+                        }
+                    }
+                }
+            ></div>
+            {long.then(|| view! {
+                <button
+                    type="button"
+                    class="read-more"
+                    on:click=move |ev| {
+                        ev.stop_propagation();
+                        set_expanded.update(|value| *value = !*value);
+                    }
+                >
+                    {move || if expanded.get() { "Réduire" } else { "Lire plus" }}
+                </button>
+            })}
+        </div>
+    }
+}
+
+#[component]
 fn LinkPreview(preview: Value) -> impl IntoView {
     let url = preview["url"].as_str().unwrap_or("").to_string();
     let title = preview["title"].as_str().map(str::to_string);
@@ -2236,24 +2283,11 @@ fn embedded_post(
                     {author_view}
                 </a>
             </div>
-            <div
-                class="post-content"
-                inner_html=content_html
-                on:click=move |ev| {
-                    if let Some(href) = link_from_event(&ev) {
-                        ev.stop_propagation();
-                        if is_actor_link(&href) {
-                            ev.prevent_default();
-                            profile_for_content.run(href);
-                        } else if let Some(tag) = hashtag_from_link(&href) {
-                            if !is_local_hashtag_href(&href) {
-                                ev.prevent_default();
-                                hashtag_for_content.run(tag);
-                            }
-                        }
-                    }
-                }
-            ></div>
+            <PostContent
+                html=content_html
+                open_profile=profile_for_content
+                open_hashtag=hashtag_for_content
+            />
             {quote.get("_preview").cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
             {(!images.is_empty()).then(|| {
                 let gallery = images.clone();
@@ -2612,6 +2646,14 @@ fn PostMeta(
         .unwrap_or_default();
     let (status, set_status) = signal(String::new());
     let (detail_open, set_detail_open) = signal(false);
+    let meta_panel_ref = NodeRef::<leptos::html::Section>::new();
+    Effect::new(move |_| {
+        if detail_open.get() {
+            if let Some(panel) = meta_panel_ref.get() {
+                let _ = panel.focus();
+            }
+        }
+    });
     let (detail_title, set_detail_title) = signal(String::new());
     let (detail_items, set_detail_items) = signal(Vec::<Value>::new());
     let (detail_status, set_detail_status) = signal(String::new());
@@ -3080,8 +3122,18 @@ fn PostMeta(
         {move || detail_open.get().then(|| {
             let items = detail_items.get();
             view! {
-                <div class="meta-overlay" on:click=move |_| set_detail_open.set(false)>
-                    <section class="meta-panel" on:click=|ev| ev.stop_propagation()>
+                <div
+                    class="meta-overlay"
+                    on:click=move |_| set_detail_open.set(false)
+                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                        if ev.key() == "Escape" {
+                            ev.stop_propagation();
+                            ev.prevent_default();
+                            set_detail_open.set(false);
+                        }
+                    }
+                >
+                    <section class="meta-panel" node_ref=meta_panel_ref tabindex="-1" on:click=|ev| ev.stop_propagation()>
                         <header class="thread-head">
                             <h2>{move || detail_title.get()}</h2>
                             <button on:click=move |_| set_detail_open.set(false)>"Fermer"</button>
@@ -3412,24 +3464,11 @@ fn thread_branch(
                     // inutile de rappeler qu'il faut cliquer pour l'ouvrir.
                     _ => ().into_any(),
                 }}
-                <div
-                    class="post-content"
-                    inner_html=content_html
-                    on:click=move |ev| {
-                        if let Some(href) = link_from_event(&ev) {
-                            ev.stop_propagation();
-                            if is_actor_link(&href) {
-                                ev.prevent_default();
-                                profile_for_content.run(href);
-                            } else if let Some(tag) = hashtag_from_link(&href) {
-                                if !is_local_hashtag_href(&href) {
-                                    ev.prevent_default();
-                                    hashtag_for_content.run(tag);
-                                }
-                            }
-                        }
-                    }
-                ></div>
+                <PostContent
+                    html=content_html
+                    open_profile=profile_for_content
+                    open_hashtag=hashtag_for_content
+                />
                 {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), open_hashtag.clone(), set_lightbox_images, set_lightbox_index))}
                 {object.get("_preview").cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
                 {(!images.is_empty()).then(|| {
@@ -4268,6 +4307,67 @@ fn App() -> impl IntoView {
         let _ =
             window.add_event_listener_with_callback("popstate", popstate.as_ref().unchecked_ref());
         popstate.forget();
+    });
+
+    // Échap ferme le dialogue actif (le plus au-dessus d'abord).
+    Effect::new(move |_| {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+            move |ev: web_sys::KeyboardEvent| {
+                if ev.key() != "Escape" {
+                    return;
+                }
+                if !lightbox_images.get_untracked().is_empty() {
+                    set_lightbox_images.set(Vec::new());
+                    ev.prevent_default();
+                    return;
+                }
+                if composer_open.get_untracked() {
+                    set_composer_open.set(false);
+                    set_reply_to.set(None);
+                    set_reply_actor.set(None);
+                    set_reply_handle.set(None);
+                    set_quote_to.set(None);
+                    set_quote_actor.set(None);
+                    set_quote_handle.set(None);
+                    set_edit_id.set(None);
+                    ev.prevent_default();
+                    return;
+                }
+                if search_open.get_untracked() {
+                    set_search_open.set(false);
+                    ev.prevent_default();
+                    return;
+                }
+                if notifications_open.get_untracked() {
+                    set_notifications_open.set(false);
+                    ev.prevent_default();
+                    return;
+                }
+                if thread_open.get_untracked() {
+                    close_thread(
+                        set_thread_open,
+                        set_thread_pushed,
+                        thread_pushed.get_untracked(),
+                    );
+                    ev.prevent_default();
+                    return;
+                }
+                if view_open.get_untracked() {
+                    close_profile(
+                        set_view_open,
+                        set_view_pushed,
+                        view_pushed.get_untracked(),
+                    );
+                    ev.prevent_default();
+                }
+            },
+        );
+        let _ =
+            window.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref());
+        keydown.forget();
     });
 
     // Carte de survol d'un compte : affiche un résumé et permet de s'abonner
@@ -5321,6 +5421,7 @@ fn App() -> impl IntoView {
                                     }
                                     "Escape" => {
                                         ev.prevent_default();
+                                        ev.stop_propagation();
                                         clear_composer_suggestions(
                                             composer_suggest_timer,
                                             composer_suggest_generation,
@@ -6120,24 +6221,11 @@ fn App() -> impl IntoView {
                                     })
                                     .into_any(),
                                 }}
-                                <div
-                                    class="post-content"
-                                    inner_html=content_html
-                                    on:click=move |ev| {
-                                        if let Some(href) = link_from_event(&ev) {
-                                            ev.stop_propagation();
-                                            if is_actor_link(&href) {
-                                                ev.prevent_default();
-                                                profile_for_content.run(href);
-                                            } else if let Some(tag) = hashtag_from_link(&href) {
-                                                if !is_local_hashtag_href(&href) {
-                                                    ev.prevent_default();
-                                                    hashtag_for_content.run(tag);
-                                                }
-                                            }
-                                        }
-                                    }
-                                ></div>
+                                <PostContent
+                                    html=content_html
+                                    open_profile=profile_for_content
+                                    open_hashtag=hashtag_for_content
+                                />
                                 {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb, open_hashtag_cb, set_lightbox_images, set_lightbox_index))}
                                 {object.get("_preview").cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
                                 {(!images.is_empty()).then(|| {
@@ -7636,7 +7724,19 @@ summary { cursor: pointer; }
 .author-name { color: #1f1b16; font-weight: 700; }
 .author-handle { color: #8a4b1f; font-size: .85em; font-weight: 500; margin-left: .35rem; }
 .author:hover { text-decoration: underline; }
+.post-content-wrap { min-width: 0; }
 .post-content { overflow-wrap: anywhere; min-width: 0; }
+.post-content.clamped {
+  max-height: 10.5rem; overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 70%, transparent 100%);
+}
+.read-more {
+  display: inline-block; margin: .25rem 0 0; padding: 0;
+  border: 0; background: transparent; color: #8a4b1f;
+  font: inherit; font-size: .85rem; font-weight: 600; cursor: pointer;
+}
+.read-more:hover { text-decoration: underline; filter: none; }
 .post-content pre { max-width: 100%; overflow-x: auto; }
 .post-content table { display: block; max-width: 100%; overflow-x: auto; }
 .post-content a.mention-link { display: inline-flex; align-items: center; gap: .25rem; padding: .02rem .4rem .02rem .12rem; border-radius: 999px; background: #f3e7da; text-decoration: none; vertical-align: baseline; }
@@ -7807,6 +7907,7 @@ summary { cursor: pointer; }
   button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
   button.primary { background: #a8582a; border-color: #a8582a; color: #fff; }
   button.danger { color: #f0a0a0; border-color: #6a3a3a; }
+  .read-more { color: #e2a36e; background: transparent; }
   .author, .author-handle, .post-content a, .profile-tabs button.active, .stat-button:hover,
   .bottom-nav button.active, .icon-button.copied { color: #e2a36e; }
   .author-name { color: #f0e9df; }
