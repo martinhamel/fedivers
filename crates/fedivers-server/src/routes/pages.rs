@@ -53,45 +53,205 @@ pub(crate) fn note_matches_tag(content: &str, needle: &str) -> bool {
     })
 }
 
+const LOCAL_PAGE_CSS: &str = r#"
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; background: #f6f3ee; color: #1f1b16;
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.site-bar {
+  max-width: 44rem; margin: 0 auto; padding: 1rem;
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+}
+.brand {
+  color: #1f1b16; font-size: 1.35rem; font-weight: 800;
+  letter-spacing: -.02em; text-decoration: none;
+}
+.app-cta {
+  display: inline-flex; align-items: center; padding: .45rem .85rem;
+  border-radius: 999px; background: #8a4b1f; color: #fff !important;
+  font-size: .85rem; font-weight: 600; text-decoration: none;
+}
+main { max-width: 44rem; margin: 0 auto; padding: .5rem 1rem 4rem; }
+.hero {
+  display: flex; align-items: center; gap: .9rem; margin-bottom: 1rem;
+  padding: 1.2rem 1.3rem; border: 1px solid #e4dbcf; border-radius: 18px;
+  background: linear-gradient(135deg, #fffdf9, #f4e7d8);
+  box-shadow: 0 12px 32px rgb(60 40 20 / 6%);
+}
+.hero-icon {
+  display: grid; place-items: center; flex: none; width: 3.2rem; height: 3.2rem;
+  border-radius: 14px; background: #8a4b1f; color: #fff;
+  font-size: 1.8rem; font-weight: 800;
+}
+h1 { margin: 0 0 .15rem; font-size: 1.5rem; overflow-wrap: anywhere; }
+.sub { margin: 0; color: #7a6a58; font-size: .9rem; }
+.actions { margin: 0 0 1rem; }
+.empty {
+  padding: 1.4rem; border: 1px dashed #d8ccbc; border-radius: 16px;
+  background: #fffdf9; color: #7a6a58; text-align: center;
+}
+.post {
+  margin-bottom: .9rem; padding: 1rem 1.1rem;
+  background: #fffdf9; border: 1px solid #e4dbcf; border-radius: 16px;
+  box-shadow: 0 10px 30px rgb(60 40 20 / 5%);
+}
+.post-head { display: flex; align-items: center; gap: .65rem; margin-bottom: .55rem; }
+.avatar {
+  display: grid; place-items: center; flex: none; width: 2.2rem; height: 2.2rem;
+  border-radius: 50%; background: #e8ded2; color: #8a4b1f;
+  font-weight: 700; object-fit: cover; overflow: hidden;
+}
+.who { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.author {
+  color: #1f1b16; font-weight: 700; text-decoration: none; overflow-wrap: anywhere;
+}
+.author:hover { text-decoration: underline; }
+.handle { color: #7a6a58; font-size: .82rem; overflow-wrap: anywhere; }
+.post-head time { color: #7b6a58; font-size: .8rem; white-space: nowrap; }
+.content { overflow-wrap: anywhere; line-height: 1.55; }
+.content a { color: #8a4b1f; text-decoration: underline; text-underline-offset: 2px; }
+.content a.tag {
+  display: inline-block; padding: .02rem .35rem; border-radius: 999px;
+  background: #f3e7da; font-weight: 600; text-decoration: none;
+}
+@media (prefers-color-scheme: dark) {
+  body { background: #12100e; color: #f0e9df; }
+  .brand, .author { color: #f0e9df; }
+  .hero, .post, .empty { background: #1c1916; border-color: #3a332c; }
+  .hero { background: linear-gradient(135deg, #1c1916, #2a221b); }
+  .hero-icon, .app-cta { background: #a8582a; }
+  .sub, .handle, .post-head time, .empty { color: #c9b8a4; }
+  .avatar { background: #332a23; color: #e2a36e; }
+  .content a { color: #e2a36e; }
+  .content a.tag { background: #332820; }
+}
+"#;
+
 pub(crate) fn local_page_shell(title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title><style>        :root {{ color-scheme: light dark; }} body {{ margin:0; background:#f6f3ee; color:#1f1b16; font:16px/1.55 system-ui,-apple-system,'Segoe UI',sans-serif; }} main {{ max-width:44rem; margin:0 auto; padding:1.5rem 1rem 4rem; }} h1 {{ font-size:1.5rem; margin:0 0 .2rem; }} .sub {{ color:#7a6a58; font-size:.9rem; margin:0 0 1.2rem; }} .post {{ background:#fffdf9; border:1px solid #e4dbcf; border-radius:16px; padding:1rem 1.1rem; margin-bottom:.9rem; box-shadow:0 10px 30px rgb(60 40 20 / 5%); }} .head {{ display:flex; justify-content:space-between; gap:.6rem; margin-bottom:.4rem; }} .author {{ font-weight:700; color:#1f1b16; text-decoration:none; }} .handle {{ color:#7a6a58; font-size:.85rem; }} .content {{ overflow-wrap:anywhere; }} .content p {{ margin:0 0 .5rem; }} time {{ color:#7b6a58; font-size:.8rem; white-space:nowrap; }} a {{ color:#8a4b1f; }} @media (prefers-color-scheme: dark) {{ body {{ background:#12100e; color:#f0e9df; }} .post {{ background:#1c1916; border-color:#3a332c; }} .author {{ color:#f0e9df; }} a {{ color:#e2a36e; }} }}</style></head><body><main>{body}</main></body></html>"
+        r#"<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title><style>{LOCAL_PAGE_CSS}</style></head><body><header class="site-bar"><a class="brand" href="/">fedivers</a><a class="app-cta" href="/">Ouvrir l’application</a></header><main>{body}</main></body></html>"#
     )
+}
+
+fn format_relative_time(published: &str) -> String {
+    let Ok(date) = chrono::DateTime::parse_from_rfc3339(published) else {
+        return published.to_string();
+    };
+    let now = Utc::now();
+    let seconds = (now - date.with_timezone(&Utc)).num_seconds().max(0);
+    if seconds < 60 {
+        "à l’instant".to_string()
+    } else if seconds < 3600 {
+        format!("il y a {} min", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("il y a {} h", seconds / 3600)
+    } else if seconds < 604_800 {
+        format!("il y a {} j", seconds / 86_400)
+    } else {
+        date.format("%d/%m/%Y").to_string()
+    }
+}
+
+fn render_word_html(word: &str) -> String {
+    // URL (http/https/www), en retirant la ponctuation finale éventuelle.
+    let url_candidate = word.starts_with("http://")
+        || word.starts_with("https://")
+        || word.starts_with("www.");
+    if url_candidate {
+        let trimmed = word.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '»'));
+        if !trimmed.is_empty() {
+            let trailing = &word[trimmed.len()..];
+            let href = if trimmed.starts_with("www.") {
+                format!("https://{trimmed}")
+            } else {
+                trimmed.to_string()
+            };
+            return format!(
+                "<a href=\"{}\" target=\"_blank\" rel=\"noreferrer noopener\">{}</a>{}",
+                escape_html(&href),
+                escape_html(trimmed),
+                escape_html(trailing)
+            );
+        }
+    }
+    if let Some(rest) = word.strip_prefix('#') {
+        let tag: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if !tag.is_empty() {
+            let trailing = &rest[tag.len()..];
+            let encoded: String = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect();
+            return format!(
+                "<a class=\"tag\" href=\"/tags/{}\">#{}</a>{}",
+                encoded,
+                escape_html(&tag),
+                escape_html(trailing)
+            );
+        }
+    }
+    escape_html(word)
+}
+
+fn render_content_html(content: &str) -> String {
+    html_text_lines(content)
+        .into_iter()
+        .map(|line| {
+            line.split(' ')
+                .map(render_word_html)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("<br>")
 }
 
 pub(crate) fn render_note_html(
     actor: &str,
     name: Option<&str>,
+    icon: Option<&str>,
     content: &str,
     published: &str,
     base_url: &str,
 ) -> String {
-    let handle = format!(
-        "@{}",
-        actor.rsplit('/').next().unwrap_or(actor)
-    );
+    let handle = handle_from_actor_id(actor, None);
     let display = name
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| handle.clone());
-    let profile = if actor.starts_with(base_url) {
-        actor.to_string()
-    } else {
-        actor.to_string()
+    let profile = actor.to_string();
+    let initial = display
+        .trim_start_matches('@')
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let avatar = match icon.filter(|url| url.starts_with("http://") || url.starts_with("https://")) {
+        Some(url) => format!(
+            "<img class=\"avatar\" src=\"{}\" alt=\"\" loading=\"lazy\" referrerpolicy=\"no-referrer\">",
+            escape_html(url)
+        ),
+        None => format!(
+            "<span class=\"avatar\">{}</span>",
+            escape_html(&initial)
+        ),
     };
-    let text = html_text_lines(content)
-        .into_iter()
-        .map(|line| escape_html(&line))
-        .collect::<Vec<_>>()
-        .join("<br>");
+    let text = render_content_html(content);
+    let relative = escape_html(&format_relative_time(published));
     let time = escape_html(published);
+    let _ = base_url;
     format!(
-        "<article class=\"post\"><div class=\"head\"><div><a class=\"author\" href=\"{profile}\">{display}</a> <span class=\"handle\">{handle}</span></div><time>{time}</time></div><div class=\"content\">{text}</div></article>",
+        "<article class=\"post\"><header class=\"post-head\">{avatar}<div class=\"who\"><a class=\"author\" href=\"{profile}\">{display}</a><span class=\"handle\">{handle}</span></div><time datetime=\"{time}\" title=\"{time}\">{relative}</time></header><div class=\"content\">{text}</div></article>",
+        avatar = avatar,
         profile = escape_html(&profile),
         display = escape_html(&display),
         handle = escape_html(&handle),
         time = time,
+        relative = relative,
         text = text,
     )
 }
@@ -100,6 +260,7 @@ pub(crate) struct TaggedPost {
     pub(crate) id: String,
     pub(crate) actor: String,
     pub(crate) name: Option<String>,
+    pub(crate) icon: Option<String>,
     pub(crate) content: String,
     pub(crate) published: String,
 }
@@ -115,6 +276,7 @@ pub(crate) async fn collect_tagged_posts(state: &Arc<AppState>, needle: &str) ->
             id: message.object_id,
             actor: message.actor,
             name: message.name,
+            icon: message.icon,
             content: message.content,
             published: message.published,
         });
@@ -148,6 +310,7 @@ pub(crate) async fn collect_tagged_posts(state: &Arc<AppState>, needle: &str) ->
                     .display_name
                     .clone()
                     .or_else(|| Some(actor.username.clone())),
+                icon: actor.avatar_url.clone(),
                 content: content.to_string(),
                 published: note["published"].as_str().unwrap_or("").to_string(),
             });
@@ -163,35 +326,51 @@ pub(crate) async fn tags_page(
     Path(tag): Path<String>,
 ) -> Response {
     let raw = tag.trim().trim_start_matches('#');
-    let needle: String = raw
+    let display: String = raw
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    if needle.is_empty() {
+    if display.is_empty() {
         return AppError::bad("hashtag invalide").into_response();
     }
-    let needle = needle.to_lowercase();
+    let needle = display.to_lowercase();
     let posts = collect_tagged_posts(&state, &needle).await;
     let base = state.config.base_url.trim_end_matches('/');
+    let encoded: String = url::form_urlencoded::byte_serialize(display.as_bytes()).collect();
+    let count = posts.len();
+    let count_label = if count == 0 {
+        "Aucune publication avec ce hashtag".to_string()
+    } else if count == 1 {
+        "1 publication sur ce serveur".to_string()
+    } else {
+        format!("{count} publications sur ce serveur")
+    };
     let mut body = format!(
-        "<h1>#{}</h1><p class=\"sub\">{} publication(s) trouvée(s) sur ce serveur</p>",
-        escape_html(&needle),
-        posts.len()
+        "<section class=\"hero\"><div class=\"hero-icon\">#</div><div><h1>#{display}</h1><p class=\"sub\">{count_label}</p></div></section>",
+        display = escape_html(&display),
+        count_label = escape_html(&count_label),
     );
+    body.push_str(&format!(
+        "<p class=\"actions\"><a class=\"app-cta\" href=\"/?hashtag={}\">Voir ce hashtag dans l’application</a></p>",
+        escape_html(&encoded)
+    ));
     if posts.is_empty() {
-        body.push_str("<p class=\"sub\">Aucune publication avec ce hashtag.</p>");
+        body.push_str(
+            "<div class=\"empty\">Personne n’a encore publié avec ce hashtag.</div>",
+        );
     }
     for post in posts {
         let _ = post.id;
         body.push_str(&render_note_html(
             &post.actor,
             post.name.as_deref(),
+            post.icon.as_deref(),
             &post.content,
             &post.published,
             base,
         ));
     }
-    let html = local_page_shell(&format!("#{} — fedivers", escape_html(&needle)), &body);
+    let html = local_page_shell(&format!("#{} — fedivers", escape_html(&display)), &body);
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         html,
@@ -227,7 +406,10 @@ pub(crate) async fn discussion_page(
         if id.is_empty() {
             continue;
         }
-        body.push_str(&render_note_html(actor, name, content, published, base));
+        let icon = item
+            .get("_actor")
+            .and_then(|meta| meta["icon"].as_str());
+        body.push_str(&render_note_html(actor, name, icon, content, published, base));
     }
     let html = local_page_shell("Discussion — fedivers", &body);
     (
