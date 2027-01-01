@@ -24,6 +24,13 @@
       .then(() => {
         document.getElementById('boot')?.remove();
         if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.getRegistrations().then((registrations) => {
+            registrations.forEach((registration) => {
+              if (registration.scope.endsWith('/app/')) {
+                registration.unregister().catch(() => {});
+              }
+            });
+          });
           const hadController = Boolean(navigator.serviceWorker.controller);
           navigator.serviceWorker
             .register('./sw.js')

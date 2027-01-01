@@ -97,7 +97,7 @@ fedivers/
 │   ├── certbot.sh              certificat Let's Encrypt
 │   ├── mailer.py               envoi DeltaChat/SMTP de mail_outbox
 │   └── nginx/
-│       ├── fedivers.veloinfo.quebec.conf   TLS, /app, page de profil, API
+│       ├── fedivers.veloinfo.quebec.conf   TLS, PWA /, page de profil, API
 │       ├── fedivers.veloinfo.quebec.http.conf  bootstrap ACME
 │       ├── fedivers-index.html             page d'accueil
 │       └── fedivers-profile.html           page de profil publique (JS)
@@ -241,7 +241,7 @@ Le déploiement réel sur `fedora@veloinfo.quebec` :
   Docker persistant `fedivers-data`, lecture seule ;
 - `server.env.example` : variables `FEDIVERS_*` de production ;
 - `mailer.py` : envoi des messages de `mail_outbox` via DeltaChat/SMTP ;
-- `certbot.sh` et `nginx/` : TLS, PWA `/app/`, page de profil, API.
+- `certbot.sh` et `nginx/` : TLS, PWA `/`, page de profil, API.
 
 ### `scripts/`
 

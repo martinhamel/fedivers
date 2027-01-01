@@ -593,6 +593,73 @@ pub(crate) async fn engagement_totals(state: &Arc<AppState>, object_id: &str) ->
     (likes, shares, replies)
 }
 
+fn record_engagement(
+    activity: &Value,
+    counts: &mut HashMap<String, (u64, u64, u64)>,
+    seen: &mut HashSet<String>,
+) {
+    if let Some(id) = activity["id"].as_str() {
+        if !seen.insert(id.to_string()) {
+            return;
+        }
+    }
+    let target = activity["object"]
+        .as_str()
+        .or_else(|| activity["object"]["id"].as_str());
+    if let Some(target) = target {
+        match activity["type"].as_str() {
+            Some("Like") => counts.entry(target.to_string()).or_default().0 += 1,
+            Some("Announce") => counts.entry(target.to_string()).or_default().1 += 1,
+            _ => {}
+        }
+    }
+    if let Some(parent) = activity["object"]["inReplyTo"].as_str() {
+        counts.entry(parent.to_string()).or_default().2 += 1;
+    }
+}
+
+async fn engagement_counts(
+    state: &Arc<AppState>,
+    extra_items: &[Value],
+) -> HashMap<String, (u64, u64, u64)> {
+    let mut counts: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    let mut seen = HashSet::new();
+    for actor in state.all_actors().await {
+        let actor = actor.lock().await;
+        for record in actor.outbox.iter().chain(actor.inbox.iter()) {
+            record_engagement(&record.activity, &mut counts, &mut seen);
+        }
+    }
+    for item in extra_items {
+        record_engagement(item, &mut counts, &mut seen);
+    }
+    counts
+}
+
+fn apply_engagement_totals(
+    item: &mut Value,
+    counts: &HashMap<String, (u64, u64, u64)>,
+) {
+    let object = if item["type"].as_str() == Some("Announce") {
+        item.get_mut("_object")
+    } else {
+        item.get_mut("object")
+    }
+    .filter(|value| value.is_object());
+    let Some(object) = object else {
+        return;
+    };
+    let Some(object_id) = object["id"].as_str().map(str::to_string) else {
+        return;
+    };
+    let Some((likes, shares, replies)) = counts.get(&object_id).copied() else {
+        return;
+    };
+    merge_total(object, "likes", likes);
+    merge_total(object, "shares", shares);
+    merge_total(object, "replies", replies);
+}
+
 /// Conserve le total distant s'il est plus complet que le décompte local.
 pub(crate) fn merge_total(object: &mut Value, field: &str, count: u64) {
     if count == 0 {
@@ -670,6 +737,19 @@ pub(crate) async fn enrich_object(
     object: &mut Value,
     actors: &mut HashMap<String, Value>,
 ) {
+    let totals = match object["id"].as_str() {
+        Some(object_id) => Some(engagement_totals(state, object_id).await),
+        None => None,
+    };
+    enrich_object_with_totals(state, object, actors, totals).await;
+}
+
+pub(crate) async fn enrich_object_with_totals(
+    state: &Arc<AppState>,
+    object: &mut Value,
+    actors: &mut HashMap<String, Value>,
+    totals: Option<(u64, u64, u64)>,
+) {
     if let Some(author) = object["attributedTo"].as_str().map(str::to_string) {
         if let Some(meta) = actor_metadata(state, &author, actors).await {
             object["_actor"] = meta;
@@ -680,8 +760,7 @@ pub(crate) async fn enrich_object(
     // Les objets locaux ne portent pas de collections `likes`/`shares` : on
     // recompte les activités reçues et envoyées pour que l'affichage et le
     // tri par popularité disposent des mêmes totaux que sur Mastodon.
-    if let Some(object_id) = object["id"].as_str().map(str::to_string) {
-        let (likes, shares, replies) = engagement_totals(state, &object_id).await;
+    if let Some((likes, shares, replies)) = totals {
         merge_total(object, "likes", likes);
         merge_total(object, "shares", shares);
         merge_total(object, "replies", replies);
@@ -714,28 +793,32 @@ pub(crate) async fn enrich_object(
 
 pub(crate) async fn refresh_timeline(state: Arc<AppState>, local_id: String, remote_targets: Vec<String>) {
     if !remote_targets.is_empty() {
-        // On récupère un lot tournant de 40 outbox à chaque rafraîchissement
-        // et on accumule les publications en cache SQLite : avec 376 comptes
-        // suivis, un seul lot de 24 ne montrerait qu'une petite partie du fil.
+        // On récupère un lot tournant de 80 outbox à chaque rafraîchissement
+        // et on accumule les publications en cache SQLite : avec ~380 comptes
+        // suivis, chaque compte est ainsi revu en environ une minute sans
+        // rafale CPU trop importante.
         let offset = {
             let mut offsets = state.timeline_offsets.write().await;
             let entry = offsets.entry(local_id.clone()).or_insert(0);
             let start = *entry % remote_targets.len();
-            *entry = (start + 40) % remote_targets.len();
+            *entry = (start + 80) % remote_targets.len();
             start
         };
         let targets: Vec<String> = remote_targets
             .iter()
             .cycle()
             .skip(offset)
-            .take(40)
+            .take(80)
             .cloned()
             .collect();
 
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
         let mut tasks = tokio::task::JoinSet::new();
         for target in targets {
             let state = state.clone();
+            let semaphore = semaphore.clone();
             tasks.spawn(async move {
+                let _permit = semaphore.acquire_owned().await;
                 let result = async {
                     let remote = federation::resolve_actor(&state, &target).await?;
                     federation::fetch_outbox(&state, &remote.id).await
@@ -746,7 +829,7 @@ pub(crate) async fn refresh_timeline(state: Arc<AppState>, local_id: String, rem
         }
 
         let mut fetched = Vec::new();
-        let collected = tokio::time::timeout(Duration::from_secs(10), async {
+        let collected = tokio::time::timeout(Duration::from_secs(30), async {
             while let Some(result) = tasks.join_next().await {
                 match result {
                     Ok((_target, Ok(mut items))) => fetched.append(&mut items),
@@ -764,6 +847,10 @@ pub(crate) async fn refresh_timeline(state: Arc<AppState>, local_id: String, rem
             tasks.abort_all();
             tracing::debug!("timeline : délai de récupération dépassé");
         }
+        let mut known = state
+            .db
+            .timeline_object_ids(&local_id)
+            .unwrap_or_default();
         for item in fetched {
             let object = item.get("object");
             let object_id = object
@@ -774,6 +861,9 @@ pub(crate) async fn refresh_timeline(state: Arc<AppState>, local_id: String, rem
                 .or_else(|| item["published"].as_str())
                 .unwrap_or("");
             if let Some(object_id) = object_id {
+                if !known.insert(object_id.to_string()) {
+                    continue;
+                }
                 if let Err(error) =
                     state
                         .db
@@ -796,10 +886,15 @@ pub(crate) async fn refresh_timeline(state: Arc<AppState>, local_id: String, rem
 
 /// Enrichit les éléments du fil en parallèle avec un budget de temps borné :
 /// le rendu doit rester rapide même si un serveur distant répond lentement.
-pub(crate) async fn enrich_timeline_items(state: Arc<AppState>, items: Vec<Value>) -> Vec<Value> {
+pub(crate) async fn enrich_timeline_items(
+    state: Arc<AppState>,
+    items: Vec<Value>,
+    engagement: Arc<HashMap<String, (u64, u64, u64)>>,
+) -> Vec<Value> {
     let mut tasks = tokio::task::JoinSet::new();
     for (index, item) in items.iter().cloned().enumerate() {
         let state = state.clone();
+        let engagement = engagement.clone();
         tasks.spawn(async move {
             let mut actors: HashMap<String, Value> = HashMap::new();
             let mut item = item;
@@ -812,17 +907,27 @@ pub(crate) async fn enrich_timeline_items(state: Arc<AppState>, items: Vec<Value
                 let target = item["object"].as_str().map(str::to_string);
                 if let Some(target) = target {
                     if let Ok(mut boosted) = federation::fetch_object(&state, &target).await {
-                        enrich_object(&state, &mut boosted, &mut actors).await;
+                        let totals = boosted["id"]
+                            .as_str()
+                            .and_then(|id| engagement.get(id).copied());
+                        enrich_object_with_totals(&state, &mut boosted, &mut actors, totals)
+                            .await;
                         item["_object"] = boosted;
                     }
                 } else if item["object"].is_object() {
                     let mut boosted = item["object"].clone();
-                    enrich_object(&state, &mut boosted, &mut actors).await;
+                    let totals = boosted["id"]
+                        .as_str()
+                        .and_then(|id| engagement.get(id).copied());
+                    enrich_object_with_totals(&state, &mut boosted, &mut actors, totals).await;
                     item["_object"] = boosted;
                 }
             } else {
                 let meta = if let Some(object) = item.get_mut("object") {
-                    enrich_object(&state, object, &mut actors).await;
+                    let totals = object["id"]
+                        .as_str()
+                        .and_then(|id| engagement.get(id).copied());
+                    enrich_object_with_totals(&state, object, &mut actors, totals).await;
                     object.get("_actor").cloned()
                 } else {
                     None
@@ -1091,7 +1196,7 @@ pub(crate) async fn api_timeline(
         let timelines = state.timelines.read().await;
         timelines
             .get(&local_id)
-            .map(|cached| cached.at.elapsed() < Duration::from_secs(20))
+            .map(|cached| cached.at.elapsed() < Duration::from_secs(10))
             .unwrap_or(false)
     };
     if !recently_fetched {
@@ -1150,11 +1255,72 @@ pub(crate) async fn api_timeline(
     });
     items.sort_by(|left, right| published_key(right).cmp(published_key(left)));
     items.truncate(150);
-    let mut items = enrich_timeline_items(state.clone(), items).await;
+    let mut items = enrich_timeline_cached(&state, &local_id, items).await;
     annotate_local_state(&state, &local_id, &mut items).await;
     attach_thread_summaries(&state, &mut items);
 
     Ok(Json(json!({ "items": items })))
+}
+
+async fn enrich_timeline_cached(
+    state: &Arc<AppState>,
+    local_id: &str,
+    items: Vec<Value>,
+) -> Vec<Value> {
+    let engagement = Arc::new(engagement_counts(state, &items).await);
+    let cached = state
+        .timeline_views
+        .read()
+        .await
+        .get(local_id)
+        .cloned()
+        .unwrap_or_default();
+    let mut results: Vec<Option<Value>> = vec![None; items.len()];
+    let mut keys: Vec<String> = Vec::with_capacity(items.len());
+    let mut pending_indices = Vec::new();
+    let mut pending_items = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("object")
+                    .and_then(|object| object.get("id"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("idx:{index}"));
+        keys.push(key.clone());
+        if let Some((raw, enriched)) = cached.get(&key) {
+            if raw == item {
+                results[index] = Some(enriched.clone());
+                continue;
+            }
+        }
+        pending_indices.push(index);
+        pending_items.push(item.clone());
+    }
+    if !pending_items.is_empty() {
+        let enriched =
+            enrich_timeline_items(state.clone(), pending_items, engagement.clone()).await;
+        for (index, item) in pending_indices.into_iter().zip(enriched) {
+            results[index] = Some(item);
+        }
+    }
+    let mut new_cache = HashMap::new();
+    let mut out = Vec::with_capacity(items.len());
+    for (index, raw) in items.into_iter().enumerate() {
+        let mut enriched = results[index].take().unwrap_or_else(|| raw.clone());
+        apply_engagement_totals(&mut enriched, &engagement);
+        new_cache.insert(keys[index].clone(), (raw, enriched.clone()));
+        out.push(enriched);
+    }
+    state
+        .timeline_views
+        .write()
+        .await
+        .insert(local_id.to_string(), new_cache);
+    out
 }
 
 pub(crate) fn published_key(activity: &Value) -> &str {

@@ -92,6 +92,24 @@ pub(crate) struct ReadNotificationsRequest {
     pub(crate) all: bool,
 }
 
+pub(crate) async fn api_notifications_count(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let actor = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let local_id = actor.lock().await.id.clone();
+    ensure_backfilled(&state, &actor, &local_id).await;
+    let unread = state
+        .db
+        .unread_notifications(&local_id)
+        .map_err(AppError::internal)?;
+    Ok(Json(json!({ "unread": unread })))
+}
+
 pub(crate) async fn api_notifications(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -123,13 +141,13 @@ pub(crate) async fn api_notifications(
                 "name": local.display_name.clone().unwrap_or_else(|| local.username.clone()),
                 "icon": local.avatar_url.clone(),
             })
-        } else if let Some(cached) = state.db.get_actor_meta(&record.actor).ok().flatten() {
-            cached
         } else if let Some(profile) = profiles.get(&record.actor) {
             json!({
                 "name": profile.display_name,
                 "icon": profile.avatar_url,
             })
+        } else if let Some(cached) = state.db.get_actor_meta(&record.actor).ok().flatten() {
+            cached
         } else {
             json!({})
         };

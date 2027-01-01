@@ -97,3 +97,46 @@ async fn follow_builds_signed_activity() {
     // est acceptée et stockée dans l'outbox.
     assert!(result["id"].as_str().is_some());
 }
+
+
+#[tokio::test]
+async fn suggests_accounts_and_hashtags() {
+    let relay = spawn_relay().await;
+    let identity = IdentityKey::generate();
+    let mut alice = Client::register_async(&relay, "alice", identity)
+        .await
+        .unwrap();
+    let bob_identity = IdentityKey::generate();
+    let mut bob = Client::register_async(&relay, "bob", bob_identity)
+        .await
+        .unwrap();
+    bob.post("Bonjour #bonjour").await.unwrap();
+
+    let accounts = alice.suggest("@bo").await.unwrap();
+    assert_eq!(accounts["accounts"][0]["handle"], "@bob@127.0.0.1");
+
+    let tags = alice.suggest("#bon").await.unwrap();
+    assert_eq!(tags["hashtags"][0]["tag"], "bonjour");
+}
+
+#[tokio::test]
+async fn mention_post_builds_link_and_tag() {
+    let relay = spawn_relay().await;
+    let mut alice = Client::register_server(&relay, "alice").await.unwrap();
+    let _bob = Client::register_server(&relay, "bob").await.unwrap();
+
+    alice
+        .post("Salut @bob@127.0.0.1 et #bonjour")
+        .await
+        .unwrap();
+    let outbox = alice.outbox().await.unwrap();
+    let object = &outbox[0]["object"];
+    let content = object["content"].as_str().unwrap();
+    assert!(content.contains(&format!("href=\"{relay}/users/bob\"")));
+    assert!(content.contains("href=\"http://127.0.0.1:"));
+    let tags = object["tag"].as_array().unwrap();
+    assert!(tags.iter().any(|tag| tag["type"] == "Mention"
+        && tag["href"] == format!("{relay}/users/bob")));
+    assert!(tags.iter().any(|tag| tag["type"] == "Hashtag"
+        && tag["name"] == "#bonjour"));
+}

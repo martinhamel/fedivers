@@ -1,5 +1,5 @@
 const CACHE = 'fedivers-shell-__VERSION__';
-const BASE = '/app/';
+const BASE = '/';
 const ASSETS = [
   BASE,
   BASE + 'index.html',
@@ -10,6 +10,15 @@ const ASSETS = [
   BASE + 'pkg/fedivers_web.js',
   BASE + 'pkg/fedivers_web_bg.wasm',
 ];
+const SHELL_PATHS = new Set([
+  '/',
+  '/index.html',
+  '/manifest.json',
+  '/confirm.html',
+  '/icon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
+]);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -30,28 +39,21 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (
-    url.pathname === BASE + 'confirm.html' ||
-    url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/users/') ||
-    url.pathname.startsWith('/inbox') ||
-    url.pathname.startsWith('/objects/') ||
-    url.pathname.startsWith('/activities/')
-  ) {
-    return;
-  }
+  const isPkgAsset = url.pathname.startsWith('/pkg/');
+  if (!SHELL_PATHS.has(url.pathname) && !isPkgAsset) return;
+  if (url.pathname === '/confirm.html') return;
   event.respondWith(
-    caches.match(event.request).then((cached) => {
+    caches.match(event.request, { ignoreSearch: true }).then((cached) => {
       if (cached) return cached;
       return fetch(event.request)
         .then((response) => {
-          if (response.ok && url.pathname.startsWith(BASE)) {
+          if (response.ok && (SHELL_PATHS.has(url.pathname) || isPkgAsset)) {
             const copy = response.clone();
             caches.open(CACHE).then((cache) => cache.put(event.request, copy));
           }
           return response;
         })
-        .catch(() => caches.match(BASE + 'index.html'));
+        .catch(() => caches.match('/index.html'));
     })
   );
 });

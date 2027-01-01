@@ -377,7 +377,11 @@ pub(crate) fn notification_for_activity(
                 .iter()
                 .chain(addresses(object).iter())
                 .any(|address| address == &actor.id);
-            if tagged || addressed {
+            // Un message public qui cite simplement le destinataire dans `cc`
+            // sans balise Mention n'est pas une mention (certains logiciels de
+            // blog ajoutent les abonnés en cc à chaque article public).
+            let public = is_public(activity) || is_public(object);
+            if tagged || (!public && addressed) {
                 return Some(("mention".to_string(), Some(object_id)));
             }
             None

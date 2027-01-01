@@ -273,7 +273,7 @@ pub(crate) async fn email_login_request(
         )
         .map_err(|error| AppError::internal(error))?;
     let link = format!(
-        "{}/app/confirm.html?email_login={token}",
+        "{}/confirm.html?email_login={token}",
         state.config.base_url.trim_end_matches('/')
     );
     let body = format!(
@@ -322,7 +322,7 @@ pub(crate) async fn email_link_request(
         )
         .map_err(|error| AppError::internal(error))?;
     let link = format!(
-        "{}/app/confirm.html?email_link={token}",
+        "{}/confirm.html?email_link={token}",
         state.config.base_url.trim_end_matches('/')
     );
     let body = format!(

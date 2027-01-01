@@ -1119,6 +1119,408 @@ fn clipboard_image_files(event: &web_sys::ClipboardEvent) -> Vec<web_sys::File> 
     out
 }
 
+fn utf16_to_byte(text: &str, offset: u32) -> usize {
+    let mut units = 0u32;
+    for (index, ch) in text.char_indices() {
+        if units >= offset {
+            return index;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    text.len()
+}
+
+fn byte_to_utf16(text: &str, byte: usize) -> u32 {
+    let byte = byte.min(text.len());
+    text[..byte].encode_utf16().count() as u32
+}
+
+fn is_composer_token_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '@' | ':')
+}
+
+/// Repère le jeton `@compte` ou `#hashtag` sous le curseur. Pour les
+/// mentions, accepte aussi les espaces afin de chercher par nom affiché.
+fn composer_token_at(
+    text: &str,
+    cursor_utf16: u32,
+) -> Option<(u32, u32, char, String)> {
+    let cursor = utf16_to_byte(text, cursor_utf16);
+    let before = &text[..cursor];
+
+    // Hashtag : pas d'espace dans un tag.
+    let mut word_start = cursor;
+    for (index, ch) in before.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            word_start = index;
+        } else {
+            break;
+        }
+    }
+    if let Some(prefix) = before[..word_start].strip_suffix('#') {
+        let _ = prefix;
+        let query = before[word_start..].to_string();
+        let mut end = cursor;
+        for (index, ch) in text[cursor..].char_indices() {
+            if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+                end = cursor + index + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return Some((
+            byte_to_utf16(text, word_start - 1),
+            byte_to_utf16(text, end),
+            '#',
+            query,
+        ));
+    }
+
+    // Mention : le handle ou le nom affiché peut contenir des espaces.
+    let at = before.rfind('@')?;
+    if let Some(previous) = before[..at].chars().next_back() {
+        if previous.is_alphanumeric() || matches!(previous, '_' | '/' | ':' | '@') {
+            return None;
+        }
+    }
+    let query = before[at + 1..].to_string();
+    if query.ends_with(char::is_whitespace) || query.contains(['\n', '\r']) {
+        return None;
+    }
+    if query.chars().count() > 80 {
+        return None;
+    }
+    if !query.chars().all(|ch| {
+        ch.is_alphanumeric()
+            || ch.is_whitespace()
+            || matches!(ch, '_' | '-' | '.' | '\'' | '’' | '@' | ':')
+    }) {
+        return None;
+    }
+    let mut end = cursor;
+    for (index, ch) in text[cursor..].char_indices() {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '\'' | '’' | '@' | ':') {
+            end = cursor + index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((
+        byte_to_utf16(text, at),
+        byte_to_utf16(text, end),
+        '@',
+        query,
+    ))
+}
+
+fn composer_textarea_element() -> Option<web_sys::HtmlTextAreaElement> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id("composer-textarea")?
+        .dyn_into::<web_sys::HtmlTextAreaElement>()
+        .ok()
+}
+
+fn parse_px(value: &str) -> f64 {
+    value.trim().trim_end_matches("px").parse::<f64>().unwrap_or(0.0)
+}
+
+/// Calcule la position du curseur dans le textarea (coordonnées viewport),
+/// sa hauteur de ligne et la largeur disponible, via un miroir caché.
+fn composer_caret_viewport(
+    textarea: &web_sys::HtmlTextAreaElement,
+) -> Option<(f64, f64, f64, f64)> {
+    let window = web_sys::window()?;
+    let document = window.document()?;
+    let computed = window.get_computed_style(textarea).ok().flatten()?;
+    let mirror = document.create_element("div").ok()?.dyn_into::<web_sys::HtmlElement>().ok()?;
+    let mirror_style = mirror.style();
+    let properties = [
+        "box-sizing",
+        "border-top-width",
+        "border-right-width",
+        "border-bottom-width",
+        "border-left-width",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "font-style",
+        "font-variant",
+        "font-weight",
+        "font-stretch",
+        "font-size",
+        "line-height",
+        "font-family",
+        "text-align",
+        "text-transform",
+        "letter-spacing",
+        "word-spacing",
+        "text-indent",
+        "word-break",
+        "overflow-wrap",
+        "tab-size",
+        "white-space",
+    ];
+    for property in properties {
+        if let Ok(value) = computed.get_property_value(property) {
+            let _ = mirror_style.set_property(property, &value);
+        }
+    }
+    let _ = mirror_style.set_property("position", "absolute");
+    let _ = mirror_style.set_property("visibility", "hidden");
+    let _ = mirror_style.set_property("top", "0");
+    let _ = mirror_style.set_property("left", "-9999px");
+    let _ = mirror_style.set_property("height", "auto");
+    let _ = mirror_style.set_property("min-height", "0");
+    let _ = mirror_style.set_property("max-height", "none");
+    let _ = mirror_style.set_property("overflow", "hidden");
+    let _ = mirror_style.set_property("pointer-events", "none");
+    let _ = mirror_style.set_property("white-space", "pre-wrap");
+    let _ = mirror_style.set_property("overflow-wrap", "break-word");
+    let _ = mirror_style.set_property("word-wrap", "break-word");
+    let _ = mirror_style.set_property("width", &format!("{}px", textarea.offset_width()));
+
+    let value = textarea.value();
+    let selection = textarea
+        .selection_start()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| value.encode_utf16().count() as u32);
+    let cursor = utf16_to_byte(&value, selection);
+    let prefix = &value[..cursor];
+    mirror.set_text_content(Some(prefix));
+    let marker = document.create_element("span").ok()?.dyn_into::<web_sys::HtmlElement>().ok()?;
+    marker.set_text_content(Some("\u{200b}"));
+    mirror.append_child(&marker).ok()?;
+    document.body()?.append_child(&mirror).ok()?;
+
+    let border_top = parse_px(&computed.get_property_value("border-top-width").unwrap_or_default());
+    let border_left = parse_px(&computed.get_property_value("border-left-width").unwrap_or_default());
+    let font_size = parse_px(&computed.get_property_value("font-size").unwrap_or_default()).max(14.0);
+    let line_height = {
+        let height = marker.offset_height() as f64;
+        if height > 0.0 {
+            height
+        } else {
+            font_size * 1.25
+        }
+    };
+    let rect = textarea.get_bounding_client_rect();
+    let x = rect.left() + marker.offset_left() as f64 + border_left
+        - textarea.scroll_left() as f64;
+    let y = rect.top() + marker.offset_top() as f64 + border_top
+        - textarea.scroll_top() as f64;
+    let width = rect.width().clamp(240.0, 420.0);
+    let _ = mirror.remove();
+    Some((x, y, line_height, width))
+}
+
+/// Position de la liste de suggestions relativement à son ancre (sous le
+/// textarea) pour qu'elle apparaisse juste sous le curseur sans décaler la
+/// mise en page.
+fn composer_suggestion_position(
+    textarea: &web_sys::HtmlTextAreaElement,
+) -> Option<(f64, f64, f64)> {
+    let (x, y, line_height, width) = composer_caret_viewport(textarea)?;
+    let document = web_sys::window()?.document()?;
+    let anchor = document
+        .query_selector(".composer-suggestions-anchor")
+        .ok()
+        .flatten()?
+        .get_bounding_client_rect();
+    let mut left = x - anchor.left();
+    let max_left = anchor.width() - width - 4.0;
+    if left > max_left {
+        left = max_left.max(0.0);
+    }
+    let top = y + line_height + 2.0 - anchor.top();
+    Some((left, top, width))
+}
+
+fn cancel_composer_suggest_timer(timer: RwSignal<Option<i32>>) {
+    if let Some(id) = timer.get_untracked() {
+        timer.set(None);
+        if let Some(window) = web_sys::window() {
+            let _ = window.clear_timeout_with_handle(id);
+        }
+    }
+}
+
+fn clear_composer_suggestions(
+    timer: RwSignal<Option<i32>>,
+    generation: RwSignal<u32>,
+    set_kind: WriteSignal<Option<String>>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_index: WriteSignal<usize>,
+    set_range: WriteSignal<Option<(u32, u32)>>,
+) {
+    generation.update(|value| *value = value.wrapping_add(1));
+    cancel_composer_suggest_timer(timer);
+    set_kind.set(None);
+    set_items.set(Vec::new());
+    set_index.set(0);
+    set_range.set(None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_composer_suggestions(
+    text: &str,
+    cursor: u32,
+    session: Option<Session>,
+    timer: RwSignal<Option<i32>>,
+    generation: RwSignal<u32>,
+    set_kind: WriteSignal<Option<String>>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_index: WriteSignal<usize>,
+    set_range: WriteSignal<Option<(u32, u32)>>,
+) {
+    cancel_composer_suggest_timer(timer);
+    let Some((start, end, sigil, query)) = composer_token_at(text, cursor) else {
+        clear_composer_suggestions(
+            timer,
+            generation,
+            set_kind,
+            set_items,
+            set_index,
+            set_range,
+        );
+        return;
+    };
+    let Some(session) = session else {
+        clear_composer_suggestions(
+            timer,
+            generation,
+            set_kind,
+            set_items,
+            set_index,
+            set_range,
+        );
+        return;
+    };
+    let this_generation = generation.get_untracked().wrapping_add(1);
+    generation.set(this_generation);
+    set_kind.set(Some(sigil.to_string()));
+    set_range.set(Some((start, end)));
+    set_index.set(0);
+    set_items.set(Vec::new());
+    let full_query = format!("{sigil}{query}");
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        let session = session.clone();
+        let full_query = full_query.clone();
+        spawn_local(async move {
+            let result = async {
+                let mut client =
+                    Client::from_session(&session.relay, &session.actor, &session.token)?;
+                client.suggest(&full_query).await
+            }
+            .await;
+            if generation.get_untracked() != this_generation {
+                return;
+            }
+            match result {
+                Ok(value) => {
+                    let items = if sigil == '@' {
+                        value["accounts"].as_array().cloned().unwrap_or_default()
+                    } else {
+                        value["hashtags"].as_array().cloned().unwrap_or_default()
+                    };
+                    set_index.set(0);
+                    set_items.set(items);
+                }
+                Err(_) => set_items.set(Vec::new()),
+            }
+        });
+    });
+    if let Some(window) = web_sys::window() {
+        if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            180,
+        ) {
+            timer.set(Some(id));
+        }
+    }
+    callback.forget();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accept_composer_suggestion(
+    content: ReadSignal<String>,
+    set_content: WriteSignal<String>,
+    range: Option<(u32, u32)>,
+    sigil: char,
+    item: &Value,
+    timer: RwSignal<Option<i32>>,
+    generation: RwSignal<u32>,
+    set_kind: WriteSignal<Option<String>>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_index: WriteSignal<usize>,
+    set_range: WriteSignal<Option<(u32, u32)>>,
+) {
+    let Some((start, end)) = range else {
+        return;
+    };
+    let replacement = match sigil {
+        '@' => item["handle"]
+            .as_str()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default(),
+        '#' => {
+            let tag = item["tag"].as_str().unwrap_or("").trim_start_matches('#');
+            if tag.is_empty() {
+                return;
+            }
+            format!("#{tag}")
+        }
+        _ => return,
+    };
+    let text = content.get_untracked();
+    let start_byte = utf16_to_byte(&text, start);
+    let end_byte = utf16_to_byte(&text, end);
+    if start_byte > end_byte || end_byte > text.len() {
+        return;
+    }
+    let trailing_space = text[end_byte..]
+        .chars()
+        .next()
+        .map(char::is_whitespace)
+        .unwrap_or(true);
+    let insertion = if trailing_space {
+        replacement
+    } else {
+        format!("{replacement} ")
+    };
+    let mut updated = String::with_capacity(text.len() + insertion.len());
+    updated.push_str(&text[..start_byte]);
+    updated.push_str(&insertion);
+    updated.push_str(&text[end_byte..]);
+    let cursor = byte_to_utf16(&updated, start_byte + insertion.len());
+    set_content.set(updated);
+    clear_composer_suggestions(
+        timer,
+        generation,
+        set_kind,
+        set_items,
+        set_index,
+        set_range,
+    );
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if let Some(textarea) = composer_textarea_element() {
+            let _ = textarea.focus();
+            let _ = textarea.set_selection_range(cursor, cursor);
+        }
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            0,
+        );
+    }
+    callback.forget();
+}
+
 fn search_accounts(
     session: Option<Session>,
     query: String,
@@ -1248,7 +1650,7 @@ fn replace_app_url() {
             let path = window
                 .location()
                 .pathname()
-                .unwrap_or_else(|_| "/app/".to_string());
+                .unwrap_or_else(|_| "/".to_string());
             let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&path));
         }
     }
@@ -1966,6 +2368,150 @@ fn load_reactions(
     });
 }
 
+fn cancel_reaction_hover_timer(timer: RwSignal<Option<i32>>) {
+    if let Some(id) = timer.get_untracked() {
+        timer.set(None);
+        if let Some(window) = web_sys::window() {
+            let _ = window.clear_timeout_with_handle(id);
+        }
+    }
+}
+
+fn schedule_reaction_hover_hide(
+    timer: RwSignal<Option<i32>>,
+    set_kind: WriteSignal<Option<String>>,
+) {
+    cancel_reaction_hover_timer(timer);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        set_kind.set(None);
+        timer.set(None);
+    });
+    if let Some(window) = web_sys::window() {
+        if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            1_000,
+        ) {
+            timer.set(Some(id));
+        }
+    }
+    callback.forget();
+}
+
+fn load_reaction_hover(
+    session: RwSignal<Option<Session>>,
+    object: String,
+    kind: &'static str,
+    cache: Rc<RefCell<HashMap<String, Vec<Value>>>>,
+    set_kind: WriteSignal<Option<String>>,
+    set_items: WriteSignal<Vec<Value>>,
+    set_status: WriteSignal<String>,
+) {
+    set_kind.set(Some(kind.to_string()));
+    if let Some(items) = cache.borrow().get(kind).cloned() {
+        set_items.set(items);
+        set_status.set(String::new());
+        return;
+    }
+    let Some(stored) = session.get() else {
+        return;
+    };
+    set_items.set(Vec::new());
+    set_status.set("Chargement…".to_string());
+    spawn_local(async move {
+        let result = async {
+            let mut client = Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+            client.reactions(&object, kind).await
+        }
+        .await;
+        match result {
+            Ok(items) => {
+                cache.borrow_mut().insert(kind.to_string(), items.clone());
+                set_items.set(items);
+                set_status.set(String::new());
+            }
+            Err(error) => set_status.set(format!("Erreur : {error}")),
+        }
+    });
+}
+
+fn reaction_hover_panel(
+    kind: &'static str,
+    title: &'static str,
+    hover_kind: ReadSignal<Option<String>>,
+    hover_items: ReadSignal<Vec<Value>>,
+    hover_status: ReadSignal<String>,
+    open_profile: Callback<String>,
+    hide_timer: RwSignal<Option<i32>>,
+    set_kind: WriteSignal<Option<String>>,
+) -> impl IntoView {
+    view! {
+        {move || (hover_kind.get().as_deref() == Some(kind)).then(|| {
+            let items = hover_items.get();
+            let status = hover_status.get();
+            view! {
+                <div
+                    class="reaction-hover-card"
+                    on:click=|ev| ev.stop_propagation()
+                    on:mouseenter=move |_| cancel_reaction_hover_timer(hide_timer)
+                    on:mouseleave=move |_| schedule_reaction_hover_hide(
+                        hide_timer,
+                        set_kind,
+                    )
+                >
+                    <strong>{title}</strong>
+                    <p class="status">{status}</p>
+                    <div class="reaction-list">
+                        {items.into_iter().map(|item| {
+                            let actor = item["actor"].as_str().unwrap_or("").to_string();
+                            let handle = item["handle"].as_str().unwrap_or("").to_string();
+                            let name = item["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| handle.clone());
+                            let icon = item["icon"].as_str().map(str::to_string);
+                            let initial = handle
+                                .trim_start_matches('@')
+                                .chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string();
+                            let avatar = match icon {
+                                Some(src) => view! {
+                                    <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                }
+                                .into_any(),
+                                None => view! {
+                                    <span class="avatar avatar-fallback">{initial}</span>
+                                }
+                                .into_any(),
+                            };
+                            let actor_for_click = actor.clone();
+                            let open_profile = open_profile.clone();
+                            view! {
+                                <button
+                                    class="reaction-row"
+                                    data-account=actor_for_click.clone()
+                                    on:click=move |_| {
+                                        open_profile.run(actor_for_click.clone());
+                                    }
+                                >
+                                    {avatar}
+                                    <span class="who">
+                                        <span class="name">{name}</span>
+                                    </span>
+                                </button>
+                            }
+                        }).collect_view()}
+                    </div>
+                </div>
+            }
+        })}
+    }
+}
+
 #[component]
 fn PostMeta(
     object: Value,
@@ -2219,9 +2765,24 @@ fn PostMeta(
     let replies_object = object_id.clone();
     let shares_object = object_id.clone();
     let likes_object = object_id.clone();
+    let shares_hover_object = object_id.clone();
+    let likes_hover_object = object_id.clone();
     let visibility_detail = format!("Visibilité : {visibility}");
     let share_title = "Partages";
     let like_title = "Favoris";
+    let (hover_kind, set_hover_kind) = signal(None::<String>);
+    let (hover_items, set_hover_items) = signal(Vec::<Value>::new());
+    let (hover_status, set_hover_status) = signal(String::new());
+    let hover_cache = Rc::new(RefCell::new(HashMap::<String, Vec<Value>>::new()));
+    let shares_hover_cache = hover_cache.clone();
+    let likes_hover_cache = hover_cache;
+    let hover_hide_timer = RwSignal::new(None::<i32>);
+    let shares_enter_timer = hover_hide_timer;
+    let shares_leave_timer = hover_hide_timer;
+    let likes_enter_timer = hover_hide_timer;
+    let likes_leave_timer = hover_hide_timer;
+    let shares_panel_timer = hover_hide_timer;
+    let likes_panel_timer = hover_hide_timer;
 
     view! {
         <div class="post-stats" on:click=|ev| ev.stop_propagation()>
@@ -2248,56 +2809,114 @@ fn PostMeta(
                     format!("{value} réponse{}", if value > 1 { "s" } else { "" })
                 }}
             </button>
-            <button
-                class="stat-button"
-                on:click=move |_| load_reactions(
-                    session,
-                    shares_object.clone(),
+            <span
+                class="stat-hover-wrap"
+                on:mouseenter=move |_| {
+                    cancel_reaction_hover_timer(shares_enter_timer);
+                    load_reaction_hover(
+                        session,
+                        shares_hover_object.clone(),
+                        "shares",
+                        shares_hover_cache.clone(),
+                        set_hover_kind,
+                        set_hover_items,
+                        set_hover_status,
+                    );
+                }
+                on:mouseleave=move |_| {
+                    schedule_reaction_hover_hide(shares_leave_timer, set_hover_kind)
+                }
+            >
+                <button
+                    class="stat-button"
+                    on:click=move |_| load_reactions(
+                        session,
+                        shares_object.clone(),
+                        "shares",
+                        share_title,
+                        set_detail_open,
+                        set_detail_title,
+                        set_detail_items,
+                        set_detail_status,
+                    )
+                >
+                    {move || {
+                        let delta = if initially_boosted {
+                            if boosted.get() { 0 } else { -1 }
+                        } else if boosted.get() {
+                            1
+                        } else {
+                            0
+                        };
+                        let value = (shares as i64 + delta).max(0) as u64;
+                        format!("{value} partage{}", if value > 1 { "s" } else { "" })
+                    }}
+                </button>
+                {reaction_hover_panel(
                     "shares",
-                    share_title,
-                    set_detail_open,
-                    set_detail_title,
-                    set_detail_items,
-                    set_detail_status,
-                )
+                    "Partages",
+                    hover_kind,
+                    hover_items,
+                    hover_status,
+                    open_profile.clone(),
+                    shares_panel_timer,
+                    set_hover_kind,
+                )}
+            </span>
+            <span
+                class="stat-hover-wrap"
+                on:mouseenter=move |_| {
+                    cancel_reaction_hover_timer(likes_enter_timer);
+                    load_reaction_hover(
+                        session,
+                        likes_hover_object.clone(),
+                        "likes",
+                        likes_hover_cache.clone(),
+                        set_hover_kind,
+                        set_hover_items,
+                        set_hover_status,
+                    );
+                }
+                on:mouseleave=move |_| {
+                    schedule_reaction_hover_hide(likes_leave_timer, set_hover_kind)
+                }
             >
-                {move || {
-                    let delta = if initially_boosted {
-                        if boosted.get() { 0 } else { -1 }
-                    } else if boosted.get() {
-                        1
-                    } else {
-                        0
-                    };
-                    let value = (shares as i64 + delta).max(0) as u64;
-                    format!("{value} partage{}", if value > 1 { "s" } else { "" })
-                }}
-            </button>
-            <button
-                class="stat-button"
-                on:click=move |_| load_reactions(
-                    session,
-                    likes_object.clone(),
+                <button
+                    class="stat-button"
+                    on:click=move |_| load_reactions(
+                        session,
+                        likes_object.clone(),
+                        "likes",
+                        like_title,
+                        set_detail_open,
+                        set_detail_title,
+                        set_detail_items,
+                        set_detail_status,
+                    )
+                >
+                    {move || {
+                        let delta = if initially_liked {
+                            if liked.get() { 0 } else { -1 }
+                        } else if liked.get() {
+                            1
+                        } else {
+                            0
+                        };
+                        let value = (likes as i64 + delta).max(0) as u64;
+                        format!("{value} favori{}", if value > 1 { "s" } else { "" })
+                    }}
+                </button>
+                {reaction_hover_panel(
                     "likes",
-                    like_title,
-                    set_detail_open,
-                    set_detail_title,
-                    set_detail_items,
-                    set_detail_status,
-                )
-            >
-                {move || {
-                    let delta = if initially_liked {
-                        if liked.get() { 0 } else { -1 }
-                    } else if liked.get() {
-                        1
-                    } else {
-                        0
-                    };
-                    let value = (likes as i64 + delta).max(0) as u64;
-                    format!("{value} favori{}", if value > 1 { "s" } else { "" })
-                }}
-            </button>
+                    "Favoris",
+                    hover_kind,
+                    hover_items,
+                    hover_status,
+                    open_profile.clone(),
+                    likes_panel_timer,
+                    set_hover_kind,
+                )}
+            </span>
             {language.map(|language| {
                 let text = format!("Langue du message : {language}");
                 view! {
@@ -2997,6 +3616,20 @@ fn load_notifications(
     });
 }
 
+fn load_notifications_count(session: Option<Session>, set_unread: WriteSignal<u64>) {
+    let Some(stored) = session else {
+        set_unread.set(0);
+        return;
+    };
+    spawn_local(async move {
+        if let Ok(mut client) = Client::from_session(&stored.relay, &stored.actor, &stored.token) {
+            if let Ok(unread) = client.notifications_unread().await {
+                set_unread.set(unread);
+            }
+        }
+    });
+}
+
 fn scroll_to_top() {
     if let Some(window) = web_sys::window() {
         let _ = window.scroll_to_with_x_and_y(0.0, 0.0);
@@ -3031,6 +3664,13 @@ fn App() -> impl IntoView {
     let (composer_preview_mode, set_composer_preview_mode) = signal(false);
     let (composer_preview, set_composer_preview) = signal(None::<Value>);
     let (composer_preview_url, set_composer_preview_url) = signal(None::<String>);
+    let (composer_suggest_kind, set_composer_suggest_kind) = signal(None::<String>);
+    let (composer_suggest_items, set_composer_suggest_items) = signal(Vec::<Value>::new());
+    let (composer_suggest_index, set_composer_suggest_index) = signal(0usize);
+    let (composer_suggest_range, set_composer_suggest_range) = signal(None::<(u32, u32)>);
+    let (composer_suggest_pos, set_composer_suggest_pos) = signal(None::<(f64, f64, f64)>);
+    let composer_suggest_generation = RwSignal::new(0u32);
+    let composer_suggest_timer = RwSignal::new(None::<i32>);
     let (reply_to, set_reply_to) = signal(None::<String>);
     let (reply_actor, set_reply_actor) = signal(None::<String>);
     let (reply_handle, set_reply_handle) = signal(None::<String>);
@@ -3046,11 +3686,58 @@ fn App() -> impl IntoView {
     let (thread_status, set_thread_status) = signal(String::new());
     let (thread_pushed, set_thread_pushed) = signal(false);
     let (composer_open, set_composer_open) = signal(false);
+    Effect::new(move |_| {
+        if !composer_open.get() {
+            clear_composer_suggestions(
+                composer_suggest_timer,
+                composer_suggest_generation,
+                set_composer_suggest_kind,
+                set_composer_suggest_items,
+                set_composer_suggest_index,
+                set_composer_suggest_range,
+            );
+        }
+    });
+    // À l'ouverture du panneau d'édition (ou retour sur l'onglet Écrire),
+    // place le focus dans le champ et le curseur en fin de texte.
+    Effect::new(move |_| {
+        if !composer_open.get() || composer_preview_mode.get() {
+            return;
+        }
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            if let Some(textarea) = composer_textarea_element() {
+                let end = textarea.value().encode_utf16().count() as u32;
+                let _ = textarea.focus();
+                let _ = textarea.set_selection_range(end, end);
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                callback.as_ref().unchecked_ref(),
+                0,
+            );
+        }
+        callback.forget();
+    });
     let (search_open, set_search_open) = signal(false);
     let search_input_ref = NodeRef::<leptos::html::Input>::new();
     let (profile_open, set_profile_open) = signal(false);
     let (lightbox_images, set_lightbox_images) = signal(Vec::<(String, String)>::new());
     let (lightbox_index, set_lightbox_index) = signal(0usize);
+    let (lightbox_zoom, set_lightbox_zoom) = signal(1.0_f64);
+    let (lightbox_pan, set_lightbox_pan) = signal((0.0_f64, 0.0_f64));
+    let (lightbox_drag, set_lightbox_drag) = signal(None::<(f64, f64, f64, f64)>);
+    let lightbox_pointers = RwSignal::new(HashMap::<i32, (f64, f64)>::new());
+    let lightbox_pinch = RwSignal::new(None::<(f64, f64)>);
+    Effect::new(move |_| {
+        let _ = lightbox_images.get();
+        let _ = lightbox_index.get();
+        set_lightbox_zoom.set(1.0);
+        set_lightbox_pan.set((0.0, 0.0));
+        set_lightbox_drag.set(None);
+        lightbox_pointers.set(HashMap::new());
+        lightbox_pinch.set(None);
+    });
     let (view_open, set_view_open) = signal(false);
     let (view_actor, set_view_actor) = signal(None::<String>);
     let (view_data, set_view_data) = signal(None::<Value>);
@@ -3320,7 +4007,8 @@ fn App() -> impl IntoView {
             set_notifications_open.set(false);
             return;
         }
-        load_notifications(session.get(), set_notifications, set_notifications_unread);
+        set_notifications.set(Vec::new());
+        load_notifications_count(session.get(), set_notifications_unread);
     });
     Effect::new(move |_| {
         let Some(window) = web_sys::window() else {
@@ -3328,11 +4016,15 @@ fn App() -> impl IntoView {
         };
         let poll = Closure::<dyn FnMut()>::new(move || {
             if screen.get_untracked() == Screen::Unlocked {
-                load_notifications(
-                    session.get_untracked(),
-                    set_notifications,
-                    set_notifications_unread,
-                );
+                if notifications_open.get_untracked() {
+                    load_notifications(
+                        session.get_untracked(),
+                        set_notifications,
+                        set_notifications_unread,
+                    );
+                } else {
+                    load_notifications_count(session.get_untracked(), set_notifications_unread);
+                }
             }
         });
         let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
@@ -3798,7 +4490,7 @@ fn App() -> impl IntoView {
         });
         let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
             poll.as_ref().unchecked_ref(),
-            15_000,
+            10_000,
         );
         poll.forget();
     });
@@ -4530,10 +5222,94 @@ fn App() -> impl IntoView {
                 } else {
                     view! {
                         <label>{move || if edit_id.get().is_some() { "Modifier le message (Markdown)" } else { "Nouveau message (Markdown)" }} <textarea
+                            id="composer-textarea"
                             rows="9"
-                            placeholder="Quoi de neuf ? Colle une image ou écris en **Markdown**…"
+                            placeholder="Quoi de neuf ? Colle une image ou écris en **Markdown**… (@compte, #hashtag)"
                             prop:value=move || content.get()
-                            on:input=move |ev| set_content.set(event_target_value(&ev))
+                            on:input=move |ev| {
+                                let text = event_target_value(&ev);
+                                let textarea = ev
+                                    .target()
+                                    .and_then(|target| target.dyn_into::<web_sys::HtmlTextAreaElement>().ok());
+                                let cursor = textarea
+                                    .as_ref()
+                                    .and_then(|target| target.selection_start().ok().flatten())
+                                    .unwrap_or_else(|| text.encode_utf16().count() as u32);
+                                set_composer_suggest_pos.set(
+                                    textarea
+                                        .as_ref()
+                                        .and_then(composer_suggestion_position),
+                                );
+                                set_content.set(text.clone());
+                                request_composer_suggestions(
+                                    &text,
+                                    cursor,
+                                    session.get_untracked(),
+                                    composer_suggest_timer,
+                                    composer_suggest_generation,
+                                    set_composer_suggest_kind,
+                                    set_composer_suggest_items,
+                                    set_composer_suggest_index,
+                                    set_composer_suggest_range,
+                                );
+                            }
+                            on:keydown=move |ev| {
+                                let items = composer_suggest_items.get_untracked();
+                                if items.is_empty() || composer_suggest_kind.get_untracked().is_none() {
+                                    return;
+                                }
+                                let len = items.len();
+                                match ev.key().as_str() {
+                                    "ArrowDown" => {
+                                        ev.prevent_default();
+                                        set_composer_suggest_index.update(|index| {
+                                            *index = (*index + 1) % len;
+                                        });
+                                    }
+                                    "ArrowUp" => {
+                                        ev.prevent_default();
+                                        set_composer_suggest_index.update(|index| {
+                                            *index = if *index == 0 { len - 1 } else { *index - 1 };
+                                        });
+                                    }
+                                    "Enter" | "Tab" => {
+                                        ev.prevent_default();
+                                        let index = composer_suggest_index.get_untracked().min(len - 1);
+                                        let Some(item) = items.get(index).cloned() else {
+                                            return;
+                                        };
+                                        let sigil = composer_suggest_kind
+                                            .get_untracked()
+                                            .and_then(|kind| kind.chars().next())
+                                            .unwrap_or('@');
+                                        accept_composer_suggestion(
+                                            content,
+                                            set_content,
+                                            composer_suggest_range.get_untracked(),
+                                            sigil,
+                                            &item,
+                                            composer_suggest_timer,
+                                            composer_suggest_generation,
+                                            set_composer_suggest_kind,
+                                            set_composer_suggest_items,
+                                            set_composer_suggest_index,
+                                            set_composer_suggest_range,
+                                        );
+                                    }
+                                    "Escape" => {
+                                        ev.prevent_default();
+                                        clear_composer_suggestions(
+                                            composer_suggest_timer,
+                                            composer_suggest_generation,
+                                            set_composer_suggest_kind,
+                                            set_composer_suggest_items,
+                                            set_composer_suggest_index,
+                                            set_composer_suggest_range,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                             on:paste=move |ev| {
                                 let files = clipboard_image_files(&ev);
                                 if !files.is_empty() {
@@ -4547,6 +5323,132 @@ fn App() -> impl IntoView {
                                 }
                             }
                         ></textarea></label>
+                        <div class="composer-suggestions-anchor">
+                    {move || {
+                        let Some(kind) = composer_suggest_kind.get() else {
+                            return ().into_any();
+                        };
+                        let items = composer_suggest_items.get();
+                        if items.is_empty() {
+                            return ().into_any();
+                        }
+                        let active_index = composer_suggest_index.get();
+                        let sigil = kind.chars().next().unwrap_or('@');
+                        let style = composer_suggest_pos
+                            .get()
+                            .map(|(left, top, width)| {
+                                format!("left: {left}px; top: {top}px; width: {width}px;")
+                            })
+                            .unwrap_or_default();
+                        view! {
+                            <div class="composer-suggestions" role="listbox" style=style>
+                                {items.into_iter().enumerate().map(|(index, item)| {
+                                    let selected = index == active_index;
+                                    let item_for_click = item.clone();
+                                    let class = if selected {
+                                        "composer-suggestion active"
+                                    } else {
+                                        "composer-suggestion"
+                                    };
+                                    if sigil == '@' {
+                                        let actor = item["actor"].as_str().unwrap_or("").to_string();
+                                        let handle = item["handle"].as_str().unwrap_or(&actor).to_string();
+                                        let name = item["name"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|name| !name.is_empty())
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| handle.clone());
+                                        let icon = item["icon"].as_str().map(str::to_string);
+                                        let initial = handle
+                                            .trim_start_matches('@')
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('?')
+                                            .to_uppercase()
+                                            .to_string();
+                                        let avatar = match icon {
+                                            Some(src) => view! {
+                                                <img class="avatar" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                            }
+                                            .into_any(),
+                                            None => view! {
+                                                <span class="avatar avatar-fallback">{initial}</span>
+                                            }
+                                            .into_any(),
+                                        };
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=class
+                                                role="option"
+                                                aria-selected=selected.to_string()
+                                                on:mousedown=move |ev| ev.prevent_default()
+                                                on:click=move |_| accept_composer_suggestion(
+                                                    content,
+                                                    set_content,
+                                                    composer_suggest_range.get_untracked(),
+                                                    '@',
+                                                    &item_for_click,
+                                                    composer_suggest_timer,
+                                                    composer_suggest_generation,
+                                                    set_composer_suggest_kind,
+                                                    set_composer_suggest_items,
+                                                    set_composer_suggest_index,
+                                                    set_composer_suggest_range,
+                                                    )
+                                            >
+                                                {avatar}
+                                                <span class="who">
+                                                    <span class="name">{name}</span>
+                                                    <span class="handle">{handle}</span>
+                                                </span>
+                                            </button>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        let tag = item["tag"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|tag| !tag.is_empty())
+                                            .map(|tag| format!("#{}", tag.trim_start_matches('#')))
+                                            .unwrap_or_default();
+                                        let count = item["count"].as_u64().unwrap_or(0);
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class=class
+                                                role="option"
+                                                aria-selected=selected.to_string()
+                                                on:mousedown=move |ev| ev.prevent_default()
+                                                on:click=move |_| accept_composer_suggestion(
+                                                    content,
+                                                    set_content,
+                                                    composer_suggest_range.get_untracked(),
+                                                    '#',
+                                                    &item_for_click,
+                                                    composer_suggest_timer,
+                                                    composer_suggest_generation,
+                                                    set_composer_suggest_kind,
+                                                    set_composer_suggest_items,
+                                                    set_composer_suggest_index,
+                                                    set_composer_suggest_range,
+                                                    )
+                                            >
+                                                <span class="tag">{tag}</span>
+                                                <span class="count">
+                                                    {count} publication{if count > 1 { "s" } else { "" }}
+                                                </span>
+                                            </button>
+                                        }
+                                        .into_any()
+                                    }
+                                }).collect_view()}
+                            </div>
+                        }
+                        .into_any()
+                    }}
+                        </div>
                     }
                     .into_any()
                 }}
@@ -5849,7 +6751,24 @@ fn App() -> impl IntoView {
                 let prev_total = total;
                 let next_total = total;
                 Some(view! {
-                    <div class="lightbox" on:click=move |_| set_lightbox_images.set(Vec::new())>
+                    <div
+                        class="lightbox"
+                        on:click=move |_| set_lightbox_images.set(Vec::new())
+                        on:wheel=move |ev: web_sys::WheelEvent| {
+                            ev.prevent_default();
+                            ev.stop_propagation();
+                            let delta = ev.delta_y();
+                            if delta == 0.0 {
+                                return;
+                            }
+                            let factor = if delta < 0.0 { 1.12 } else { 0.89 };
+                            let next = (lightbox_zoom.get_untracked() * factor).clamp(1.0, 5.0);
+                            set_lightbox_zoom.set(next);
+                            if next <= 1.001 {
+                                set_lightbox_pan.set((0.0, 0.0));
+                            }
+                        }
+                    >
                         {if total > 1 {
                             Some(view! {
                                 <button
@@ -5857,6 +6776,7 @@ fn App() -> impl IntoView {
                                     aria-label="Image précédente"
                                     on:click=move |ev| {
                                         ev.stop_propagation();
+                                        lightbox_pointers.set(HashMap::new());
                                         set_lightbox_index.update(|index| {
                                             *index = if *index == 0 { prev_total - 1 } else { *index - 1 };
                                         });
@@ -5869,8 +6789,152 @@ fn App() -> impl IntoView {
                             None
                         }}
                         <figure on:click=|ev| ev.stop_propagation()>
-                            <img src=url alt=alt />
-                            <figcaption>{format!("{caption} — {} / {total}", index + 1)}</figcaption>
+                            <div
+                                class="lightbox-stage"
+                                class:zoomed=move || (lightbox_zoom.get() > 1.001)
+                                on:pointerdown=move |ev: web_sys::PointerEvent| {
+                                    if ev.pointer_type() == "mouse" && ev.button() != 0 {
+                                        return;
+                                    }
+                                    let id = ev.pointer_id();
+                                    let x = ev.client_x() as f64;
+                                    let y = ev.client_y() as f64;
+                                    lightbox_pointers.update(|map| {
+                                        map.insert(id, (x, y));
+                                    });
+                                    let count = lightbox_pointers.with_untracked(|map| map.len());
+                                    if count >= 2 {
+                                        let values: Vec<(f64, f64)> = lightbox_pointers
+                                            .with_untracked(|map| map.values().copied().collect());
+                                        let dx = values[0].0 - values[1].0;
+                                        let dy = values[0].1 - values[1].1;
+                                        let distance = (dx * dx + dy * dy).sqrt().max(1.0);
+                                        if lightbox_pinch.with_untracked(|pinch| pinch.is_none()) {
+                                            lightbox_pinch.set(Some((
+                                                distance,
+                                                lightbox_zoom.get_untracked(),
+                                            )));
+                                        }
+                                        set_lightbox_drag.set(None);
+                                    } else if lightbox_zoom.get_untracked() > 1.001 {
+                                        let (px, py) = lightbox_pan.get_untracked();
+                                        set_lightbox_drag.set(Some((x, y, px, py)));
+                                    }
+                                }
+                                on:pointermove=move |ev: web_sys::PointerEvent| {
+                                    let id = ev.pointer_id();
+                                    if !lightbox_pointers
+                                        .with_untracked(|map| map.contains_key(&id))
+                                    {
+                                        return;
+                                    }
+                                    let x = ev.client_x() as f64;
+                                    let y = ev.client_y() as f64;
+                                    lightbox_pointers.update(|map| {
+                                        map.insert(id, (x, y));
+                                    });
+                                    let count = lightbox_pointers.with_untracked(|map| map.len());
+                                    if count >= 2 {
+                                        let values: Vec<(f64, f64)> = lightbox_pointers
+                                            .with_untracked(|map| map.values().copied().collect());
+                                        let dx = values[0].0 - values[1].0;
+                                        let dy = values[0].1 - values[1].1;
+                                        let distance = (dx * dx + dy * dy).sqrt().max(1.0);
+                                        if let Some((start_distance, start_zoom)) =
+                                            lightbox_pinch.get_untracked()
+                                        {
+                                            let next = (start_zoom * distance / start_distance)
+                                                .clamp(1.0, 5.0);
+                                            set_lightbox_zoom.set(next);
+                                            if next <= 1.001 {
+                                                set_lightbox_pan.set((0.0, 0.0));
+                                            }
+                                        }
+                                    } else if let Some((sx, sy, px, py)) =
+                                        lightbox_drag.get_untracked()
+                                    {
+                                        set_lightbox_pan
+                                            .set((px + (x - sx), py + (y - sy)));
+                                    }
+                                }
+                                on:pointerup=move |ev: web_sys::PointerEvent| {
+                                    let id = ev.pointer_id();
+                                    lightbox_pointers.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    let remaining = lightbox_pointers.with_untracked(|map| map.len());
+                                    if remaining < 2 {
+                                        lightbox_pinch.set(None);
+                                    }
+                                    if remaining == 0 {
+                                        set_lightbox_drag.set(None);
+                                    } else if lightbox_zoom.get_untracked() > 1.001 {
+                                        if let Some((x, y)) = lightbox_pointers
+                                            .with_untracked(|map| map.values().next().copied())
+                                        {
+                                            let (px, py) = lightbox_pan.get_untracked();
+                                            set_lightbox_drag.set(Some((x, y, px, py)));
+                                        }
+                                    }
+                                }
+                                on:pointercancel=move |ev: web_sys::PointerEvent| {
+                                    let id = ev.pointer_id();
+                                    lightbox_pointers.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    let remaining = lightbox_pointers.with_untracked(|map| map.len());
+                                    if remaining < 2 {
+                                        lightbox_pinch.set(None);
+                                    }
+                                    if remaining == 0 {
+                                        set_lightbox_drag.set(None);
+                                    }
+                                }
+                                on:pointerleave=move |ev: web_sys::PointerEvent| {
+                                    let id = ev.pointer_id();
+                                    lightbox_pointers.update(|map| {
+                                        map.remove(&id);
+                                    });
+                                    let remaining = lightbox_pointers.with_untracked(|map| map.len());
+                                    if remaining < 2 {
+                                        lightbox_pinch.set(None);
+                                    }
+                                    if remaining == 0 {
+                                        set_lightbox_drag.set(None);
+                                    }
+                                }
+                            >
+                                <img
+                                    src=url
+                                    alt=alt
+                                    draggable="false"
+                                    style=move || {
+                                        let zoom = lightbox_zoom.get();
+                                        let (x, y) = lightbox_pan.get();
+                                        format!("transform: translate({x}px, {y}px) scale({zoom});")
+                                    }
+                                    on:dblclick=move |ev| {
+                                        ev.stop_propagation();
+                                        if lightbox_zoom.get_untracked() > 1.001 {
+                                            set_lightbox_zoom.set(1.0);
+                                            set_lightbox_pan.set((0.0, 0.0));
+                                        } else {
+                                            set_lightbox_zoom.set(2.5);
+                                            set_lightbox_pan.set((0.0, 0.0));
+                                        }
+                                    }
+                                />
+                            </div>
+                            <figcaption>
+                                {move || {
+                                    let zoom = lightbox_zoom.get();
+                                    if zoom > 1.001 {
+                                        format!("{caption} — {} / {total} — {:.0} %", index + 1, zoom * 100.0)
+                                    } else {
+                                        format!("{caption} — {} / {total}", index + 1)
+                                    }
+                                }}
+                            </figcaption>
                         </figure>
                         {if total > 1 {
                             Some(view! {
@@ -5879,6 +6943,7 @@ fn App() -> impl IntoView {
                                     aria-label="Image suivante"
                                     on:click=move |ev| {
                                         ev.stop_propagation();
+                                        lightbox_pointers.set(HashMap::new());
                                         set_lightbox_index.update(|index| {
                                             *index = if *index + 1 >= next_total { 0 } else { *index + 1 };
                                         });
@@ -5890,6 +6955,46 @@ fn App() -> impl IntoView {
                         } else {
                             None
                         }}
+                        <div class="lightbox-tools" on:click=|ev| ev.stop_propagation()>
+                            <button
+                                type="button"
+                                title="Zoom arrière"
+                                aria-label="Zoom arrière"
+                                disabled=move || (lightbox_zoom.get() <= 1.001)
+                                on:click=move |_| {
+                                    let next = (lightbox_zoom.get_untracked() / 1.5).clamp(1.0, 5.0);
+                                    set_lightbox_zoom.set(next);
+                                    if next <= 1.001 {
+                                        set_lightbox_pan.set((0.0, 0.0));
+                                    }
+                                }
+                            >
+                                "−"
+                            </button>
+                            <button
+                                type="button"
+                                title="Réinitialiser le zoom"
+                                aria-label="Réinitialiser le zoom"
+                                on:click=move |_| {
+                                    set_lightbox_zoom.set(1.0);
+                                    set_lightbox_pan.set((0.0, 0.0));
+                                }
+                            >
+                                {move || format!("{:.0} %", lightbox_zoom.get() * 100.0)}
+                            </button>
+                            <button
+                                type="button"
+                                title="Zoom avant"
+                                aria-label="Zoom avant"
+                                disabled=move || (lightbox_zoom.get() >= 4.999)
+                                on:click=move |_| {
+                                    let next = (lightbox_zoom.get_untracked() * 1.5).clamp(1.0, 5.0);
+                                    set_lightbox_zoom.set(next);
+                                }
+                            >
+                                "+"
+                            </button>
+                        </div>
                         <button
                             class="thread-close"
                             on:click=move |ev| {
@@ -6229,8 +7334,9 @@ fn App() -> impl IntoView {
 }
 
 const CSS: &str = r#"
-:root { color-scheme: light dark; --thread-line: #c2ad95; }
+:root { color-scheme: light dark; --thread-line: #c2ad95; --thread-indent: 1rem; --thread-rail: 1rem; }
 * { box-sizing: border-box; }
+img, video, iframe { max-width: 100%; }
 body {
   margin: 0; min-height: 100vh; background: #f6f3ee; color: #1f1b16;
   font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -6285,7 +7391,7 @@ body {
 .notif-dot { width: .55rem; height: .55rem; border-radius: 50%; background: #8a4b1f; flex: none; margin-top: .35rem; }
 .reply-target { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; padding: .45rem .6rem; margin-bottom: .6rem; border-radius: 8px; background: #f3e7da; color: #8a4b1f; font-size: .82rem; }
 .reply-target button { padding: .2rem .45rem; font-size: .75rem; }
-.sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-height: 80vh; overflow: auto; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
+.sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-width: calc(100vw - 1.5rem); min-width: 0; max-height: 80vh; overflow-y: auto; overflow-x: hidden; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 #composer-sheet textarea { min-height: 11rem; resize: vertical; }
 .sheet-close {
   position: sticky; top: .1rem; z-index: 6;
@@ -6300,6 +7406,25 @@ body {
 .composer-preview { min-height: 4.2rem; padding: .65rem .75rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #fff; }
 .composer-preview .post-content p:first-child { margin-top: 0; }
 .composer-preview .post-content p:last-child { margin-bottom: 0; }
+.composer-suggestions-anchor { position: relative; height: 0; z-index: 8; }
+.composer-suggestions {
+  position: absolute; margin: 0;
+  border: 1px solid #e4dbcf; border-radius: 10px;
+  background: #fffdf9; overflow: hidden; max-height: 14rem; overflow-y: auto;
+  box-shadow: 0 14px 34px rgb(0 0 0 / 22%);
+}
+.composer-suggestion {
+  display: flex; align-items: center; gap: .55rem; width: 100%;
+  border: 0; border-radius: 0; background: transparent; padding: .45rem .65rem;
+  text-align: left; color: inherit; cursor: pointer;
+}
+.composer-suggestion:hover, .composer-suggestion.active { background: #f3e7da; }
+.composer-suggestion .avatar { width: 1.6rem; height: 1.6rem; flex: none; }
+.composer-suggestion .who { display: flex; flex-direction: column; min-width: 0; }
+.composer-suggestion .name { font-weight: 600; }
+.composer-suggestion .handle { color: #7a6a58; font-size: .85rem; overflow: hidden; text-overflow: ellipsis; }
+.composer-suggestion .tag { font-weight: 600; }
+.composer-suggestion .count { color: #7a6a58; font-size: .82rem; margin-left: auto; }
 .composer-upload {
   position: relative; display: inline-flex; align-items: center; gap: .35rem;
   width: fit-content; margin: .45rem 0 .3rem; padding: .35rem .65rem;
@@ -6422,8 +7547,21 @@ summary { cursor: pointer; }
 .post-stats button { padding: .25rem .55rem; font-size: .78rem; }
 .post-stats .stat-button { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
 .post-stats .stat-button:hover { color: #8a4b1f; text-decoration: underline; }
+.stat-hover-wrap { position: relative; display: inline-flex; }
+.reaction-hover-card {
+  position: absolute; left: 0; bottom: calc(100% + .45rem); z-index: 55;
+  width: min(20rem, calc(100vw - 2rem)); max-height: 18rem; overflow: auto;
+  padding: .65rem .75rem; border: 1px solid #e4dbcf; border-radius: 12px;
+  background: #fffdf9; color: #1f1b16; box-shadow: 0 16px 40px rgb(0 0 0 / 24%);
+}
+.reaction-hover-card .status { min-height: 0; margin: .25rem 0 0; }
+.reaction-hover-card .status:empty { display: none; }
+.reaction-hover-card .reaction-list { margin-top: .35rem; }
+.reaction-hover-card .reaction-row { padding: .35rem 0; }
+.reaction-hover-card .reaction-row .avatar { width: 1.6rem; height: 1.6rem; }
+.reaction-hover-card .reaction-row .name { font-size: .88rem; }
 .meta-overlay { position: fixed; inset: 0; z-index: 35; display: flex; align-items: center; justify-content: center; padding: 1rem; background: rgb(31 27 22 / 45%); }
-.meta-panel { width: 100%; max-width: 26rem; max-height: 55vh; overflow: auto; padding: .8rem .9rem 1rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.meta-panel { width: 100%; max-width: min(26rem, 100%); min-width: 0; max-height: 55vh; overflow-y: auto; overflow-x: hidden; padding: .8rem .9rem 1rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .meta-panel .thread-head h2 { font-size: 1.05rem; }
 .meta-panel .reaction-row { padding: .35rem 0; }
 .meta-panel .reaction-row .avatar { width: 1.6rem; height: 1.6rem; }
@@ -6472,7 +7610,9 @@ summary { cursor: pointer; }
 .author-name { color: #1f1b16; font-weight: 700; }
 .author-handle { color: #8a4b1f; font-size: .85em; font-weight: 500; margin-left: .35rem; }
 .author:hover { text-decoration: underline; }
-.post-content { overflow-wrap: anywhere; }
+.post-content { overflow-wrap: anywhere; min-width: 0; }
+.post-content pre { max-width: 100%; overflow-x: auto; }
+.post-content table { display: block; max-width: 100%; overflow-x: auto; }
 .post-content a.mention-link { display: inline-flex; align-items: center; gap: .25rem; padding: .02rem .4rem .02rem .12rem; border-radius: 999px; background: #f3e7da; text-decoration: none; vertical-align: baseline; }
 .mention-avatar { width: 1.15em; height: 1.15em; border-radius: 50%; object-fit: cover; flex: none; display: inline-block; }
 .mention-name { font-weight: 600; }
@@ -6494,21 +7634,40 @@ summary { cursor: pointer; }
 .thread-summary-text { display: flex; flex-direction: column; min-width: 0; gap: .05rem; }
 .thread-summary-text strong { font-size: .82rem; }
 .thread-summary-excerpt { color: #6b5a48; font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thread-overlay { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow: auto; background: rgb(31 27 22 / 45%); }
+.thread-overlay { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow-y: auto; overflow-x: hidden; background: rgb(31 27 22 / 45%); }
 .thread-overlay.above-profile { z-index: 28; }
-.thread-panel { width: 100%; max-width: 44rem; max-height: calc(100vh - 8rem); overflow: auto; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.thread-panel { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 8rem); overflow-y: auto; overflow-x: hidden; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .thread-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
-.thread-head h2 { margin: 0; font-size: 1.25rem; }
-.lightbox { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 2.5rem 3.5rem; background: rgb(0 0 0 / 88%); }
-.lightbox figure { margin: 0; max-width: 94vw; max-height: 90vh; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
-.lightbox img { max-width: 100%; max-height: 82vh; width: auto; height: auto; object-fit: contain; border-radius: 8px; background: #111; }
+.thread-head h2 { margin: 0; font-size: 1.25rem; min-width: 0; overflow-wrap: anywhere; }
+.lightbox { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 2.5rem 3.5rem; overflow: hidden; background: rgb(0 0 0 / 88%); }
+.lightbox figure { margin: 0; width: min(94vw, 100%); max-height: 90vh; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
+.lightbox-stage {
+  width: 100%; max-width: 94vw; height: 82vh; max-height: 82vh;
+  display: flex; align-items: center; justify-content: center;
+  overflow: hidden; touch-action: none; user-select: none; cursor: zoom-in;
+}
+.lightbox-stage.zoomed { cursor: grab; }
+.lightbox-stage.zoomed:active { cursor: grabbing; }
+.lightbox img {
+  max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain;
+  border-radius: 8px; background: #111; will-change: transform;
+  transform-origin: center center; transition: transform .12s ease-out;
+}
+.lightbox-stage.zoomed img { transition: none; }
 .lightbox figcaption { color: #f0e8dc; font-size: .85rem; text-align: center; }
+.lightbox-tools {
+  position: fixed; left: 1rem; top: calc(.8rem + env(safe-area-inset-top)); z-index: 41;
+  display: flex; gap: .35rem; padding: .3rem; border-radius: 999px;
+  background: rgb(0 0 0 / 55%);
+}
+.lightbox-tools button { min-width: 2.4rem; padding: .45rem .65rem; border-radius: 999px; border: 1px solid rgb(255 255 255 / 25%); background: rgb(255 255 255 / 14%); color: #fff; font-weight: 600; }
+.lightbox-tools button:disabled { opacity: .4; }
 .lightbox-nav { position: fixed; top: 50%; transform: translateY(-50%); z-index: 41; width: 2.8rem; height: 2.8rem; border-radius: 50%; border: 0; background: rgb(255 255 255 / 18%); color: #fff; font-size: 1.9rem; line-height: 1; }
 .lightbox-nav.prev { left: 1rem; }
 .lightbox-nav.next { right: 1rem; }
 .lightbox .thread-close { z-index: 41; }
-.profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow: auto; background: rgb(31 27 22 / 45%); }
-.profile-view-card { width: 100%; max-width: 44rem; max-height: calc(100vh - 7.5rem); overflow: auto; margin: 0; }
+.profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow-y: auto; overflow-x: hidden; background: rgb(31 27 22 / 45%); }
+.profile-view-card { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 7.5rem); overflow-y: auto; overflow-x: hidden; margin: 0; }
 .share-item { margin-bottom: .7rem; }
 .profile-close { margin: 0 1.1rem 1rem; }
 .profile-stats { display: flex; gap: 1rem; flex-wrap: wrap; padding: 0 1.1rem .6rem; color: #7a6a58; font-size: .82rem; }
@@ -6565,12 +7724,14 @@ summary { cursor: pointer; }
 /* Le rail s'arrête au connecteur du dernier enfant pour ne pas prolonger
    une ligne dans le vide sous la dernière réponse. */
 .thread-node.has-children > .thread-post::before {
-  content: ""; position: absolute; left: 1rem; top: 2.95rem; bottom: 0;
+  content: ""; position: absolute; left: calc(var(--thread-rail) - 1px); top: 2.95rem; bottom: 0;
   width: 2px; background: var(--thread-line);
 }
 .thread-node.collapsed.has-children > .thread-post::before { display: none; }
 .thread-children > .thread-node::before {
-  content: ""; position: absolute; left: -1.4rem; top: 0; bottom: 0;
+  content: ""; position: absolute;
+  left: calc(var(--thread-rail) - var(--thread-indent) - 1px);
+  top: 0; bottom: 0;
   width: 2px; background: var(--thread-line);
 }
 .thread-children > .thread-node:last-child::before {
@@ -6584,11 +7745,14 @@ summary { cursor: pointer; }
   background: #fffdf9; color: #8a4b1f; font-size: .8rem; cursor: pointer;
 }
 .thread-collapse:hover { border-color: #8a4b1f; }
-.thread-children { margin-left: 2.4rem; }
+.thread-children { margin-left: var(--thread-indent); }
 .thread-children.collapsed { display: none; }
 .thread-children > .thread-node::after {
-  content: ""; position: absolute; left: -1.4rem; top: 1.15rem;
-  width: 1.4rem; height: 2px; background: var(--thread-line);
+  content: ""; position: absolute;
+  left: calc(var(--thread-rail) - var(--thread-indent) - 1px);
+  top: 1.15rem;
+  width: calc(var(--thread-indent) - var(--thread-rail) + 3px);
+  height: 2px; background: var(--thread-line);
 }
 .thread-post.focus { background: #f7eadc; border-radius: 10px; box-shadow: none; }
 .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); align-items: start; gap: .45rem; margin-top: .65rem; }
@@ -6624,7 +7788,10 @@ summary { cursor: pointer; }
   .bottom-nav { background: rgb(18 16 14 / 96%); border-color: #3a332c; }
   .bottom-nav button { color: #c9b8a4; }
   .profile-banner.placeholder { background-image: linear-gradient(120deg, #2a241e, #45372a); }
-  .quote-card, .link-preview, .pair-code, .youtube-card, .account-hover-card, .thread-summary, .relation-popover, .composer-attachment { background: #24201b; border-color: #3a332c; }
+  .quote-card, .link-preview, .pair-code, .youtube-card, .account-hover-card, .thread-summary, .relation-popover, .composer-attachment, .reaction-hover-card, .composer-suggestions { background: #24201b; border-color: #3a332c; }
+  .composer-suggestion:hover, .composer-suggestion.active { background: #332820; }
+  .composer-suggestion .handle, .composer-suggestion .count { color: #c9b8a4; }
+  .reaction-hover-card { color: #f0e9df; }
   .composer-attachment img { background: #12100e; }
   .composer-upload, .composer-remove { background: #24201b; border-color: #4a4036; color: #f0e9df; }
   .account-hover-card, .relation-popover { color: #f0e9df; }

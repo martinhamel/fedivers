@@ -138,6 +138,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS timeline_cache_local_published
+    ON timeline_cache (local_id, published DESC);
+
 CREATE TABLE IF NOT EXISTS notifications (
     local_id   TEXT NOT NULL,
     id         TEXT NOT NULL,
@@ -1167,6 +1170,23 @@ impl Db {
         Ok(messages)
     }
 
+    pub fn hashtag_suggestions(&self, prefix: &str, limit: usize) -> Result<Vec<(String, u64)>> {
+        let conn = self.conn()?;
+        let pattern = format!("{}%", prefix.to_lowercase());
+        let mut stmt = conn.prepare(
+            "SELECT tag, count(*) FROM message_tags WHERE tag LIKE ?1
+             GROUP BY tag ORDER BY count(*) DESC, tag ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn hashtag_counts(&self, needle: &str) -> Result<Vec<(String, u64)>> {
         let conn = self.conn()?;
         let pattern = format!("%{}%", needle.to_lowercase());
@@ -1666,6 +1686,16 @@ impl Db {
         item: &Value,
     ) -> Result<()> {
         let conn = self.conn()?;
+        let already_cached: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM timeline_cache WHERE local_id = ?1 AND object_id = ?2
+             )",
+            params![local_id, object_id],
+            |row| row.get(0),
+        )?;
+        if already_cached {
+            return Ok(());
+        }
         conn.execute(
             "INSERT OR REPLACE INTO timeline_cache (local_id, object_id, published, json)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1686,6 +1716,18 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    pub fn timeline_object_ids(&self, local_id: &str) -> Result<HashSet<String>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT object_id FROM timeline_cache WHERE local_id = ?1")?;
+        let rows = stmt.query_map(params![local_id], |row| row.get::<_, String>(0))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row?);
+        }
+        Ok(ids)
     }
 
     pub fn load_timeline_items(&self, local_id: &str, limit: usize) -> Result<Vec<Value>> {

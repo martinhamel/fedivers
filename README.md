@@ -8,7 +8,7 @@ par lien de confirmation DeltaChat/courriel. Tout l'état du serveur est
 activités outbox/inbox, profils d'abonnés distants, cache d'objets distants,
 anciennes URLs importées et aperçus Open Graph.
 
-Déploiement de production : <https://fedivers.veloinfo.quebec/app/>.
+Déploiement de production : <https://fedivers.veloinfo.quebec/>.
 
 ## Organisation du dépôt
 
@@ -46,7 +46,7 @@ Déploiement de production : <https://fedivers.veloinfo.quebec/app/>.
    chemin sert le document ActivityPub JSON aux clients (négociation selon
    `Accept`).
 
-PWA : <https://fedivers.veloinfo.quebec/app/> — création de compte côté
+PWA : <https://fedivers.veloinfo.quebec/> — création de compte côté
 serveur, connexion par lien **DeltaChat/courriel**, publication en
 **Markdown**, abonnements par recherche, timeline d'accueil, **fils de
 discussion**, images/avatars et **profil** (nom, description, avatar, image de
@@ -54,7 +54,7 @@ fond), synchronisé entre appareils via le serveur.
 Build : `./scripts/build-web.sh`.
 
 Connexion : demande un lien depuis la PWA ; le message DeltaChat/courriel
-contient le lien (`/app/confirm.html`) **et** un code de confirmation. La page
+contient le lien (`/confirm.html`) **et** un code de confirmation. La page
 de confirmation valide le lien, écrit la confirmation (acteur + jeton de
 session) dans `localStorage`, puis se ferme. La fenêtre d'origine poll
 `localStorage` toutes les 600 ms et ouvre la session automatiquement ; sur un

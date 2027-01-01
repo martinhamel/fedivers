@@ -11,7 +11,7 @@ Internet
    ▼
 nginx hôte (veloinfo.quebec, keycloak, matomo…)
    ├─ /users/{nom} (navigateur) ──► fedivers-profile.html (statique)
-   ├─ /app/, /, /users/* (ActivityPub), /api/*, /ap/*, /inbox, /media/*
+   ├─ / (PWA), /users/* (ActivityPub), /api/*, /ap/*, /inbox, /media/*
    │                                 └─ proxy_pass http://127.0.0.1:8443
    ▼
 conteneur fedivers-server (SQLite WAL dans le volume fedivers-data)
@@ -94,7 +94,7 @@ ssh fedora@veloinfo.quebec \
      tar czf /backup/relay-data.tgz -C /data .'
 ```
 
-## PWA `/app/`
+## PWA `/`
 
 Build local :
 
@@ -113,33 +113,44 @@ ssh fedora@veloinfo.quebec '
 '
 ```
 
-Le vhost contient déjà :
+Le vhost sert la PWA à la racine `/` et redirige l'ancienne URL `/app` (ainsi
+que `/app/*`) vers `/` :
 
 ```nginx
-location = /app { return 301 /app/; }
-location /app/ {
-    root /usr/share/nginx/html;
-    try_files $uri $uri/ /app/index.html;
-    access_log off;
+location = /app { return 301 /$is_args$args; }
+location ^~ /app/ { rewrite ^/app/(.*)$ /$1 permanent; }
+location = / {
+    root /usr/share/nginx/html/app;
+    try_files /index.html =404;
+}
+location ^~ /pkg/ {
+    root /usr/share/nginx/html/app;
+    try_files $uri =404;
 }
 ```
+
+L'ancien service worker de scope `/app/` est remplacé par
+`deploy/server/nginx/fedivers-app-kill-sw.js` (copié dans
+`/usr/share/nginx/html/app-sw.js` via `location = /app/sw.js`) : il vide les
+caches, redirige les onglets ouverts vers `/` et se désinscrit.
 
 `/etc/nginx/mime.types` sert déjà `application/wasm`. Tests :
 
 ```sh
+curl -sSI https://fedivers.veloinfo.quebec/ | head -3
 curl -sSI https://fedivers.veloinfo.quebec/app/ | head -3
-curl -sSI https://fedivers.veloinfo.quebec/app/pkg/fedivers_web_bg.wasm | head -3
+curl -sSI https://fedivers.veloinfo.quebec/pkg/fedivers_web_bg.wasm | head -3
 ```
 
-PWA : <https://fedivers.veloinfo.quebec/app/>. Le compte et ses clés de
+PWA : <https://fedivers.veloinfo.quebec/>. Le compte et ses clés de
 signature sont sur le serveur ; la PWA ne conserve qu'un jeton de session.
 La connexion se fait par lien DeltaChat/courriel :
 
 1. La PWA demande un lien (`POST /api/auth/email/request`) ; le message
-   contient le lien `/app/confirm.html?email_login=<jeton>` **et** le code de
-   confirmation à 6 chiffres. Les liens `/app/?email_login=…` restent acceptés
-   par l'ancienne route de la PWA.
-2. La page autonome `confirm.html` (servie depuis `/app/confirm.html`, ignorée
+   contient le lien `/confirm.html?email_login=<jeton>` **et** le code de
+   confirmation à 6 chiffres. Les anciens liens `/app/confirm.html` et
+   `/app/?email_login=…` redirigent vers les nouveaux chemins.
+2. La page autonome `confirm.html` (servie depuis `/confirm.html`, ignorée
    par le cache du service worker) confirme auprès du serveur. Elle écrit
    `{email, actor, purpose, token}` dans
    `localStorage["fedivers-email-confirmed-<jeton>"]`, retire
@@ -184,14 +195,9 @@ nginx le fasse à sa place).
 
 ### Page d'accueil
 
-`/` sert `deploy/server/nginx/fedivers-index.html` (page statique minimale). La
-PWA est servie sur `/app/` (voir plus haut). Mise à jour :
-
-```sh
-scp deploy/server/nginx/fedivers-index.html fedora@veloinfo.quebec:/tmp/
-ssh fedora@veloinfo.quebec \
-  'sudo cp /tmp/fedivers-index.html /usr/share/nginx/html/fedivers-index.html'
-```
+`/` sert désormais la PWA (voir plus haut) ; `/app` et `/app/*` redirigent vers
+`/`. `deploy/server/nginx/fedivers-index.html` ne sert plus que de page de
+secours pour la configuration HTTP de bootstrap ACME.
 
 ### Page publique de profil
 

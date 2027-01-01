@@ -212,12 +212,12 @@ impl Client {
         Ok(())
     }
 
-    pub async fn post(&self, content: &str) -> Result<Value> {
+    pub async fn post(&mut self, content: &str) -> Result<Value> {
         self.post_with_attachments(content, &[]).await
     }
 
     pub async fn post_with_media(
-        &self,
+        &mut self,
         content: &str,
         media: Option<MediaRef<'_>>,
     ) -> Result<Value> {
@@ -228,20 +228,20 @@ impl Client {
     }
 
     pub async fn post_with_attachments(
-        &self,
+        &mut self,
         content: &str,
         media: &[MediaRef<'_>],
     ) -> Result<Value> {
         self.post_note(content, None, None, media).await
     }
 
-    pub async fn reply(&self, content: &str, parent: &str, parent_actor: &str) -> Result<Value> {
+    pub async fn reply(&mut self, content: &str, parent: &str, parent_actor: &str) -> Result<Value> {
         self.reply_with_attachments(content, parent, parent_actor, &[])
             .await
     }
 
     pub async fn reply_with_media(
-        &self,
+        &mut self,
         content: &str,
         parent: &str,
         parent_actor: &str,
@@ -260,7 +260,7 @@ impl Client {
     }
 
     pub async fn reply_with_attachments(
-        &self,
+        &mut self,
         content: &str,
         parent: &str,
         parent_actor: &str,
@@ -271,7 +271,7 @@ impl Client {
     }
 
     async fn post_note(
-        &self,
+        &mut self,
         content: &str,
         parent: Option<&str>,
         parent_actor: Option<&str>,
@@ -285,11 +285,53 @@ impl Client {
             Some(handle) if !content.contains(handle.as_str()) => format!("{handle} {content}"),
             _ => content.to_string(),
         };
+        let (body, mut tags, cc_mentions) = self
+            .prepare_note_content(&body, parent.zip(parent_actor))
+            .await;
         let html = crate::markdown::to_html(&body);
 
         let mut cc = vec![format!("{}/followers", self.actor)];
+        let mut seen_cc = std::collections::HashSet::new();
         if let Some(parent_actor) = parent_actor {
-            cc.push(parent_actor.to_string());
+            if seen_cc.insert(parent_actor.to_string()) {
+                cc.push(parent_actor.to_string());
+            }
+        }
+        for actor_id in cc_mentions {
+            if seen_cc.insert(actor_id.clone()) {
+                cc.push(actor_id);
+            }
+        }
+        if let (Some(parent), Some(parent_actor), Some(mention)) = (parent, parent_actor, mention) {
+            if !tags.iter().any(|tag| {
+                tag["type"].as_str() == Some("Mention") && tag["href"].as_str() == Some(parent_actor)
+            }) {
+                tags.push(json!({
+                    "type": "Mention",
+                    "href": parent_actor,
+                    "name": mention,
+                }));
+            }
+            let mut note = json!({
+                "@context": [
+                    "https://www.w3.org/ns/activitystreams",
+                    "https://w3id.org/security/data-integrity/v2"
+                ],
+                "id": format!("{base}/objects/{}", new_id()),
+                "type": "Note",
+                "attributedTo": &self.actor,
+                "content": html,
+                "published": &published,
+                "inReplyTo": parent,
+                "to": [PUBLIC],
+                "cc": cc,
+            });
+            if !tags.is_empty() {
+                note["tag"] = Value::Array(tags);
+            }
+            add_attachments(&mut note, media);
+            self.sign(&mut note, &identity)?;
+            return self.finish_create(note, &base, &identity, &published).await;
         }
         let mut note = json!({
             "@context": [
@@ -304,16 +346,21 @@ impl Client {
             "to": [PUBLIC],
             "cc": cc,
         });
-        if let (Some(parent), Some(parent_actor), Some(mention)) = (parent, parent_actor, mention) {
-            note["inReplyTo"] = json!(parent);
-            note["tag"] = json!([{
-                "type": "Mention",
-                "href": parent_actor,
-                "name": mention,
-            }]);
+        if !tags.is_empty() {
+            note["tag"] = Value::Array(tags.drain(..).collect());
         }
         add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
+        self.finish_create(note, &base, &identity, &published).await
+    }
+
+    async fn finish_create(
+        &self,
+        note: Value,
+        base: &str,
+        identity: &str,
+        published: &str,
+    ) -> Result<Value> {
 
         let mut create = json!({
             "@context": [
@@ -481,6 +528,79 @@ impl Client {
             bail!("appairage : HTTP {status} — {text}");
         }
         serde_json::from_str(&text).context("réponse d'appairage invalide")
+    }
+
+    /// Transforme les `@compte@domaine` en liens Markdown et construit les
+    /// balises `Mention`/`Hashtag` ActivityPub correspondantes.
+    async fn prepare_note_content(
+        &mut self,
+        source: &str,
+        parent: Option<(&str, &str)>,
+    ) -> (String, Vec<Value>, Vec<String>) {
+        let base = self.origin().unwrap_or_default();
+        let mentions = scan_mentions(source);
+        let hashtags = scan_hashtags(source);
+        let mut resolved: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some((_, parent_actor)) = parent {
+            let handle = actor_address(parent_actor);
+            resolved.insert(handle.to_lowercase(), parent_actor.to_string());
+        }
+        for (_, _, handle) in &mentions {
+            let key = handle.to_lowercase();
+            if resolved.contains_key(&key) {
+                continue;
+            }
+            if let Ok(actor_id) = self.resolve(handle).await {
+                resolved.insert(key, actor_id);
+            }
+        }
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        let mut tags: Vec<Value> = Vec::new();
+        let mut seen_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cc: Vec<String> = Vec::new();
+        for (start, end, handle) in &mentions {
+            let Some(actor_id) = resolved.get(&handle.to_lowercase()) else {
+                continue;
+            };
+            replacements.push((*start, *end, format!("[{handle}]({actor_id})")));
+            if seen_tags.insert(actor_id.clone()) {
+                tags.push(json!({
+                    "type": "Mention",
+                    "href": actor_id,
+                    "name": handle,
+                }));
+            }
+            if !cc.contains(actor_id) {
+                cc.push(actor_id.clone());
+            }
+        }
+        for (start, end, tag) in &hashtags {
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(tag.to_lowercase().as_bytes()).collect();
+            let href = format!("{}/tags/{encoded}", base.trim_end_matches('/'));
+            replacements.push((*start, *end, format!("[#{tag}]({href})")));
+            if seen_tags.insert(format!("hashtag:{encoded}")) {
+                tags.push(json!({
+                    "type": "Hashtag",
+                    "href": href,
+                    "name": format!("#{tag}"),
+                }));
+            }
+        }
+        replacements.sort_by_key(|(start, _, _)| *start);
+        let mut out = String::with_capacity(source.len());
+        let mut position = 0;
+        for (start, end, replacement) in replacements {
+            if start < position || end > source.len() {
+                continue;
+            }
+            out.push_str(&source[position..start]);
+            out.push_str(&replacement);
+            position = end;
+        }
+        out.push_str(&source[position..]);
+        (out, tags, cc)
     }
 
     /// Résout un handle, une URL profil ou une URL d'acteur vers l'identifiant
@@ -819,6 +939,14 @@ impl Client {
             .await
     }
 
+    pub async fn notifications_unread(&mut self) -> Result<u64> {
+        self.ensure_token().await?;
+        let value = self
+            .get_json("/api/notifications/count", self.token.as_deref())
+            .await?;
+        Ok(value["unread"].as_u64().unwrap_or(0))
+    }
+
     pub async fn mark_notifications_read(&mut self, id: Option<&str>) -> Result<Value> {
         self.ensure_token().await?;
         let token = self.token.clone().ok_or_else(|| anyhow!("jeton absent"))?;
@@ -933,6 +1061,15 @@ impl Client {
             .append_pair("q", query)
             .finish();
         self.get_json(&format!("/api/search?{query}"), self.token.as_deref())
+            .await
+    }
+
+    pub async fn suggest(&mut self, query: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", query)
+            .finish();
+        self.get_json(&format!("/api/suggest?{query}"), self.token.as_deref())
             .await
     }
 
@@ -1074,6 +1211,106 @@ impl Client {
             .map(|value| value.to_string())
             .ok_or_else(|| anyhow!("nom d'utilisateur absent de l'acteur"))
     }
+}
+
+fn scan_mentions(source: &str) -> Vec<(usize, usize, String)> {
+    let chars: Vec<(usize, char)> = source.char_indices().collect();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].1 != '@' {
+            index += 1;
+            continue;
+        }
+        let previous = index.checked_sub(1).map(|i| chars[i].1);
+        if previous
+            .map(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/' | ':' | '.'))
+            .unwrap_or(false)
+        {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        let local_start = cursor;
+        while cursor < chars.len()
+            && (chars[cursor].1.is_alphanumeric() || matches!(chars[cursor].1, '_' | '.' | '-'))
+        {
+            cursor += 1;
+        }
+        if cursor == local_start || cursor >= chars.len() || chars[cursor].1 != '@' {
+            index += 1;
+            continue;
+        }
+        cursor += 1;
+        let domain_start = cursor;
+        while cursor < chars.len() {
+            let ch = chars[cursor].1;
+            if ch.is_alphanumeric() || matches!(ch, '.' | '-') {
+                cursor += 1;
+            } else if ch == ':' {
+                cursor += 1;
+                while cursor < chars.len() && chars[cursor].1.is_ascii_digit() {
+                    cursor += 1;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        let mut end_index = cursor;
+        while end_index > domain_start && matches!(chars[end_index - 1].1, '.' | '-') {
+            end_index -= 1;
+        }
+        let has_domain = chars[domain_start..end_index]
+            .iter()
+            .any(|(_, ch)| *ch == '.' || *ch == ':');
+        if end_index == domain_start || !has_domain {
+            index += 1;
+            continue;
+        }
+        let start = chars[index].0;
+        let last = chars[end_index - 1];
+        let end = last.0 + last.1.len_utf8();
+        out.push((start, end, source[start..end].to_string()));
+        index = end_index;
+    }
+    out
+}
+
+fn scan_hashtags(source: &str) -> Vec<(usize, usize, String)> {
+    let chars: Vec<(usize, char)> = source.char_indices().collect();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index].1 != '#' {
+            index += 1;
+            continue;
+        }
+        let previous = index.checked_sub(1).map(|i| chars[i].1);
+        if previous
+            .map(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '&' | '#' | '_'))
+            .unwrap_or(false)
+        {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        while cursor < chars.len()
+            && (chars[cursor].1.is_alphanumeric() || matches!(chars[cursor].1, '_' | '-'))
+        {
+            cursor += 1;
+        }
+        if cursor == index + 1 {
+            index += 1;
+            continue;
+        }
+        let start = chars[index].0;
+        let last = chars[cursor - 1];
+        let end = last.0 + last.1.len_utf8();
+        out.push((start, end, source[start + 1..end].to_string()));
+        index = cursor;
+    }
+    out
 }
 
 fn actor_address(actor: &str) -> String {

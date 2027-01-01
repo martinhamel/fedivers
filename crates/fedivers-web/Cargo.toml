@@ -23,4 +23,4 @@ sha2 = "0.10"
 url = "2"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Storage", "Location", "Document", "Element", "Node", "HtmlElement", "HtmlAnchorElement", "DomParser", "SupportedType", "Blob", "Url", "Crypto", "Navigator", "Clipboard", "ClipboardEvent", "DataTransfer", "DataTransferItem", "DataTransferItemList", "HtmlImageElement", "NodeList", "HtmlInputElement", "File", "FileList", "History", "MediaQueryList"] }
+web-sys = { version = "0.3", features = ["Window", "Storage", "Location", "Document", "Element", "Node", "HtmlElement", "HtmlAnchorElement", "DomParser", "SupportedType", "Blob", "Url", "Crypto", "Navigator", "Clipboard", "ClipboardEvent", "DataTransfer", "DataTransferItem", "DataTransferItemList", "HtmlImageElement", "NodeList", "HtmlInputElement", "File", "FileList", "History", "MediaQueryList", "DomRect", "HtmlTextAreaElement", "CssStyleDeclaration", "WheelEvent", "PointerEvent", "MouseEvent"] }

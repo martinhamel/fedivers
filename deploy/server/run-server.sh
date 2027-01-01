@@ -22,7 +22,7 @@ docker run -d \
   --read-only \
   --tmpfs /tmp \
   --security-opt no-new-privileges \
-  --memory 256m \
+  --memory 512m \
   -v "$VOLUME:/data" \
   -p "127.0.0.1:$PORT:$PORT" \
   --env-file "$ENV_FILE" \

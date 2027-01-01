@@ -228,7 +228,7 @@ Authentification sans mot de passe, côté compte serveur :
 
 1. `POST /api/auth/email/request` `{ "address": "…" }` (adresse DeltaChat,
    lien d'invitation `https://i.delta.chat/#…&a=adresse` ou courriel) envoie
-   un message contenant le lien `/app/confirm.html?email_login=<jeton>` **et**
+   un message contenant le lien `/confirm.html?email_login=<jeton>` **et**
    le code de confirmation à 6 chiffres.
 2. La page de confirmation appelle `POST /api/auth/email/confirm` avec
    `{ "token": "…", "browser_token": "…" }` (ou `code` si autre appareil).
@@ -298,7 +298,7 @@ un lien DeltaChat/courriel.
 1. La PWA appelle `POST /api/auth/email/request` et mémorise dans
    `localStorage["fedivers-email-pending"]` le jeton et le `browser_token`
    (le jeton est aussi passé dans l'URL du lien).
-2. Le message contient le lien `/app/confirm.html?email_login=<jeton>` et le
+2. Le message contient le lien `/confirm.html?email_login=<jeton>` et le
    code de confirmation à 6 chiffres.
 3. La page de confirmation (HTML/JS autonome, hors cache du service worker)
    envoie `POST /api/auth/email/confirm` avec le `browser_token` stocké dans
@@ -461,7 +461,7 @@ Objet opaque transporté comme n'importe quel `Create` :
 - Le **443 public est terminé par un ingress externe** (hors application) ; le
   serveur écoute sur un port interne (`8080`/`8443`) et `base_url` est l'URL
   publique sans port. En production, nginx sert aussi la page de profil
-  publique et la PWA `/app/`, et transmet `/.well-known/webfinger`, `/users/*`,
+  publique et la PWA `/`, et transmet `/.well-known/webfinger`, `/users/*`,
   `/ap/*`, `/inbox`, `/media/*` et `/api/*` au serveur (avec négociation
   `Accept` pour `/users/{nom}`).
 - Configuration par variables d'environnement, validée au démarrage.
