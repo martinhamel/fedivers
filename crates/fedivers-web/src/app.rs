@@ -3839,34 +3839,6 @@ fn App() -> impl IntoView {
     let (hover_relation, set_hover_relation) = signal(None::<String>);
     let (view_tab, set_view_tab) = signal("posts".to_string());
 
-    let open_profile_cb = Callback::new(move |actor: String| {
-        set_thread_over_profile.set(false);
-        open_profile(
-            session.get(),
-            actor,
-            true,
-            set_view_open,
-            set_view_actor,
-            set_view_data,
-            set_view_status,
-            set_view_pushed,
-        );
-    });
-
-    let open_thread_cb = Callback::new(move |id: String| {
-        set_thread_over_profile.set(view_open.get());
-        load_thread(
-            session.get(),
-            id,
-            true,
-            set_thread_open,
-            set_thread_items,
-            set_thread_focus,
-            set_thread_status,
-            set_thread_pushed,
-        );
-    });
-
     let open_reply_cb = Callback::new(move |(id, actor): (String, String)| {
         set_edit_id.set(None);
         let handle = actor_address(&actor);
@@ -4143,6 +4115,46 @@ fn App() -> impl IntoView {
     let (hover_pos, set_hover_pos) = signal((0.0_f64, 0.0_f64));
     let hover_cache = Rc::new(RefCell::new(HashMap::<String, Value>::new()));
     let hover_hide_timer: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+
+    let open_profile_cb = Callback::new(move |actor: String| {
+        set_thread_over_profile.set(false);
+        set_search_open.set(false);
+        set_composer_open.set(false);
+        set_notifications_open.set(false);
+        set_hover_account.set(None);
+        set_hover_profile.set(None);
+        set_hover_status.set(String::new());
+        open_profile(
+            session.get(),
+            actor,
+            true,
+            set_view_open,
+            set_view_actor,
+            set_view_data,
+            set_view_status,
+            set_view_pushed,
+        );
+    });
+
+    let open_thread_cb = Callback::new(move |id: String| {
+        set_search_open.set(false);
+        set_composer_open.set(false);
+        set_notifications_open.set(false);
+        set_hover_account.set(None);
+        set_hover_profile.set(None);
+        set_hover_status.set(String::new());
+        set_thread_over_profile.set(view_open.get());
+        load_thread(
+            session.get(),
+            id,
+            true,
+            set_thread_open,
+            set_thread_items,
+            set_thread_focus,
+            set_thread_status,
+            set_thread_pushed,
+        );
+    });
     let (toast_message, set_toast_message) = signal(None::<String>);
     let toast_token = Arc::new(AtomicU32::new(0));
     let show_toast = Callback::new(move |message: String| {
