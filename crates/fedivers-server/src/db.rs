@@ -1410,6 +1410,14 @@ impl Db {
         Ok(())
     }
 
+    pub fn make_sessions_non_expiring(&self) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE sessions SET expires_at = '9999-12-31T23:59:59Z'",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn prune_sessions(&self, now: DateTime<Utc>) -> Result<()> {
         let cutoff = now.to_rfc3339_opts(SecondsFormat::Secs, true);
         self.conn()?
@@ -1456,6 +1464,47 @@ impl Db {
     pub fn clear_thread_cache(&self) -> Result<()> {
         self.conn()?.execute("DELETE FROM thread_cache", [])?;
         Ok(())
+    }
+
+    pub fn clear_thread_cache_for(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn()?;
+        for id in ids {
+            conn.execute(
+                "DELETE FROM thread_cache WHERE focus_id = ?1 OR instr(json, ?1) > 0",
+                params![id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_fresh_thread_containing(
+        &self,
+        object_id: &str,
+        max_age_secs: i64,
+    ) -> Result<Option<Vec<Value>>> {
+        let conn = self.conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT json, fetched_at FROM thread_cache
+                 WHERE focus_id = ?1 OR instr(json, ?1) > 0
+                 ORDER BY fetched_at DESC LIMIT 1",
+                params![object_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((json, fetched_at)) = row else {
+            return Ok(None);
+        };
+        let Ok(fetched) = DateTime::parse_from_rfc3339(&fetched_at) else {
+            return Ok(None);
+        };
+        if Utc::now() - fetched.with_timezone(&Utc) > chrono::Duration::seconds(max_age_secs) {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_str(&json)?))
     }
 
     pub fn prune_thread_cache(&self, older_than: DateTime<Utc>) -> Result<()> {

@@ -358,7 +358,7 @@ async fn receive_quote_accept(
             let _ = state.db.complete_quote_request(request_id);
         }
         state.timelines.write().await.remove(&local_id);
-        let _ = state.db.clear_thread_cache();
+        invalidate_thread_caches(state, &update).await;
         let state_delivery = state.clone();
         tokio::spawn(async move {
             let targets =
@@ -387,9 +387,9 @@ pub(crate) async fn queue_for_locals(
 ) -> ApiResult<()> {
     if matches!(
         activity["type"].as_str(),
-        Some("Create") | Some("Delete") | Some("Update") | Some("Undo")
+        Some("Create") | Some("Delete") | Some("Update") | Some("Undo") | Some("Like") | Some("Announce")
     ) {
-        let _ = state.db.clear_thread_cache();
+        invalidate_thread_caches(state, activity).await;
     }
     let mut recipients = Vec::new();
 

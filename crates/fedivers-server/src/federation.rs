@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::{
     httpsig, keys,
-    store::{AppState, CachedRemote, PublicKey, RemoteActor},
+    store::{AppState, CachedRemote, PublicKey, RemoteActor, ThreadProgress},
 };
 
 /// Clés de transport locales utilisables pour signer un fetch sortant.
@@ -461,9 +461,17 @@ pub async fn fetch_collection(state: &AppState, value: &Value) -> Result<Vec<Val
 }
 
 /// Construit un fil : ancêtres, objet demandé, puis réponses descendantes.
-pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
+pub async fn fetch_thread(state: &Arc<AppState>, id: &str) -> Result<Vec<Value>> {
+    fetch_thread_with_progress(state, id, None).await
+}
+
+pub async fn fetch_thread_with_progress(
+    state: &Arc<AppState>,
+    id: &str,
+    progress: Option<Arc<tokio::sync::RwLock<ThreadProgress>>>,
+) -> Result<Vec<Value>> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(14);
-    let focus = match tokio::time::timeout(
+    let mut focus = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
         fetch_object(state, id),
     )
@@ -472,6 +480,14 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
         Ok(result) => result?,
         Err(_) => anyhow::bail!("délai de récupération du message dépassé"),
     };
+    let enrich = progress.is_some();
+    let mut enrichment_actors: HashMap<String, Value> = HashMap::new();
+    if enrich {
+        crate::routes::enrich_object(state, &mut focus, &mut enrichment_actors).await;
+    }
+    if let Some(progress) = &progress {
+        progress.write().await.items = vec![focus.clone()];
+    }
     let mut seen = HashSet::new();
     let mut items = Vec::new();
 
@@ -493,8 +509,15 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
         )
         .await
         {
-            Ok(Ok(parent)) => {
+            Ok(Ok(mut parent)) => {
+                if enrich {
+                    crate::routes::enrich_object(state, &mut parent, &mut enrichment_actors)
+                        .await;
+                }
                 ancestors.push(parent.clone());
+                if let Some(progress) = &progress {
+                    progress.write().await.items.push(parent.clone());
+                }
                 current = parent;
             }
             Ok(Err(error)) => {
@@ -522,6 +545,9 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
         seen.insert(focus_id.to_string());
     }
     items.push(focus.clone());
+    if let Some(progress) = &progress {
+        progress.write().await.items = items.clone();
+    }
 
     // On parcourt les réponses de tous les messages connus du fil, pas
     // seulement celles du message cliqué : sinon les branches sœurs
@@ -545,12 +571,15 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
                 replies.extend(remote);
             }
         }
-        for reply in replies {
+        for mut reply in replies {
             let Some(reply_id) = reply["id"].as_str().map(str::to_string) else {
                 continue;
             };
             if !seen.insert(reply_id) {
                 continue;
+            }
+            if enrich {
+                crate::routes::enrich_object(state, &mut reply, &mut enrichment_actors).await;
             }
             items.push(reply.clone());
             queue.push_back(reply);
@@ -558,9 +587,15 @@ pub async fn fetch_thread(state: &AppState, id: &str) -> Result<Vec<Value>> {
                 break;
             }
         }
+        if let Some(progress) = &progress {
+            progress.write().await.items = items.clone();
+        }
     }
 
     items.sort_by(|left, right| published_key(left).cmp(published_key(right)));
+    if let Some(progress) = &progress {
+        progress.write().await.items = items.clone();
+    }
     Ok(items)
 }
 

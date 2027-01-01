@@ -574,7 +574,7 @@ pub(crate) async fn api_create(
         activity["type"].as_str(),
         Some("Create") | Some("Delete") | Some("Update") | Some("Undo") | Some("Like") | Some("Announce")
     ) {
-        let _ = state.db.clear_thread_cache();
+        invalidate_thread_caches(&state, &activity).await;
     }
     let transport = actor.transport.clone();
     let local_id = actor.id.clone();
@@ -896,7 +896,7 @@ pub(crate) async fn repair_quote_mentions(state: Arc<AppState>) {
                 tracing::warn!(%error, "persistance de la mention de citation impossible");
             }
             state.timelines.write().await.remove(&local_id);
-            let _ = state.db.clear_thread_cache();
+            invalidate_thread_caches(&state, &update).await;
             let state_delivery = state.clone();
             let local_id = local_id.clone();
             let transport = transport.clone();

@@ -1160,6 +1160,15 @@ impl Client {
         Ok(value["items"].as_array().cloned().unwrap_or_default())
     }
 
+    pub async fn thread_progress(&mut self, id: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("id", id)
+            .finish();
+        self.get_json(&format!("/api/thread/progress?{query}"), self.token.as_deref())
+            .await
+    }
+
     pub async fn timeline(&mut self) -> Result<Vec<Value>> {
         self.ensure_token().await?;
         let stamp = Utc::now().timestamp_millis();

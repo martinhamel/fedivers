@@ -27,6 +27,7 @@ const LEGACY_KEY: &str = "fedivers.session";
 thread_local! {
     static EMAIL_POLL: RefCell<Option<(String, i32)>> = RefCell::new(None);
     static NOW_TICK: RefCell<Option<RwSignal<i64>>> = RefCell::new(None);
+    static THREAD_FETCH_GEN: Cell<u32> = const { Cell::new(0) };
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -557,6 +558,16 @@ fn shorten_links(html: &str, mentions: Option<&Value>) -> String {
         if looks_like_url && !href.is_empty() {
             anchor.set_text_content(Some(&shorten_url(&href)));
             let _ = anchor.set_attribute("title", &href);
+        }
+        let current_href = anchor.get_attribute("href").unwrap_or_default();
+        let local_prefix = format!("{}/", default_relay());
+        let external = (current_href.starts_with("http://")
+            || current_href.starts_with("https://"))
+            && !current_href.starts_with(&local_prefix)
+            && !is_actor_link(&current_href);
+        if external {
+            let _ = anchor.set_attribute("target", "_blank");
+            let _ = anchor.set_attribute("rel", "noopener noreferrer");
         }
     }
     document
@@ -2158,10 +2169,154 @@ fn link_from_event(event: &web_sys::MouseEvent) -> Option<String> {
     anchor.get_attribute("href")
 }
 
+async fn sleep_ms(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
+fn post_object_from_items(items: &[Value], id: &str) -> Option<Value> {
+    for item in items {
+        if item["type"].as_str() == Some("Create")
+            && item["object"]["id"].as_str() == Some(id)
+        {
+            return item.get("object").cloned();
+        }
+        if item["type"].as_str() == Some("Announce") {
+            if let Some(object) = item.get("_object") {
+                if object["id"].as_str() == Some(id) {
+                    return Some(object.clone());
+                }
+            }
+        }
+        if item["type"].as_str() == Some("Note") && item["id"].as_str() == Some(id) {
+            return Some(item.clone());
+        }
+    }
+    None
+}
+
+fn css_attr_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn capture_thread_scroll_anchor() -> Option<(String, f64)> {
+    let document = web_sys::window()?.document()?;
+    let panel = document.query_selector(".thread-panel").ok().flatten()?;
+    let panel_rect = panel.get_bounding_client_rect();
+    let posts = document
+        .query_selector_all(".thread-post[data-thread-post]")
+        .ok()?;
+    for index in 0..posts.length() {
+        let Some(node) = posts.item(index) else {
+            continue;
+        };
+        let Ok(element) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        let rect = element.get_bounding_client_rect();
+        if rect.bottom() > panel_rect.top() + 1.0 && rect.top() < panel_rect.bottom() - 1.0 {
+            let id = element.get_attribute("data-thread-post")?;
+            return Some((id, rect.top()));
+        }
+    }
+    None
+}
+
+fn restore_thread_scroll_anchor(anchor: &(String, f64)) {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return;
+    };
+    let selector = format!(
+        ".thread-post[data-thread-post=\"{}\"]",
+        css_attr_escape(&anchor.0)
+    );
+    let Some(node) = document.query_selector(&selector).ok().flatten() else {
+        return;
+    };
+    let delta = node.get_bounding_client_rect().top() - anchor.1;
+    if delta.abs() < 0.5 {
+        return;
+    }
+    for container_selector in [".thread-panel", ".thread-overlay"] {
+        let Some(element) = document
+            .query_selector(container_selector)
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        let Ok(html) = element.dyn_into::<web_sys::HtmlElement>() else {
+            continue;
+        };
+        if html.scroll_height() > html.client_height() + 1 {
+            html.set_scroll_top(html.scroll_top().saturating_add(delta.round() as i32));
+            break;
+        }
+    }
+}
+
+fn animate_new_thread_posts(ids: HashSet<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+            return;
+        };
+        let mut nodes = Vec::new();
+        for id in &ids {
+            let selector = format!(
+                ".thread-post[data-thread-post=\"{}\"]",
+                css_attr_escape(id)
+            );
+            if let Some(element) = document.query_selector(&selector).ok().flatten() {
+                let class = element.get_attribute("class").unwrap_or_default();
+                if !class.split_whitespace().any(|part| part == "arriving") {
+                    let _ = element.set_attribute("class", &format!("{class} arriving"));
+                }
+                nodes.push(element);
+            }
+        }
+        if nodes.is_empty() {
+            return;
+        }
+        let cleanup = Closure::<dyn FnMut()>::new(move || {
+            for element in &nodes {
+                let class = element.get_attribute("class").unwrap_or_default();
+                let cleaned = class
+                    .split_whitespace()
+                    .filter(|part| *part != "arriving")
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = element.set_attribute("class", &cleaned);
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cleanup.as_ref().unchecked_ref(),
+                850,
+            );
+        }
+        cleanup.forget();
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            0,
+        );
+    }
+    callback.forget();
+}
+
 fn load_thread(
     session: Option<Session>,
     id: String,
     push: bool,
+    initial: Option<Value>,
     set_open: WriteSignal<bool>,
     set_items: WriteSignal<Vec<Value>>,
     set_focus: WriteSignal<Option<String>>,
@@ -2177,22 +2332,97 @@ fn load_thread(
     } else {
         set_pushed.set(false);
     }
+    let generation = THREAD_FETCH_GEN.with(|slot| {
+        let next = slot.get().wrapping_add(1);
+        slot.set(next);
+        next
+    });
+    let initial_id = initial
+        .as_ref()
+        .and_then(|item| item["id"].as_str().map(str::to_string));
+    let has_initial = initial.is_some();
     set_open.set(true);
     set_focus.set(Some(id.clone()));
-    set_items.set(Vec::new());
+    set_items.set(initial.into_iter().collect());
     set_status.set("Chargement de la discussion…".to_string());
+    if let Some(initial_id) = &initial_id {
+        animate_new_thread_posts(HashSet::from([initial_id.clone()]));
+    }
     spawn_local(async move {
-        let result = async {
-            let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
-            client.thread(&id).await
-        }
-        .await;
-        match result {
-            Ok(items) => {
-                set_items.set(items);
-                set_status.set(String::new());
+        let Ok(mut client) =
+            Client::from_session(&session.relay, &session.actor, &session.token)
+        else {
+            set_status.set("Erreur : session invalide".to_string());
+            return;
+        };
+        let mut last_ids: Vec<String> = initial_id.iter().cloned().collect();
+        let mut last_id_set: HashSet<String> = initial_id.iter().cloned().collect();
+        loop {
+            let result = client.thread_progress(&id).await;
+            if THREAD_FETCH_GEN.with(|slot| slot.get()) != generation {
+                return;
             }
-            Err(error) => set_status.set(format!("Erreur : {error}")),
+            match result {
+                Ok(value) => {
+                    let items = value["items"].as_array().cloned().unwrap_or_default();
+                    let complete = value["complete"].as_bool().unwrap_or(true);
+                    let error = value["error"].as_str().map(str::to_string);
+                    let ids: Vec<String> = items
+                        .iter()
+                        .filter_map(|item| item["id"].as_str().map(str::to_string))
+                        .collect();
+                    if (!ids.is_empty() && ids != last_ids)
+                        || (complete && !has_initial && ids.is_empty())
+                    {
+                        let fresh: HashSet<String> = ids
+                            .iter()
+                            .filter(|id| !last_id_set.contains(*id))
+                            .cloned()
+                            .collect();
+                        last_id_set = ids.iter().cloned().collect();
+                        last_ids = ids;
+                        let anchor = capture_thread_scroll_anchor();
+                        set_items.set(items);
+                        if let Some(anchor) = anchor {
+                            restore_thread_scroll_anchor(&anchor);
+                            let anchor_for_timeout = anchor.clone();
+                            let callback = Closure::<dyn FnMut()>::new(move || {
+                                restore_thread_scroll_anchor(&anchor_for_timeout);
+                            });
+                            if let Some(window) = web_sys::window() {
+                                let _ = window
+                                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                                        callback.as_ref().unchecked_ref(),
+                                        0,
+                                    );
+                            }
+                            callback.forget();
+                        }
+                        animate_new_thread_posts(fresh);
+                    }
+                    if complete {
+                        if let Some(error) = error {
+                            set_status.set(format!("Erreur : {error}"));
+                        } else {
+                            set_status.set(String::new());
+                        }
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("401") || message.contains("jeton invalide") {
+                        set_status.set("__SESSION_EXPIRED__".to_string());
+                    } else {
+                        set_status.set(format!("Erreur : {message}"));
+                    }
+                    break;
+                }
+            }
+            sleep_ms(300).await;
+            if THREAD_FETCH_GEN.with(|slot| slot.get()) != generation {
+                return;
+            }
         }
     });
 }
@@ -3278,6 +3508,7 @@ fn thread_branch(
     set_lightbox_index: WriteSignal<usize>,
     depth: usize,
     in_branch: bool,
+    allow_open_thread: bool,
 ) -> AnyView {
     let id = object
         .get("id")
@@ -3307,13 +3538,14 @@ fn thread_branch(
                         set_lightbox_index,
                         depth + 1,
                         child_in_branch,
+                        allow_open_thread,
                     )
                 })
                 .collect_view()
         });
         return view! {
             <div class="thread-node" class:root=depth == 0>
-                <article class="post thread-post missing">
+                <article class="post thread-post missing" data-thread-post=id.clone()>
                     <p class="reply-context">"Message parent introuvable ou supprimé."</p>
                 </article>
                 {child_views.map(|views| view! {
@@ -3407,6 +3639,7 @@ fn thread_branch(
                     set_lightbox_index,
                     depth + 1,
                     child_in_branch,
+                    allow_open_thread,
                 )
             })
             .collect_view();
@@ -3440,8 +3673,9 @@ fn thread_branch(
             <article
                 id=element_id
                 class=class
+                data-thread-post=id.clone()
                 on:click=move |ev| {
-                    if link_from_event(&ev).is_some() {
+                    if !allow_open_thread || link_from_event(&ev).is_some() {
                         return;
                     }
                     open_thread.run(id_for_click.clone());
@@ -3586,6 +3820,7 @@ fn thread_items_view(
     set_items: WriteSignal<Vec<Value>>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
     set_lightbox_index: WriteSignal<usize>,
+    allow_open_thread: bool,
 ) -> impl IntoView {
     let ids: HashSet<String> = items
         .iter()
@@ -3644,6 +3879,7 @@ fn thread_items_view(
                 set_lightbox_index,
                 0,
                 false,
+                allow_open_thread,
             )
         })
         .collect_view()
@@ -3776,6 +4012,20 @@ fn App() -> impl IntoView {
     let (quote_actor, set_quote_actor) = signal(None::<String>);
     let (quote_handle, set_quote_handle) = signal(None::<String>);
     let (status, set_status) = signal(String::new());
+    Effect::new(move |_| {
+        if status.get() == "__SESSION_EXPIRED__" {
+            set_status.set(String::new());
+            session.set(None);
+            screen.set(Screen::Setup);
+            spawn_local(async move {
+                let _ = session_delete(None).await;
+            });
+            set_email_status.set(
+                "Ta session a expiré. Reconnecte-toi avec ton adresse DeltaChat ou courriel."
+                    .to_string(),
+            );
+        }
+    });
     let (items, set_items) = signal(Vec::<Value>::new());
     let (thread_open, set_thread_open) = signal(false);
     let (thread_over_profile, set_thread_over_profile) = signal(false);
@@ -4073,6 +4323,24 @@ fn App() -> impl IntoView {
     let (notifications_unread, set_notifications_unread) = signal(0u64);
     let (notifications_open, set_notifications_open) = signal(false);
 
+    // Empêche la page sous-jacente de défiler quand un overlay est ouvert.
+    Effect::new(move |_| {
+        let locked = thread_open.get()
+            || view_open.get()
+            || composer_open.get()
+            || search_open.get()
+            || notifications_open.get()
+            || !lightbox_images.get().is_empty();
+        if let Some(body) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.body())
+        {
+            let _ = body
+                .style()
+                .set_property("overflow", if locked { "hidden" } else { "" });
+        }
+    });
+
     Effect::new(move |_| {
         if screen.get() != Screen::Unlocked {
             set_notifications.set(Vec::new());
@@ -4158,10 +4426,15 @@ fn App() -> impl IntoView {
         set_hover_profile.set(None);
         set_hover_status.set(String::new());
         set_thread_over_profile.set(view_open.get());
+        let initial = post_object_from_items(&items.get_untracked(), &id)
+            .or_else(|| post_object_from_items(&thread_items.get_untracked(), &id))
+            .or_else(|| post_object_from_items(&view_posts.get_untracked(), &id))
+            .or_else(|| post_object_from_items(&search_statuses.get_untracked(), &id));
         load_thread(
             session.get(),
             id,
             true,
+            initial,
             set_thread_open,
             set_thread_items,
             set_thread_focus,
@@ -4308,6 +4581,7 @@ fn App() -> impl IntoView {
                 Some(stored),
                 id,
                 false,
+                None,
                 set_thread_open,
                 set_thread_items,
                 set_thread_focus,
@@ -4343,6 +4617,7 @@ fn App() -> impl IntoView {
                     session.get(),
                     id,
                     false,
+                    None,
                     set_thread_open,
                     set_thread_items,
                     set_thread_focus,
@@ -5128,89 +5403,84 @@ fn App() -> impl IntoView {
             <header class="top">
                 <div>
                     <strong>"fedivers"</strong>
-                    <span class="muted">"serveur ActivityPub expérimental"</span>
                 </div>
             </header>
-            {move || (email_confirm_token.get().map(|(_, kind)| kind != "login").unwrap_or(false)).then(|| view! {
-                <section class="card">
-                    <h1>"Confirmation DeltaChat / courriel"</h1>
-                    {move || if email_confirm_need_code.get() {
-                        view! {
-                            <label>"Code de confirmation"
-                                <input
-                                    prop:value=move || email_confirm_code.get()
-                                    on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
-                                />
-                            </label>
-                            <button class="primary" on:click=move |_| confirm_email_cb.run(())>
-                                "Valider le code"
-                            </button>
-                        }
-                        .into_any()
-                    } else {
-                        view! {
-                            <button on:click=move |_| {
-                                set_email_confirm_token.set(None);
-                                replace_app_url();
-                            }>"Fermer"</button>
-                        }
-                        .into_any()
-                    }}
-                    <p class="status">{move || email_confirm_status.get()}</p>
-                </section>
-            })}
-            <section class="card">
-                <h1>"Créer un compte"</h1>
-                <p class="muted">
-                    "Le compte est créé sur le serveur. Connecte ensuite ton adresse DeltaChat ou ton courriel pour t’y connecter depuis n’importe quel appareil."
-                </p>
-                <label>"Relais" <input
-                    prop:value=move || relay.get()
-                    on:input=move |ev| set_relay.set(event_target_value(&ev))
-                /></label>
-                <label>"Nom d’utilisateur" <input
-                    placeholder="mon_compte"
-                    prop:value=move || username.get()
-                    on:input=move |ev| set_username.set(event_target_value(&ev))
-                /></label>
-                <p class="hint">"Identifiant : " {move || slugify(&username.get())}</p>
-                <button class="primary" on:click=on_create>"Créer mon compte"</button>
-
-                <p class="status">{move || status.get()}</p>
-            </section>
-            <section class="card">
-                <h1>"Se connecter avec DeltaChat ou courriel"</h1>
-                <p class="hint">
-                    "Reçois un lien de confirmation sur ton compte DeltaChat (ou un courriel simple). Le lien ouvre une session sur le compte associé à cette adresse, sur cet appareil ou un autre."
-                </p>
-                <label>"Adresse DeltaChat (ou lien d’invitation) ou courriel"
-                    <input
-                        prop:value=move || email_input.get()
-                        on:input=move |ev| set_email_input.set(event_target_value(&ev))
-                    />
-                </label>
-                <button on:click=on_email_login>"Recevoir le lien de confirmation"</button>
-                <p class="status">{move || email_status.get()}</p>
-                {move || (email_confirm_need_code.get()
-                    && email_confirm_token.get().map(|(_, kind)| kind == "login").unwrap_or(false))
-                    .then(|| view! {
-                        <div class="reply-target">
-                            <span>"Confirmation de la connexion"</span>
-                        </div>
-                        <label>"Code de confirmation (indiqué dans le message)"
+            {move || if email_confirm_token.get().is_some() {
+                let is_login = email_confirm_token
+                    .get()
+                    .map(|(_, kind)| kind == "login")
+                    .unwrap_or(false);
+                view! {
+                    <section class="card" id="email-confirm">
+                        <h1>{if is_login { "Connexion" } else { "Confirmation" }}</h1>
+                        {move || if email_confirm_need_code.get() {
+                            view! {
+                                <p class="hint">"Saisis le code à 6 chiffres reçu dans le message."</p>
+                                <label>"Code de confirmation"
+                                    <input
+                                        inputmode="numeric"
+                                        autocomplete="one-time-code"
+                                        prop:value=move || email_confirm_code.get()
+                                        on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
+                                    />
+                                </label>
+                                <button class="primary" on:click=move |_| confirm_email_cb.run(())>
+                                    "Valider"
+                                </button>
+                            }
+                            .into_any()
+                        } else {
+                            view! { <p class="hint">"Validation en cours…"</p> }.into_any()
+                        }}
+                        <p class="status">{move || email_confirm_status.get()}</p>
+                        <button on:click=move |_| {
+                            set_email_confirm_token.set(None);
+                            set_email_confirm_need_code.set(false);
+                            set_email_confirm_code.set(String::new());
+                            set_email_confirm_status.set(String::new());
+                            set_email_status.set(String::new());
+                            replace_app_url();
+                        }>"Annuler"</button>
+                    </section>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <section class="card">
+                        <h1>"Créer un compte"</h1>
+                        <p class="muted">
+                            "Le compte est créé sur le serveur. Connecte ensuite ton adresse DeltaChat ou ton courriel pour t’y connecter depuis n’importe quel appareil."
+                        </p>
+                        <label>"Relais" <input
+                            prop:value=move || relay.get()
+                            on:input=move |ev| set_relay.set(event_target_value(&ev))
+                        /></label>
+                        <label>"Nom d’utilisateur" <input
+                            placeholder="mon_compte"
+                            prop:value=move || username.get()
+                            on:input=move |ev| set_username.set(event_target_value(&ev))
+                        /></label>
+                        <p class="hint">"Identifiant : " {move || slugify(&username.get())}</p>
+                        <button class="primary" on:click=on_create>"Créer mon compte"</button>
+                        <p class="status">{move || status.get()}</p>
+                    </section>
+                    <section class="card">
+                        <h1>"Se connecter avec DeltaChat ou courriel"</h1>
+                        <p class="hint">
+                            "Reçois un lien de confirmation sur ton compte DeltaChat (ou un courriel simple). Le lien ouvre une session sur le compte associé à cette adresse, sur cet appareil ou un autre."
+                        </p>
+                        <label>"Adresse DeltaChat (ou lien d’invitation) ou courriel"
                             <input
-                                inputmode="numeric"
-                                autocomplete="one-time-code"
-                                prop:value=move || email_confirm_code.get()
-                                on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
+                                prop:value=move || email_input.get()
+                                on:input=move |ev| set_email_input.set(event_target_value(&ev))
                             />
                         </label>
-                        <button class="primary" on:click=move |_| confirm_email_cb.run(())>
-                            "Valider le code"
-                        </button>
-                        <p class="status">{move || email_confirm_status.get()}</p>
-                    })}
-            </section>
+                        <button on:click=on_email_login>"Recevoir le lien de confirmation"</button>
+                        <p class="status">{move || email_status.get()}</p>
+                    </section>
+                }
+                .into_any()
+            }}
         </main>
     }
     .into_any();
@@ -5303,7 +5573,7 @@ fn App() -> impl IntoView {
                         </span>
                         <div
                             class="profile-bio"
-                            inner_html=move || safe_html(&profile_summary_html.get())
+                            inner_html=move || display_html(&profile_summary_html.get(), None)
                             on:click=move |ev| {
                                 if let Some(href) = link_from_event(&ev) {
                                     if let Some(tag) = hashtag_from_link(&href) {
@@ -5891,6 +6161,7 @@ fn App() -> impl IntoView {
                             set_items,
                             set_lightbox_images,
                             set_lightbox_index,
+                            true,
                         )}
                     </div>
                 })}
@@ -6107,16 +6378,7 @@ fn App() -> impl IntoView {
                                             return;
                                         }
                                         if let Some(id) = boosted_id.clone() {
-                                            load_thread(
-                                                session.get(),
-                                                id,
-                                                true,
-                                                set_thread_open,
-                                                set_thread_items,
-                                                set_thread_focus,
-                                                set_thread_status,
-                                                set_thread_pushed,
-                                            );
+                                            open_thread_cb.run(id);
                                         }
                                     }
                                 >
@@ -6132,7 +6394,16 @@ fn App() -> impl IntoView {
                                             }
                                             .into_any(),
                                         }}
-                                        <span>" a partagé"</span>
+                                        <span class="boost-label">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                <path d="m17 1 4 4-4 4"></path>
+                                                <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                                                <path d="m7 23-4-4 4-4"></path>
+                                                <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                                            </svg>
+                                            " a partagé"
+                                        </span>
                                         <RelativeTime iso=published.to_string() />
                                     </p>
                                     {boosted_view}
@@ -6208,16 +6479,7 @@ fn App() -> impl IntoView {
                                         return;
                                     }
                                     if let Some(id) = post_id.clone() {
-                                        load_thread(
-                                            session.get(),
-                                            id,
-                                            true,
-                                            set_thread_open,
-                                            set_thread_items,
-                                            set_thread_focus,
-                                            set_thread_status,
-                                            set_thread_pushed,
-                                        );
+                                        open_thread_cb.run(id);
                                     }
                                 }
                             >
@@ -6239,7 +6501,13 @@ fn App() -> impl IntoView {
                                     </div>
                                     <div class="post-meta">
                                         {reply_to.clone().map(|_| view! {
-                                            <span class="thread-badge">"fil"</span>
+                                            <span class="thread-badge" title="Dans une discussion">
+                                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                                                </svg>
+                                                "fil"
+                                            </span>
                                         })}
                                         <RelativeTime iso=published.to_string() />
                                     </div>
@@ -6354,7 +6622,6 @@ fn App() -> impl IntoView {
 
             {move || thread_open.get().then(|| {
                 let focus = thread_focus.get().unwrap_or_default();
-                let items = thread_items.get();
                 view! {
                     <div
                         class="thread-overlay"
@@ -6375,7 +6642,10 @@ fn App() -> impl IntoView {
                                 </button>
                             </header>
                             <p class="status">{move || thread_status.get()}</p>
-                            {thread_items_view(items, &focus, open_profile_cb, open_hashtag_cb, open_thread_cb, open_reply_cb, open_quote_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
+                            {move || {
+                                let items = thread_items.get();
+                                thread_items_view(items, &focus, open_profile_cb, open_hashtag_cb, open_thread_cb, open_reply_cb, open_quote_cb, session, set_items, set_lightbox_images, set_lightbox_index, false)
+                            }}
                         </section>
                     </div>
                 }
@@ -6587,6 +6857,7 @@ fn App() -> impl IntoView {
                                             set_items,
                                             set_lightbox_images,
                                             set_lightbox_index,
+                                            true,
                                         )
                                         .into_any()
                                     };
@@ -6617,7 +6888,7 @@ fn App() -> impl IntoView {
                                                 >"Voir le profil original ↗"</a>
                                                 <div
                                                     class="profile-bio"
-                                                    inner_html=move || safe_html(&summary)
+                                                    inner_html=move || display_html(&summary, None)
                                                     on:click=move |ev| {
                                                         if let Some(href) = link_from_event(&ev) {
                                                             if let Some(tag) = hashtag_from_link(&href) {
@@ -7600,7 +7871,7 @@ body {
   border-radius: 10px; background: #fff; color: inherit; font: inherit; font-size: .88rem;
 }
 .reply-target button { padding: .2rem .45rem; font-size: .75rem; }
-.sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-width: calc(100vw - 1.5rem); min-width: 0; max-height: 80vh; overflow-y: auto; overflow-x: hidden; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
+.sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-width: calc(100vw - 1.5rem); min-width: 0; max-height: 80vh; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 #composer-sheet textarea { min-height: 11rem; resize: vertical; }
 .sheet-head {
   position: sticky; top: -1.1rem; z-index: 6;
@@ -7782,7 +8053,7 @@ summary { cursor: pointer; }
 .reaction-hover-card .reaction-row .avatar { width: 1.6rem; height: 1.6rem; }
 .reaction-hover-card .reaction-row .name { font-size: .88rem; }
 .meta-overlay { position: fixed; inset: 0; z-index: 35; display: flex; align-items: center; justify-content: center; padding: 1rem; background: rgb(31 27 22 / 45%); }
-.meta-panel { width: 100%; max-width: min(26rem, 100%); min-width: 0; max-height: 55vh; overflow-y: auto; overflow-x: hidden; padding: .8rem .9rem 1rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.meta-panel { width: 100%; max-width: min(26rem, 100%); min-width: 0; max-height: 55vh; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: .8rem .9rem 1rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .meta-panel .thread-head h2 { font-size: 1.05rem; }
 .meta-panel .reaction-row { padding: .35rem 0; }
 .meta-panel .reaction-row .avatar { width: 1.6rem; height: 1.6rem; }
@@ -7856,7 +8127,9 @@ summary { cursor: pointer; }
 .post.clickable { cursor: pointer; }
 .post.clickable:hover { border-color: #c9b9a5; }
 .post-meta { display: flex; align-items: center; gap: .5rem; }
-.thread-badge { font-size: .68rem; text-transform: uppercase; letter-spacing: .07em; color: #8a4b1f; background: #f3e7da; border-radius: 999px; padding: .1rem .45rem; }
+.thread-badge { display: inline-flex; align-items: center; gap: .22rem; font-size: .68rem; text-transform: uppercase; letter-spacing: .07em; color: #8a4b1f; background: #f3e7da; border-radius: 999px; padding: .1rem .45rem; }
+.thread-badge svg, .boost-label svg { width: .8rem; height: .8rem; flex: none; }
+.boost-label { display: inline-flex; align-items: center; gap: .22rem; }
 .reply-context { color: #8a4b1f; font-size: .8rem; margin: 0 0 .4rem; }
 .thread-summary { margin: 0 0 .6rem; padding: .5rem .65rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #faf6f0; }
 .thread-summary-title { display: block; margin-bottom: .3rem; color: #8a4b1f; font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
@@ -7867,9 +8140,9 @@ summary { cursor: pointer; }
 .thread-summary-text { display: flex; flex-direction: column; min-width: 0; gap: .05rem; }
 .thread-summary-text strong { font-size: .82rem; }
 .thread-summary-excerpt { color: #6b5a48; font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.thread-overlay { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow-y: auto; overflow-x: hidden; background: rgb(31 27 22 / 45%); }
+.thread-overlay { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; background: rgb(31 27 22 / 45%); }
 .thread-overlay.above-profile { z-index: 28; }
-.thread-panel { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 8rem); overflow-y: auto; overflow-x: hidden; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
+.thread-panel { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 8rem); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .thread-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
 .thread-panel .thread-head {
   position: sticky; top: -1rem; z-index: 6;
@@ -7921,8 +8194,8 @@ summary { cursor: pointer; }
 .lightbox-nav.prev { left: 1rem; }
 .lightbox-nav.next { right: 1rem; }
 .lightbox .thread-close { z-index: 41; }
-.profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow-y: auto; overflow-x: hidden; background: rgb(31 27 22 / 45%); }
-.profile-view-card { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 7.5rem); overflow-y: auto; overflow-x: hidden; margin: 0; }
+.profile-overlay { position: fixed; inset: 0; z-index: 25; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; background: rgb(31 27 22 / 45%); }
+.profile-view-card { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 7.5rem); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; margin: 0; }
 .share-item { margin-bottom: .7rem; }
 .profile-close { margin: 0 1.1rem 1rem; }
 .profile-stats { display: flex; gap: 1rem; flex-wrap: wrap; padding: 0 1.1rem .6rem; color: #7a6a58; font-size: .82rem; }
@@ -8008,6 +8281,14 @@ summary { cursor: pointer; }
   top: 1.25rem;
   width: calc(var(--thread-indent) + var(--thread-gutter) - var(--thread-rail) + 1px);
   height: 2px; background: var(--thread-line);
+}
+@keyframes thread-arrive {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.thread-post.arriving { animation: thread-arrive .7s cubic-bezier(0.22, 0.61, 0.36, 1) both; }
+@media (prefers-reduced-motion: reduce) {
+  .thread-post.arriving { animation: none; }
 }
 .thread-post.focus { background: #f7eadc; border-radius: 10px; box-shadow: none; }
 .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); align-items: start; gap: .45rem; margin-top: .65rem; }

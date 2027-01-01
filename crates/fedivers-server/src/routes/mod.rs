@@ -54,6 +54,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/timeline", get(api_timeline))
         .route("/api/resolve", get(api_resolve))
         .route("/api/thread", get(api_thread))
+        .route("/api/thread/progress", get(api_thread_progress))
         .route("/api/public/thread", get(api_public_thread))
         .route("/api/public/followers", get(api_public_followers))
         .route("/api/public/following", get(api_public_following))
@@ -217,6 +218,67 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .ok()?
         .strip_prefix("Bearer ")
         .map(str::trim)
+}
+
+fn collect_related_ids(value: &Value, ids: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for key in ["id", "inReplyTo", "target"] {
+                if let Some(id) = map.get(key).and_then(Value::as_str) {
+                    if id.starts_with("http://") || id.starts_with("https://") {
+                        ids.insert(id.to_string());
+                    }
+                }
+            }
+            if let Some(object) = map.get("object") {
+                match object {
+                    Value::String(id) => {
+                        if id.starts_with("http://") || id.starts_with("https://") {
+                            ids.insert(id.clone());
+                        }
+                    }
+                    Value::Object(_) | Value::Array(_) => collect_related_ids(object, ids),
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_related_ids(item, ids);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Invalide uniquement les caches de fils concernés par une activité.
+pub(crate) async fn invalidate_thread_caches(state: &Arc<AppState>, activity: &Value) {
+    let mut related = HashSet::new();
+    collect_related_ids(activity, &mut related);
+    if related.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = related.iter().cloned().collect();
+    if let Err(error) = state.db.clear_thread_cache_for(&ids) {
+        tracing::warn!(%error, "invalidation ciblée du cache des fils impossible");
+    }
+    let mut progress = state.thread_progress.write().await;
+    progress.retain(|focus_id, entry| {
+        if related.contains(focus_id) {
+            return false;
+        }
+        entry
+            .try_read()
+            .map(|guard| {
+                !guard.items.iter().any(|item| {
+                    item["id"]
+                        .as_str()
+                        .map(|id| related.contains(id))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    });
 }
 
 pub(crate) fn quote_context_definition() -> Value {

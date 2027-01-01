@@ -168,6 +168,13 @@ pub struct CachedPreview {
 }
 
 #[derive(Debug, Clone)]
+pub struct ThreadProgress {
+    pub items: Vec<Value>,
+    pub complete: bool,
+    pub error: Option<String>,
+    pub started: Instant,
+}
+
 pub struct CachedTimeline {
     pub at: Instant,
     pub items: Vec<Value>,
@@ -197,6 +204,7 @@ pub struct AppState {
     pub timeline_offsets: RwLock<HashMap<String, usize>>,
     pub timeline_refreshing: RwLock<HashSet<String>>,
     pub announce_retries: RwLock<HashMap<String, Instant>>,
+    pub thread_progress: RwLock<HashMap<String, Arc<RwLock<ThreadProgress>>>>,
     pub pairings: RwLock<HashMap<String, Pairing>>,
     pub previews: RwLock<HashMap<String, CachedPreview>>,
     pub sessions: RwLock<HashMap<String, Session>>,
@@ -257,6 +265,11 @@ impl AppState {
             .into_iter()
             .map(|actor| (actor.username.clone(), Arc::new(Mutex::new(actor))))
             .collect();
+        if config.session_ttl_hours <= 0 {
+            if let Err(error) = db.make_sessions_non_expiring() {
+                tracing::warn!(%error, "extension des sessions existantes impossible");
+            }
+        }
         let now = Utc::now();
         let sessions: HashMap<_, _> = db
             .load_sessions()?
@@ -284,6 +297,7 @@ impl AppState {
             timeline_offsets: RwLock::new(HashMap::new()),
             timeline_refreshing: RwLock::new(HashSet::new()),
             announce_retries: RwLock::new(HashMap::new()),
+            thread_progress: RwLock::new(HashMap::new()),
             pairings: RwLock::new(HashMap::new()),
             previews: RwLock::new(HashMap::new()),
             sessions: RwLock::new(sessions),
@@ -442,6 +456,15 @@ impl AppState {
             .write()
             .await
             .retain(|_, preview| preview.at.elapsed() < Duration::from_secs(3600));
+        self.thread_progress
+            .write()
+            .await
+            .retain(|_, progress| {
+                progress
+                    .try_read()
+                    .map(|value| value.started.elapsed() < Duration::from_secs(180))
+                    .unwrap_or(true)
+            });
 
         let cutoff = now - chrono::Duration::seconds(self.config.retention_secs as i64);
         if let Err(error) = self.db.prune(cutoff) {

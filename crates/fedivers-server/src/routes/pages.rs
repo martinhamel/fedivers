@@ -13,7 +13,7 @@ pub(crate) async fn cached_thread_items(
 ) -> anyhow::Result<Vec<Value>> {
     if let Ok(Some(items)) = state
         .db
-        .get_fresh_thread(focus_id, THREAD_CACHE_TTL_SECS)
+        .get_fresh_thread_containing(focus_id, THREAD_CACHE_TTL_SECS)
     {
         return Ok(items);
     }
@@ -443,6 +443,96 @@ pub(crate) async fn api_thread(
     Ok(Json(json!({
         "items": items,
         "focus": query.id,
+    })))
+}
+
+/// Version progressive du fil : renvoie immédiatement les éléments déjà
+/// disponibles et lance la récupération complète en arrière-plan si besoin.
+/// Le client recharge jusqu'à `complete = true`.
+pub(crate) async fn api_thread_progress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ThreadQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let local = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let local_id = local.lock().await.id.clone();
+    if query.id.trim().is_empty() {
+        return Err(AppError::bad("identifiant d'objet absent"));
+    }
+
+    if let Ok(Some(mut items)) = state
+        .db
+        .get_fresh_thread_containing(&query.id, THREAD_CACHE_TTL_SECS)
+    {
+        annotate_local_state(&state, &local_id, &mut items).await;
+        return Ok(Json(json!({
+            "items": items,
+            "focus": query.id,
+            "complete": true,
+            "error": Value::Null,
+        })));
+    }
+
+    let (progress, started) = {
+        let mut map = state.thread_progress.write().await;
+        if let Some(existing) = map.get(&query.id).cloned() {
+            (existing, false)
+        } else {
+            let progress = Arc::new(tokio::sync::RwLock::new(crate::store::ThreadProgress {
+                items: Vec::new(),
+                complete: false,
+                error: None,
+                started: Instant::now(),
+            }));
+            map.insert(query.id.clone(), progress.clone());
+            (progress, true)
+        }
+    };
+
+    if started {
+        let state_task = state.clone();
+        let focus_id = query.id.clone();
+        let progress_task = progress.clone();
+        tokio::spawn(async move {
+            match federation::fetch_thread_with_progress(
+                &state_task,
+                &focus_id,
+                Some(progress_task.clone()),
+            )
+            .await
+            {
+                Ok(items) => {
+                    if let Err(error) = state_task.db.upsert_thread(&focus_id, &items) {
+                        tracing::debug!(%focus_id, %error, "cache du fil non persisté");
+                    }
+                    let mut guard = progress_task.write().await;
+                    guard.items = items;
+                    guard.complete = true;
+                    guard.error = None;
+                }
+                Err(error) => {
+                    let mut guard = progress_task.write().await;
+                    guard.complete = true;
+                    guard.error = Some(error.to_string());
+                }
+            }
+        });
+    }
+
+    let (mut items, complete, error) = {
+        let guard = progress.read().await;
+        (guard.items.clone(), guard.complete, guard.error.clone())
+    };
+    annotate_local_state(&state, &local_id, &mut items).await;
+    Ok(Json(json!({
+        "items": items,
+        "focus": query.id,
+        "complete": complete,
+        "error": error,
     })))
 }
 

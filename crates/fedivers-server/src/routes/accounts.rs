@@ -153,7 +153,13 @@ pub(crate) async fn auth_session(
         .map_err(|_| AppError::unauthorized("signature invalide"))?;
 
     let token = uuid::Uuid::new_v4().to_string();
-    let expires = Utc::now() + chrono::Duration::hours(24);
+    let expires = if state.config.session_ttl_hours <= 0 {
+        DateTime::parse_from_rfc3339("9999-12-31T23:59:59Z")
+            .expect("date de session lointaine valide")
+            .with_timezone(&Utc)
+    } else {
+        Utc::now() + chrono::Duration::hours(state.config.session_ttl_hours)
+    };
     if let Err(error) = state.db.upsert_session(&token, &request.actor, expires) {
         tracing::warn!(%error, "persistance de la session impossible");
     }

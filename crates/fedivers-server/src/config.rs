@@ -25,6 +25,8 @@ pub struct Config {
     pub retention_secs: u64,
     /// Rétention des caches distants (timeline, objets, index FTS), en secondes.
     pub cache_retention_secs: u64,
+    /// Durée de vie des sessions PWA, en heures (0 = pas d'expiration).
+    pub session_ttl_hours: i64,
 }
 
 impl Config {
@@ -46,6 +48,7 @@ impl Config {
         let cache_retention_days =
             env_parse("FEDIVERS_CACHE_RETENTION_DAYS").unwrap_or(90u64);
         let cache_retention_secs = cache_retention_days.saturating_mul(24 * 3600);
+        let session_ttl_hours = env_parse("FEDIVERS_SESSION_TTL_HOURS").unwrap_or(0);
 
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
             anyhow::bail!("FEDIVERS_BASE_URL doit commencer par http:// ou https://");
@@ -64,6 +67,7 @@ impl Config {
             delivery_timeout_secs,
             retention_secs,
             cache_retention_secs,
+            session_ttl_hours,
         })
     }
 
@@ -84,6 +88,7 @@ impl Config {
             delivery_timeout_secs: 5,
             retention_secs: 30 * 24 * 3600,
             cache_retention_secs: 90 * 24 * 3600,
+            session_ttl_hours: 0,
         }
     }
 }
