@@ -3308,10 +3308,10 @@ fn thread_branch(
                     open_thread.run(id_for_click.clone());
                 }
             >
-                <div class="thread-avatar">{avatar}</div>
                 <div class="thread-body">
                 <header class="post-head">
                     <div class="post-author">
+                        {avatar}
                         <a
                             class="author"
                             href=author_for_href
@@ -3381,13 +3381,9 @@ fn thread_branch(
                         </div>
                     }
                     .into_any(),
-                    _ => object
-                        .get("inReplyTo")
-                        .and_then(Value::as_str)
-                        .map(|_| view! {
-                            <p class="reply-context">"↳ Dans une discussion — clique pour voir le fil"</p>
-                        })
-                        .into_any(),
+                    // Dans l'overlay de discussion, on est déjà dans le fil :
+                    // inutile de rappeler qu'il faut cliquer pour l'ouvrir.
+                    _ => ().into_any(),
                 }}
                 <div
                     class="post-content"
@@ -7334,7 +7330,7 @@ fn App() -> impl IntoView {
 }
 
 const CSS: &str = r#"
-:root { color-scheme: light dark; --thread-line: #c2ad95; --thread-indent: 1rem; --thread-rail: 1rem; }
+:root { color-scheme: light dark; --thread-line: #c2ad95; --thread-indent: .75rem; --thread-rail: .7rem; --thread-gutter: 1.45rem; }
 * { box-sizing: border-box; }
 img, video, iframe { max-width: 100%; }
 body {
@@ -7712,19 +7708,18 @@ summary { cursor: pointer; }
 }
 .thread-panel .thread-head { padding-right: 5.5rem; }
 .thread-post {
-  display: grid; grid-template-columns: 2.4rem minmax(0, 1fr); column-gap: .55rem;
+  display: block;
   background: transparent; border: 0; border-radius: 0; box-shadow: none;
-  padding: .25rem 0 .55rem; margin: 0; position: relative;
+  padding: .25rem 0 .55rem var(--thread-gutter); margin: 0; position: relative;
 }
-.thread-avatar { grid-column: 1; padding-top: .15rem; }
-.thread-avatar .avatar { width: 2rem; height: 2rem; }
-.thread-body { grid-column: 2; min-width: 0; }
+.thread-post .post-author .avatar { width: 2rem; height: 2rem; }
+.thread-body { min-width: 0; }
 .thread-post .post-head { margin-bottom: .2rem; }
 .thread-node { position: relative; }
 /* Le rail s'arrête au connecteur du dernier enfant pour ne pas prolonger
    une ligne dans le vide sous la dernière réponse. */
 .thread-node.has-children > .thread-post::before {
-  content: ""; position: absolute; left: calc(var(--thread-rail) - 1px); top: 2.95rem; bottom: 0;
+  content: ""; position: absolute; left: calc(var(--thread-rail) - 1px); top: 1.25rem; bottom: 0;
   width: 2px; background: var(--thread-line);
 }
 .thread-node.collapsed.has-children > .thread-post::before { display: none; }
@@ -7735,10 +7730,10 @@ summary { cursor: pointer; }
   width: 2px; background: var(--thread-line);
 }
 .thread-children > .thread-node:last-child::before {
-  bottom: auto; height: calc(1.15rem + 2px);
+  bottom: auto; height: calc(1.25rem + 2px);
 }
 .thread-collapse {
-  position: absolute; left: .45rem; top: 2.4rem; z-index: 1;
+  position: absolute; left: calc(var(--thread-rail) - .55rem); top: .7rem; z-index: 1;
   width: 1.1rem; height: 1.1rem; padding: 0; display: flex;
   align-items: center; justify-content: center; line-height: 1;
   border: 2px solid var(--thread-line); border-radius: 50%;
@@ -7750,8 +7745,8 @@ summary { cursor: pointer; }
 .thread-children > .thread-node::after {
   content: ""; position: absolute;
   left: calc(var(--thread-rail) - var(--thread-indent) - 1px);
-  top: 1.15rem;
-  width: calc(var(--thread-indent) - var(--thread-rail) + 3px);
+  top: 1.25rem;
+  width: calc(var(--thread-indent) - .55rem);
   height: 2px; background: var(--thread-line);
 }
 .thread-post.focus { background: #f7eadc; border-radius: 10px; box-shadow: none; }
