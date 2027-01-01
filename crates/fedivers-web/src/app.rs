@@ -3277,6 +3277,7 @@ fn thread_branch(
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
     set_lightbox_index: WriteSignal<usize>,
     depth: usize,
+    in_branch: bool,
 ) -> AnyView {
     let id = object
         .get("id")
@@ -3284,6 +3285,9 @@ fn thread_branch(
         .unwrap_or("")
         .to_string();
     if object.get("_missing").and_then(Value::as_bool) == Some(true) {
+        let kids_count = children.get(&id).map_or(0, Vec::len);
+        let single_child = kids_count == 1;
+        let child_in_branch = in_branch || kids_count > 1;
         let child_views = children.get(&id).map(|kids| {
             kids.iter()
                 .cloned()
@@ -3302,6 +3306,7 @@ fn thread_branch(
                         set_lightbox_images,
                         set_lightbox_index,
                         depth + 1,
+                        child_in_branch,
                     )
                 })
                 .collect_view()
@@ -3311,7 +3316,9 @@ fn thread_branch(
                 <article class="post thread-post missing">
                     <p class="reply-context">"Message parent introuvable ou supprimé."</p>
                 </article>
-                {child_views.map(|views| view! { <div class="thread-children">{views}</div> })}
+                {child_views.map(|views| view! {
+                    <div class="thread-children" class:single=single_child>{views}</div>
+                })}
             </div>
         }
         .into_any();
@@ -3377,6 +3384,9 @@ fn thread_branch(
     let profile_for_content = open_profile.clone();
     let profile_for_author = open_profile.clone();
     let hashtag_for_content = open_hashtag.clone();
+    let kids_count = children.get(&id).map_or(0, Vec::len);
+    let single_child = kids_count == 1;
+    let child_in_branch = in_branch || kids_count > 1;
     let child_views = children.get(&id).map(|kids| {
         let views = kids
             .iter()
@@ -3396,11 +3406,12 @@ fn thread_branch(
                     set_lightbox_images,
                     set_lightbox_index,
                     depth + 1,
+                    child_in_branch,
                 )
             })
             .collect_view();
         view! {
-            <div class="thread-children" class:collapsed=move || collapsed.get()>{views}</div>
+            <div class="thread-children" class:collapsed=move || collapsed.get() class:single=single_child>{views}</div>
         }
         .into_any()
     });
@@ -3580,55 +3591,14 @@ fn thread_items_view(
         .iter()
         .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
         .collect();
-    let mut authors: HashMap<String, String> = HashMap::new();
-    let mut parents: HashMap<String, Option<String>> = HashMap::new();
-    for item in &items {
-        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
-            continue;
-        };
-        if let Some(author) = item.get("attributedTo").and_then(Value::as_str) {
-            authors.insert(id.clone(), author.to_string());
-        }
-        parents.insert(
-            id,
-            item.get("inReplyTo")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        );
-    }
     let mut children: HashMap<String, Vec<Value>> = HashMap::new();
     let mut roots = Vec::new();
     for item in items {
         let id = item.get("id").and_then(Value::as_str).map(str::to_string);
-        let mut parent = item
+        let parent = item
             .get("inReplyTo")
             .and_then(Value::as_str)
             .map(str::to_string);
-        // Un fil publié par le même auteur reste au même niveau : on remonte
-        // les réponses successives du même compte pour éviter l'imbrication.
-        if let (Some(id), Some(author)) = (id.as_deref(), item.get("attributedTo").and_then(Value::as_str)) {
-            let mut guard = 0;
-            while let Some(current) = parent.clone() {
-                if !ids.contains(&current) {
-                    parent = None;
-                    break;
-                }
-                let same_author = authors
-                    .get(&current)
-                    .map(|parent_author| parent_author == author)
-                    .unwrap_or(false);
-                if same_author {
-                    parent = parents.get(&current).cloned().flatten();
-                    guard += 1;
-                    if guard > 64 {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            let _ = id;
-        }
         match parent {
             Some(parent) if ids.contains(&parent) => {
                 children.entry(parent).or_default().push(item);
@@ -3673,6 +3643,7 @@ fn thread_items_view(
                 set_lightbox_images,
                 set_lightbox_index,
                 0,
+                false,
             )
         })
         .collect_view()
@@ -7565,7 +7536,7 @@ fn App() -> impl IntoView {
 }
 
 const CSS: &str = r#"
-:root { color-scheme: light dark; --thread-line: #c2ad95; --thread-indent: .75rem; --thread-rail: .7rem; --thread-gutter: 1.45rem; }
+:root { color-scheme: light dark; --thread-line: #c2ad95; --thread-indent: .85rem; --thread-rail: .7rem; --thread-gutter: 1.7rem; }
 * { box-sizing: border-box; }
 img, video, iframe { max-width: 100%; }
 body {
@@ -8004,9 +7975,15 @@ summary { cursor: pointer; }
   content: ""; position: absolute; left: calc(var(--thread-rail) - 1px); top: 1.25rem; bottom: 0;
   width: 2px; background: var(--thread-line);
 }
+.thread-node.has-children > .thread-post::after {
+  content: ""; position: absolute;
+  left: calc(var(--thread-rail) - 1px); top: 1.25rem;
+  width: calc(var(--thread-gutter) - var(--thread-rail) + 1px);
+  height: 2px; background: var(--thread-line);
+}
 .thread-node.collapsed.has-children > .thread-post::before { display: none; }
 .thread-children > .thread-node::before {
-  content: ""; position: absolute;
+  content: ""; position: absolute; z-index: 1;
   left: calc(var(--thread-rail) - var(--thread-indent) - 1px);
   top: 0; bottom: 0;
   width: 2px; background: var(--thread-line);
@@ -8023,12 +8000,13 @@ summary { cursor: pointer; }
 }
 .thread-collapse:hover { border-color: #8a4b1f; }
 .thread-children { margin-left: var(--thread-indent); }
+.thread-children.single { --thread-indent: 0rem; margin-left: 0; }
 .thread-children.collapsed { display: none; }
 .thread-children > .thread-node::after {
-  content: ""; position: absolute;
+  content: ""; position: absolute; z-index: 1;
   left: calc(var(--thread-rail) - var(--thread-indent) - 1px);
   top: 1.25rem;
-  width: calc(var(--thread-indent) - .55rem);
+  width: calc(var(--thread-indent) + var(--thread-gutter) - var(--thread-rail) + 1px);
   height: 2px; background: var(--thread-line);
 }
 .thread-post.focus { background: #f7eadc; border-radius: 10px; box-shadow: none; }
