@@ -53,6 +53,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/outbox", get(api_outbox).post(api_create))
         .route("/api/timeline", get(api_timeline))
         .route("/api/timeline/refresh", post(api_timeline_refresh))
+        .route("/api/accounts/search", get(api_search_known_accounts))
         .route("/api/lists", get(api_lists).post(api_create_list))
         .route("/api/lists/{id}/rename", post(api_rename_list))
         .route("/api/lists/{id}/delete", post(api_delete_list))

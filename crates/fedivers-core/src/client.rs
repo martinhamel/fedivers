@@ -1140,6 +1140,17 @@ impl Client {
             .await
     }
 
+    pub async fn search_known_accounts(&mut self, query: &str) -> Result<Vec<Value>> {
+        self.ensure_token().await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", query)
+            .finish();
+        let value = self
+            .get_json(&format!("/api/accounts/search?{query}"), self.token.as_deref())
+            .await?;
+        Ok(value["items"].as_array().cloned().unwrap_or_default())
+    }
+
     pub async fn suggest(&mut self, query: &str) -> Result<Value> {
         self.ensure_token().await?;
         let query = url::form_urlencoded::Serializer::new(String::new())

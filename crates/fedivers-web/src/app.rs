@@ -5623,17 +5623,16 @@ fn App() -> impl IntoView {
                 let result = async {
                     let mut client =
                         Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
-                    client.search_all(&query).await
+                    client.search_known_accounts(&query).await
                 }
                 .await;
                 if list_add_query.get_untracked().trim() != query {
                     return;
                 }
                 match result {
-                    Ok(value) => {
-                        let items = value["items"].as_array().cloned().unwrap_or_default();
+                    Ok(items) => {
                         set_list_add_status.set(if items.is_empty() {
-                            "Aucun compte trouvé.".to_string()
+                            "Aucun compte connu du serveur ne correspond.".to_string()
                         } else {
                             String::new()
                         });
@@ -6846,7 +6845,7 @@ fn App() -> impl IntoView {
                                                 search_list_accounts_cb.run((id, list_add_query.get_untracked()));
                                             }>
                                                 <input
-                                                    placeholder="@compte@domaine ou URL de profil"
+                                                    placeholder="Compte déjà connu du serveur (nom, @compte@domaine…)"
                                                     prop:value=move || list_add_query.get()
                                                     on:input=move |ev| {
                                                         let value = event_target_value(&ev);
@@ -8740,6 +8739,8 @@ summary { cursor: pointer; }
 .post-author { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .avatar { width: 1.9rem; height: 1.9rem; border-radius: 50%; object-fit: cover; background: #e8ded2; flex: none; }
 .avatar.small { width: 1.4rem; height: 1.4rem; font-size: .65rem; }
+.bottom-nav .nav-avatar { width: 1.25rem; height: 1.25rem; font-size: .58rem; }
+.bottom-nav .nav-name { line-height: 1.2; }
 .post-stats { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; margin-top: .7rem; padding-top: .5rem; border-top: 1px solid #efe7dc; color: #7a6a58; font-size: .78rem; }
 .post-stats button { padding: .25rem .55rem; font-size: .78rem; }
 .post-stats .stat-button { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }

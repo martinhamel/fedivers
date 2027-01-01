@@ -114,6 +114,229 @@ pub(crate) async fn api_lists(
     Ok(Json(json!({ "lists": out })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct KnownAccountsQuery {
+    #[serde(default)]
+    pub(crate) q: String,
+}
+
+/// Recherche uniquement parmi les comptes déjà connus du serveur (locaux,
+/// abonnements, abonnés, cache d'acteurs et métadonnées persistées), sans
+/// aucune requête webfinger/ActivityPub sortante.
+pub(crate) async fn api_search_known_accounts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<KnownAccountsQuery>,
+) -> ApiResult<Json<Value>> {
+    let token = bearer(&headers).ok_or_else(|| AppError::unauthorized("jeton absent"))?;
+    let local = state
+        .session_actor(token)
+        .await
+        .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
+    let (local_id, following, follower_ids) = {
+        let actor = local.lock().await;
+        (
+            actor.id.clone(),
+            actor.following.clone(),
+            actor.followers.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let raw = query.q.trim();
+    if raw.is_empty() || raw.chars().count() > 120 {
+        return Ok(Json(json!({ "items": [] })));
+    }
+    let needle = raw.trim_start_matches('@').to_lowercase();
+    let name_needle = needle.replace(' ', "_");
+    let profiles = state.db.load_follower_profiles().unwrap_or_default();
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |actor_id: &str,
+                    name: Option<&str>,
+                    handle: String,
+                    icon: Option<&str>,
+                    local: bool,
+                    following: bool| {
+        let handle_key = handle
+            .trim()
+            .trim_start_matches('@')
+            .trim_end_matches('/')
+            .to_lowercase();
+        let key = if handle_key.is_empty() {
+            actor_id.trim_end_matches('/').to_lowercase()
+        } else {
+            format!("handle:{handle_key}")
+        };
+        if !seen.insert(actor_id.to_string()) || !seen.insert(key) {
+            return;
+        }
+        items.push(account_json(
+            actor_id,
+            name,
+            handle,
+            icon,
+            local,
+            following,
+        ));
+    };
+    let matches = |handle: &str, name: Option<&str>| {
+        let handle = handle.trim_start_matches('@').to_lowercase();
+        let name = name.unwrap_or("").to_lowercase();
+        handle.contains(&needle) || name.contains(&needle)
+    };
+
+    for actor_id in &following {
+        if actor_id == &local_id {
+            continue;
+        }
+        let handle = actor_address(actor_id);
+        let profile = profiles.get(actor_id);
+        let meta = state.db.get_actor_meta(actor_id).ok().flatten();
+        let name = profile
+            .and_then(|profile| profile.display_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| meta.as_ref().and_then(|meta| meta["name"].as_str()).map(str::to_string));
+        if !matches(&handle, name.as_deref()) {
+            continue;
+        }
+        let icon = profile
+            .and_then(|profile| profile.avatar_url.clone())
+            .filter(|icon| !icon.trim().is_empty())
+            .or_else(|| meta.as_ref().and_then(|meta| meta["icon"].as_str()).map(str::to_string));
+        push(
+            actor_id,
+            name.as_deref(),
+            handle,
+            icon.as_deref(),
+            false,
+            true,
+        );
+    }
+
+    for actor_handle in state.all_actors().await {
+        let actor = actor_handle.lock().await;
+        if actor.id == local_id {
+            continue;
+        }
+        let handle = actor_address(&actor.id);
+        let name = actor.display_name.as_deref().unwrap_or(actor.username.as_str());
+        if !matches(&handle, Some(name)) {
+            continue;
+        }
+        push(
+            &actor.id,
+            Some(name),
+            handle,
+            actor.avatar_url.as_deref(),
+            true,
+            following.contains(&actor.id),
+        );
+    }
+
+    for actor_id in &follower_ids {
+        if actor_id == &local_id {
+            continue;
+        }
+        let handle = actor_address(actor_id);
+        let profile = profiles.get(actor_id);
+        let meta = state.db.get_actor_meta(actor_id).ok().flatten();
+        let name = profile
+            .and_then(|profile| profile.display_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| meta.as_ref().and_then(|meta| meta["name"].as_str()).map(str::to_string));
+        if !matches(&handle, name.as_deref()) {
+            continue;
+        }
+        let icon = profile
+            .and_then(|profile| profile.avatar_url.clone())
+            .filter(|icon| !icon.trim().is_empty())
+            .or_else(|| meta.as_ref().and_then(|meta| meta["icon"].as_str()).map(str::to_string));
+        push(
+            actor_id,
+            name.as_deref(),
+            handle,
+            icon.as_deref(),
+            false,
+            false,
+        );
+    }
+
+    let cached: Vec<_> = state
+        .remotes
+        .read()
+        .await
+        .values()
+        .map(|cached| cached.actor.clone())
+        .collect();
+    for remote in cached {
+        if remote.id == local_id {
+            continue;
+        }
+        let handle = actor_address(&remote.id);
+        if !matches(&handle, remote.name.as_deref()) {
+            continue;
+        }
+        push(
+            &remote.id,
+            remote.name.as_deref(),
+            handle,
+            remote.icon.as_deref(),
+            false,
+            following.contains(&remote.id),
+        );
+    }
+
+    for known in state
+        .db
+        .search_known_actors(&name_needle, 60)
+        .unwrap_or_default()
+    {
+        if known.actor_id == local_id {
+            continue;
+        }
+        let handle = known
+            .handle
+            .unwrap_or_else(|| actor_address(&known.actor_id));
+        if !matches(&handle, known.name.as_deref()) {
+            continue;
+        }
+        push(
+            &known.actor_id,
+            known.name.as_deref(),
+            handle,
+            known.icon.as_deref(),
+            false,
+            following.contains(&known.actor_id),
+        );
+    }
+
+    items.sort_by(|a, b| {
+        let priority = |item: &Value| {
+            let handle = item["handle"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches('@')
+                .to_lowercase();
+            let name = item["name"].as_str().unwrap_or("").to_lowercase();
+            let starts = handle.starts_with(&needle) || name.starts_with(&needle);
+            let following = if item["following"].as_bool().unwrap_or(false) {
+                0
+            } else {
+                1
+            };
+            (if starts { 0 } else { 1 }, following)
+        };
+        priority(a).cmp(&priority(b)).then_with(|| {
+            a["handle"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["handle"].as_str().unwrap_or("").to_lowercase())
+        })
+    });
+    items.truncate(20);
+    Ok(Json(json!({ "items": items })))
+}
+
 pub(crate) async fn api_create_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
