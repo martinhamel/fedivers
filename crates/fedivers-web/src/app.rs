@@ -355,10 +355,34 @@ fn value_media_url(value: &Value) -> Option<String> {
     }
 }
 
+fn image_dedup_key(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => format!(
+            "{}{}",
+            parsed.host_str().unwrap_or(""),
+            parsed.path().trim_end_matches('/')
+        ),
+        Err(_) => url.to_string(),
+    }
+}
+
 fn push_image(images: &mut Vec<(String, String)>, url: String, alt: String) {
-    if images.iter().all(|(known, _)| known != &url) {
+    let key = image_dedup_key(&url);
+    if images
+        .iter()
+        .all(|(known, _)| image_dedup_key(known) != key)
+    {
         images.push((url, alt));
     }
+}
+
+/// Retire les images du corps HTML : elles sont déjà affichées dans la
+/// grille média (et ne doivent pas être coupées par le repli du texte).
+fn without_inline_images(html: &str) -> String {
+    ammonia::Builder::default()
+        .rm_tags(&["img"])
+        .clean(html)
+        .to_string()
 }
 
 fn content_images(html: &str) -> Vec<(String, String)> {
@@ -539,6 +563,7 @@ fn PostContent(
     open_hashtag: Callback<String>,
     #[prop(optional, default = 420)] limit: usize,
 ) -> impl IntoView {
+    let html = without_inline_images(&html);
     let plain = html_to_text(&html);
     let long = plain.chars().count() > limit;
     let (expanded, set_expanded) = signal(false);
