@@ -125,8 +125,7 @@ Toutes les variables d'environnement du serveur utilisent le préfixe
 `FEDIVERS_BIND`, `FEDIVERS_DATA_DIR`, `FEDIVERS_CA_FILE`,
 `FEDIVERS_ALLOW_HTTP`, `FEDIVERS_ALLOW_PRIVATE_NETWORK`, `FEDIVERS_TLS_INSECURE`,
 `FEDIVERS_DELIVERY_ATTEMPTS`, `FEDIVERS_DELIVERY_TIMEOUT_SECS`,
-`FEDIVERS_RETENTION_SECS`. L'ancien préfixe `M0_` reste accepté en repli pour
-les déploiements existants.
+`FEDIVERS_RETENTION_SECS`.
 
 ## Tests
 

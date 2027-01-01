@@ -14,16 +14,23 @@ pub struct MediaRef<'a> {
     pub alt: &'a str,
 }
 
-fn add_attachment(note: &mut Value, media: Option<MediaRef<'_>>) {
-    let Some(media) = media else {
+fn add_attachments(note: &mut Value, media: &[MediaRef<'_>]) {
+    if media.is_empty() {
         return;
-    };
-    note["attachment"] = json!([{
-        "type": "Document",
-        "mediaType": media.media_type,
-        "url": media.url,
-        "name": media.alt,
-    }]);
+    }
+    note["attachment"] = Value::Array(
+        media
+            .iter()
+            .map(|media| {
+                json!({
+                    "type": "Document",
+                    "mediaType": media.media_type,
+                    "url": media.url,
+                    "name": media.alt,
+                })
+            })
+            .collect(),
+    );
 }
 
 #[derive(Clone)]
@@ -206,7 +213,7 @@ impl Client {
     }
 
     pub async fn post(&self, content: &str) -> Result<Value> {
-        self.post_with_media(content, None).await
+        self.post_with_attachments(content, &[]).await
     }
 
     pub async fn post_with_media(
@@ -214,11 +221,22 @@ impl Client {
         content: &str,
         media: Option<MediaRef<'_>>,
     ) -> Result<Value> {
+        match media {
+            Some(media) => self.post_with_attachments(content, &[media]).await,
+            None => self.post_with_attachments(content, &[]).await,
+        }
+    }
+
+    pub async fn post_with_attachments(
+        &self,
+        content: &str,
+        media: &[MediaRef<'_>],
+    ) -> Result<Value> {
         self.post_note(content, None, None, media).await
     }
 
     pub async fn reply(&self, content: &str, parent: &str, parent_actor: &str) -> Result<Value> {
-        self.reply_with_media(content, parent, parent_actor, None)
+        self.reply_with_attachments(content, parent, parent_actor, &[])
             .await
     }
 
@@ -229,6 +247,25 @@ impl Client {
         parent_actor: &str,
         media: Option<MediaRef<'_>>,
     ) -> Result<Value> {
+        match media {
+            Some(media) => {
+                self.reply_with_attachments(content, parent, parent_actor, &[media])
+                    .await
+            }
+            None => {
+                self.reply_with_attachments(content, parent, parent_actor, &[])
+                    .await
+            }
+        }
+    }
+
+    pub async fn reply_with_attachments(
+        &self,
+        content: &str,
+        parent: &str,
+        parent_actor: &str,
+        media: &[MediaRef<'_>],
+    ) -> Result<Value> {
         self.post_note(content, Some(parent), Some(parent_actor), media)
             .await
     }
@@ -238,7 +275,7 @@ impl Client {
         content: &str,
         parent: Option<&str>,
         parent_actor: Option<&str>,
-        media: Option<MediaRef<'_>>,
+        media: &[MediaRef<'_>],
     ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
@@ -275,7 +312,7 @@ impl Client {
                 "name": mention,
             }]);
         }
-        add_attachment(&mut note, media);
+        add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
 
         let mut create = json!({
@@ -612,7 +649,7 @@ impl Client {
     }
 
     pub async fn edit(&self, object: &str, content: &str) -> Result<Value> {
-        self.edit_with_media(object, content, None).await
+        self.edit_with_attachments(object, content, &[]).await
     }
 
     pub async fn edit_with_media(
@@ -620,6 +657,18 @@ impl Client {
         object: &str,
         content: &str,
         media: Option<MediaRef<'_>>,
+    ) -> Result<Value> {
+        match media {
+            Some(media) => self.edit_with_attachments(object, content, &[media]).await,
+            None => self.edit_with_attachments(object, content, &[]).await,
+        }
+    }
+
+    pub async fn edit_with_attachments(
+        &self,
+        object: &str,
+        content: &str,
+        media: &[MediaRef<'_>],
     ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
@@ -638,7 +687,7 @@ impl Client {
             "to": [PUBLIC],
             "cc": [format!("{}/followers", self.actor)],
         });
-        add_attachment(&mut note, media);
+        add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
         let mut update = json!({
             "@context": [
@@ -677,7 +726,8 @@ impl Client {
     }
 
     pub async fn quote(&self, object: &str, author: &str, content: &str) -> Result<Value> {
-        self.quote_with_media(object, author, content, None).await
+        self.quote_with_attachments(object, author, content, &[])
+            .await
     }
 
     pub async fn quote_with_media(
@@ -686,6 +736,25 @@ impl Client {
         author: &str,
         content: &str,
         media: Option<MediaRef<'_>>,
+    ) -> Result<Value> {
+        match media {
+            Some(media) => {
+                self.quote_with_attachments(object, author, content, &[media])
+                    .await
+            }
+            None => {
+                self.quote_with_attachments(object, author, content, &[])
+                    .await
+            }
+        }
+    }
+
+    pub async fn quote_with_attachments(
+        &self,
+        object: &str,
+        author: &str,
+        content: &str,
+        media: &[MediaRef<'_>],
     ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
@@ -706,7 +775,7 @@ impl Client {
             "quote": object,
             "quoteUri": object,
         });
-        add_attachment(&mut note, media);
+        add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
         let mut create = json!({
             "@context": [

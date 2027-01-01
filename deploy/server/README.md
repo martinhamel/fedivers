@@ -43,10 +43,6 @@ scp deploy/server/run-server.sh fedora@veloinfo.quebec:~/fedivers/
 ssh fedora@veloinfo.quebec 'chmod +x ~/fedivers/run-server.sh && ~/fedivers/run-server.sh'
 ```
 
-Pour une installation existante, `run-server.sh` réutilise aussi
-`~/fedivers/m0.env` si `~/fedivers/server.env` est absent, et les anciennes
-variables `M0_*` restent acceptées en repli des `FEDIVERS_*`.
-
 Vérification locale au serveur :
 
 ```sh
@@ -54,8 +50,7 @@ ssh fedora@veloinfo.quebec 'curl -fsS http://127.0.0.1:8443/health; echo'
 ```
 
 Le conteneur est `--read-only` avec `--tmpfs /tmp` et `FEDIVERS_DATA_DIR=/data`.
-SQLite écrit `/data/relay.db` dans le volume Docker `fedivers-data` (le script
-reprend automatiquement un volume historique `fedivers-m0-data` s'il existe) :
+SQLite écrit `/data/relay.db` dans le volume Docker `fedivers-data` :
 acteurs, clés Ed25519 publiques (`identity`) et privées serveur
 (`identity_secret`), clés RSA de transport, abonnés, following, activités
 outbox/inbox, profils d'abonnés (`follower_profiles`), cache d'objets distants

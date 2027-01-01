@@ -397,6 +397,53 @@ pub(crate) async fn api_profile_posts(
         }
     }
 
+    // Récupère les parents manquants pour afficher le contexte de discussion
+    // des réponses du profil, comme dans la timeline.
+    let mut parent_ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            item.get("object")?
+                .get("inReplyTo")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect();
+    parent_ids.sort();
+    parent_ids.dedup();
+    let mut tasks = tokio::task::JoinSet::new();
+    for parent_id in parent_ids {
+        let cached = state
+            .db
+            .get_remote_object(&parent_id)
+            .ok()
+            .flatten()
+            .is_some()
+            || state
+                .db
+                .get_timeline_object(&parent_id)
+                .ok()
+                .flatten()
+                .is_some();
+        if cached {
+            continue;
+        }
+        let state = state.clone();
+        tasks.spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                federation::fetch_object(&state, &parent_id),
+            )
+            .await;
+        });
+    }
+    if !tasks.is_empty() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    attach_thread_summaries(&state, &mut items);
+
     Ok(Json(json!({ "items": items })))
 }
 

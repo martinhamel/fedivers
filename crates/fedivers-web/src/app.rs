@@ -771,6 +771,200 @@ fn load_profile(
     });
 }
 
+fn jpeg_exif_orientation(bytes: &[u8]) -> u8 {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return 1;
+    }
+    let mut index = 2usize;
+    while index + 4 <= bytes.len() {
+        if bytes[index] != 0xff {
+            index += 1;
+            continue;
+        }
+        let mut marker = bytes[index + 1];
+        index += 2;
+        while marker == 0xff && index < bytes.len() {
+            marker = bytes[index];
+            index += 1;
+        }
+        if marker == 0xd9 || marker == 0xda {
+            break;
+        }
+        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        if index + 2 > bytes.len() {
+            break;
+        }
+        let length = u16::from_be_bytes([bytes[index], bytes[index + 1]]) as usize;
+        if length < 2 || index + length > bytes.len() {
+            break;
+        }
+        let segment = &bytes[index + 2..index + length];
+        if marker == 0xe1 && segment.len() > 6 && &segment[..6] == b"Exif\0\0" {
+            let tiff = &segment[6..];
+            if tiff.len() < 8 {
+                break;
+            }
+            let little = &tiff[..2] == b"II";
+            let big = &tiff[..2] == b"MM";
+            if !little && !big {
+                break;
+            }
+            let read16 = |offset: usize| -> Option<u16> {
+                let slice = tiff.get(offset..offset + 2)?;
+                Some(if little {
+                    u16::from_le_bytes([slice[0], slice[1]])
+                } else {
+                    u16::from_be_bytes([slice[0], slice[1]])
+                })
+            };
+            let read32 = |offset: usize| -> Option<u32> {
+                let slice = tiff.get(offset..offset + 4)?;
+                Some(if little {
+                    u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+                } else {
+                    u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
+                })
+            };
+            if read16(2) != Some(42) {
+                break;
+            }
+            let Some(ifd_offset) = read32(4).map(|value| value as usize) else {
+                break;
+            };
+            let Some(count) = read16(ifd_offset) else {
+                break;
+            };
+            for entry in 0..count as usize {
+                let offset = ifd_offset + 2 + entry * 12;
+                if offset + 12 > tiff.len() {
+                    break;
+                }
+                if read16(offset) == Some(0x0112) {
+                    return read16(offset + 8).unwrap_or(1).clamp(1, 8) as u8;
+                }
+            }
+            break;
+        }
+        index += length;
+    }
+    1
+}
+
+async fn normalize_image_orientation(
+    bytes: Vec<u8>,
+    content_type: String,
+    orientation: u8,
+) -> Option<(Vec<u8>, String, String)> {
+    let script = r#"
+        (async (bytes, type, orientation) => {
+            try {
+                const blob = new Blob([bytes], { type });
+                const bitmap = await createImageBitmap(blob, { imageOrientation: "none" });
+                const width = bitmap.width;
+                const height = bitmap.height;
+                const swap = orientation >= 5 && orientation <= 8;
+                const canvas = document.createElement("canvas");
+                canvas.width = swap ? height : width;
+                canvas.height = swap ? width : height;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) return null;
+                switch (orientation) {
+                    case 2: ctx.transform(-1, 0, 0, 1, width, 0); break;
+                    case 3: ctx.transform(-1, 0, 0, -1, width, height); break;
+                    case 4: ctx.transform(1, 0, 0, -1, 0, height); break;
+                    case 5: ctx.transform(0, 1, 1, 0, 0, 0); break;
+                    case 6: ctx.transform(0, 1, -1, 0, height, 0); break;
+                    case 7: ctx.transform(0, -1, -1, 0, height, width); break;
+                    case 8: ctx.transform(0, -1, 1, 0, 0, width); break;
+                }
+                ctx.drawImage(bitmap, 0, 0);
+                const outType = (type === "image/png" || type === "image/webp") ? type : "image/jpeg";
+                const outBlob = await new Promise((resolve) => canvas.toBlob(resolve, outType, 0.92));
+                if (!outBlob) return null;
+                const buffer = await outBlob.arrayBuffer();
+                return {
+                    bytes: new Uint8Array(buffer),
+                    type: outType,
+                    previewUrl: URL.createObjectURL(outBlob),
+                };
+            } catch (_) {
+                return null;
+            }
+        })
+    "#;
+    let function = js_sys::eval(script).ok()?;
+    let function: js_sys::Function = function.dyn_into().ok()?;
+    let array = js_sys::Uint8Array::from(bytes.as_slice());
+    let promise = function
+        .call3(
+            &JsValue::UNDEFINED,
+            &array,
+            &JsValue::from_str(&content_type),
+            &JsValue::from(orientation as u32),
+        )
+        .ok()?;
+    let promise: js_sys::Promise = promise.dyn_into().ok()?;
+    let result = JsFuture::from(promise).await.ok()?;
+    if result.is_null() || result.is_undefined() {
+        return None;
+    }
+    let bytes_value = js_sys::Reflect::get(&result, &JsValue::from_str("bytes")).ok()?;
+    let array: js_sys::Uint8Array = bytes_value.dyn_into().ok()?;
+    let type_value = js_sys::Reflect::get(&result, &JsValue::from_str("type")).ok()?;
+    let type_text = type_value.as_string()?;
+    let preview_value = js_sys::Reflect::get(&result, &JsValue::from_str("previewUrl")).ok()?;
+    let preview = preview_value.as_string()?;
+    Some((array.to_vec(), type_text, preview))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ComposerAttachment {
+    bytes: Vec<u8>,
+    content_type: String,
+    preview: String,
+    alt: String,
+}
+
+struct DecodedImage {
+    bytes: Vec<u8>,
+    content_type: String,
+    preview: String,
+}
+
+async fn decode_image_file(file: web_sys::File) -> Result<DecodedImage, String> {
+    if file.size() > 10.0 * 1024.0 * 1024.0 {
+        return Err("Image trop lourde : 10 Mo maximum.".to_string());
+    }
+    let content_type = file.type_();
+    if !content_type.starts_with("image/") {
+        return Err("Le fichier collé n’est pas une image.".to_string());
+    }
+    let raw_preview = web_sys::Url::create_object_url_with_blob(file.as_ref()).ok();
+    let Ok(buffer) = JsFuture::from(file.array_buffer()).await else {
+        return Err("Lecture de l’image impossible.".to_string());
+    };
+    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+    let orientation = jpeg_exif_orientation(&bytes);
+    if orientation > 1 {
+        if let Some((normalized, normalized_type, preview)) =
+            normalize_image_orientation(bytes.clone(), content_type.clone(), orientation).await
+        {
+            return Ok(DecodedImage {
+                bytes: normalized,
+                content_type: normalized_type,
+                preview,
+            });
+        }
+    }
+    Ok(DecodedImage {
+        bytes,
+        content_type,
+        preview: raw_preview.unwrap_or_default(),
+    })
+}
+
 fn load_image_file(
     file: web_sys::File,
     set_bytes: WriteSignal<Option<Vec<u8>>>,
@@ -795,16 +989,21 @@ fn load_image_file(
     set_pending.set(true);
     set_status.set("Lecture de l’image…".to_string());
     spawn_local(async move {
-        let Ok(buffer) = JsFuture::from(file.array_buffer()).await else {
-            set_pending.set(false);
-            set_status.set("Lecture de l’image impossible.".to_string());
-            return;
-        };
-        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-        set_bytes.set(Some(bytes));
-        set_type.set(content_type);
-        set_pending.set(false);
-        set_status.set(String::new());
+        match decode_image_file(file).await {
+            Ok(image) => {
+                set_bytes.set(Some(image.bytes));
+                set_type.set(image.content_type);
+                if !image.preview.is_empty() {
+                    set_preview.set(Some(image.preview));
+                }
+                set_pending.set(false);
+                set_status.set(String::new());
+            }
+            Err(error) => {
+                set_pending.set(false);
+                set_status.set(error);
+            }
+        }
     });
 }
 
@@ -828,18 +1027,83 @@ fn read_image(
     load_image_file(file, set_bytes, set_type, set_preview, set_pending, set_status);
 }
 
-fn clipboard_image_file(event: &web_sys::ClipboardEvent) -> Option<web_sys::File> {
-    let data = event.clipboard_data()?;
+fn add_composer_images(
+    files: Vec<web_sys::File>,
+    set_attachments: WriteSignal<Vec<ComposerAttachment>>,
+    set_pending: WriteSignal<bool>,
+    set_status: WriteSignal<String>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    set_pending.set(true);
+    set_status.set("Lecture des images…".to_string());
+    spawn_local(async move {
+        let mut last_error = None;
+        for file in files {
+            match decode_image_file(file).await {
+                Ok(image) => {
+                    set_attachments.update(|items| {
+                        items.push(ComposerAttachment {
+                            bytes: image.bytes,
+                            content_type: image.content_type,
+                            preview: image.preview,
+                            alt: String::new(),
+                        });
+                    });
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        set_pending.set(false);
+        set_status.set(last_error.unwrap_or_default());
+    });
+}
+
+fn read_composer_images(
+    event: &web_sys::Event,
+    set_attachments: WriteSignal<Vec<ComposerAttachment>>,
+    set_pending: WriteSignal<bool>,
+    set_status: WriteSignal<String>,
+) {
+    let Some(input) = event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
+    else {
+        return;
+    };
+    let Some(file_list) = input.files() else {
+        return;
+    };
+    let mut files = Vec::new();
+    for index in 0..file_list.length() {
+        if let Some(file) = file_list.get(index) {
+            files.push(file);
+        }
+    }
+    input.set_value("");
+    add_composer_images(files, set_attachments, set_pending, set_status);
+}
+
+fn clipboard_image_files(event: &web_sys::ClipboardEvent) -> Vec<web_sys::File> {
+    let Some(data) = event.clipboard_data() else {
+        return Vec::new();
+    };
     if let Some(files) = data.files() {
+        let mut out = Vec::new();
         for index in 0..files.length() {
             if let Some(file) = files.get(index) {
                 if file.type_().starts_with("image/") {
-                    return Some(file);
+                    out.push(file);
                 }
             }
         }
+        if !out.is_empty() {
+            return out;
+        }
     }
     let items = data.items();
+    let mut out = Vec::new();
     for index in 0..items.length() {
         let Some(item) = items.get(index) else {
             continue;
@@ -847,12 +1111,12 @@ fn clipboard_image_file(event: &web_sys::ClipboardEvent) -> Option<web_sys::File
         if item.kind() == "file" {
             if let Ok(Some(file)) = item.get_as_file() {
                 if file.type_().starts_with("image/") {
-                    return Some(file);
+                    out.push(file);
                 }
             }
         }
     }
-    None
+    out
 }
 
 fn search_accounts(
@@ -1442,6 +1706,46 @@ fn load_thread(
                 set_status.set(String::new());
             }
             Err(error) => set_status.set(format!("Erreur : {error}")),
+        }
+    });
+}
+
+fn refresh_thread_in_place(
+    session: Option<Session>,
+    id: String,
+    set_items: WriteSignal<Vec<Value>>,
+) {
+    let Some(session) = session else {
+        return;
+    };
+    spawn_local(async move {
+        let panel_scroll = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.query_selector(".thread-panel").ok().flatten())
+            .map(|panel| panel.scroll_top());
+        let result = async {
+            let mut client = Client::from_session(&session.relay, &session.actor, &session.token)?;
+            client.thread(&id).await
+        }
+        .await;
+        if let Ok(items) = result {
+            set_items.set(items);
+            if let Some(scroll_top) = panel_scroll {
+                let window = web_sys::window();
+                let document = window.as_ref().and_then(|window| window.document());
+                if let (Some(window), Some(document)) = (window, document) {
+                    let restore = Closure::<dyn FnMut()>::new(move || {
+                        if let Ok(Some(panel)) = document.query_selector(".thread-panel") {
+                            panel.set_scroll_top(scroll_top);
+                        }
+                    });
+                    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        restore.as_ref().unchecked_ref(),
+                        0,
+                    );
+                    restore.forget();
+                }
+            }
         }
     });
 }
@@ -2404,6 +2708,68 @@ fn thread_branch(
                     </div>
                     <time>{relative_time(published)}</time>
                 </header>
+                {match object.get("_thread_summary").and_then(Value::as_array).cloned() {
+                    Some(summary) if !summary.is_empty() => view! {
+                        <div class="thread-summary" on:click=|ev| ev.stop_propagation()>
+                            <span class="thread-summary-title">"Discussion"</span>
+                            <div class="thread-summary-list">
+                                {summary.into_iter().map(|entry| {
+                                    let id = entry["id"].as_str().unwrap_or("").to_string();
+                                    let actor = entry["actor"].as_str().unwrap_or("").to_string();
+                                    let name = entry["name"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|name| !name.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| actor_address(&actor));
+                                    let icon = entry["icon"].as_str().map(str::to_string);
+                                    let excerpt = entry["excerpt"].as_str().unwrap_or("").to_string();
+                                    let current = entry["current"].as_bool().unwrap_or(false);
+                                    let href = thread_server_href(&id);
+                                    let initial = name
+                                        .chars()
+                                        .next()
+                                        .unwrap_or('?')
+                                        .to_uppercase()
+                                        .to_string();
+                                    let avatar = match icon {
+                                        Some(src) => view! {
+                                            <img class="avatar small" src=src alt="" loading="lazy" referrerpolicy="no-referrer" />
+                                        }
+                                        .into_any(),
+                                        None => view! {
+                                            <span class="avatar avatar-fallback small">{initial}</span>
+                                        }
+                                        .into_any(),
+                                    };
+                                    view! {
+                                        <a
+                                            class="thread-summary-item"
+                                            class:current=current
+                                            href=href
+                                            data-account=actor
+                                            on:click=|ev| ev.stop_propagation()
+                                        >
+                                            {avatar}
+                                            <span class="thread-summary-text">
+                                                <strong>{name}</strong>
+                                                <span class="thread-summary-excerpt">{excerpt}</span>
+                                            </span>
+                                        </a>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        </div>
+                    }
+                    .into_any(),
+                    _ => object
+                        .get("inReplyTo")
+                        .and_then(Value::as_str)
+                        .map(|_| view! {
+                            <p class="reply-context">"↳ Dans une discussion — clique pour voir le fil"</p>
+                        })
+                        .into_any(),
+                }}
                 <div
                     class="post-content"
                     inner_html=content_html
@@ -2659,11 +3025,8 @@ fn App() -> impl IntoView {
     let (relay, set_relay) = signal(default_relay());
     let (username, set_username) = signal(String::new());
     let (content, set_content) = signal(String::new());
-    let (composer_image_bytes, set_composer_image_bytes) = signal(None::<Vec<u8>>);
-    let (composer_image_type, set_composer_image_type) = signal(String::new());
-    let (composer_image_preview, set_composer_image_preview) = signal(None::<String>);
-    let (composer_image_alt, set_composer_image_alt) = signal(String::new());
-    let (composer_image_pending, set_composer_image_pending) = signal(false);
+    let (composer_images, set_composer_images) = signal(Vec::<ComposerAttachment>::new());
+    let (composer_images_pending, set_composer_images_pending) = signal(false);
     let (edit_id, set_edit_id) = signal(None::<String>);
     let (composer_preview_mode, set_composer_preview_mode) = signal(false);
     let (composer_preview, set_composer_preview) = signal(None::<Value>);
@@ -2677,6 +3040,7 @@ fn App() -> impl IntoView {
     let (status, set_status) = signal(String::new());
     let (items, set_items) = signal(Vec::<Value>::new());
     let (thread_open, set_thread_open) = signal(false);
+    let (thread_over_profile, set_thread_over_profile) = signal(false);
     let (thread_items, set_thread_items) = signal(Vec::<Value>::new());
     let (thread_focus, set_thread_focus) = signal(None::<String>);
     let (thread_status, set_thread_status) = signal(String::new());
@@ -2702,6 +3066,7 @@ fn App() -> impl IntoView {
     let (view_tab, set_view_tab) = signal("posts".to_string());
 
     let open_profile_cb = Callback::new(move |actor: String| {
+        set_thread_over_profile.set(false);
         open_profile(
             session.get(),
             actor,
@@ -2715,6 +3080,7 @@ fn App() -> impl IntoView {
     });
 
     let open_thread_cb = Callback::new(move |id: String| {
+        set_thread_over_profile.set(view_open.get());
         load_thread(
             session.get(),
             id,
@@ -2745,7 +3111,6 @@ fn App() -> impl IntoView {
         set_composer_preview_mode.set(false);
         set_composer_open.set(true);
         set_search_open.set(false);
-        scroll_to_top();
     });
 
     let open_quote_cb = Callback::new(move |(id, actor): (String, String)| {
@@ -2760,7 +3125,6 @@ fn App() -> impl IntoView {
         set_composer_preview_mode.set(false);
         set_composer_open.set(true);
         set_search_open.set(false);
-        scroll_to_top();
     });
 
     Effect::new(move |_| {
@@ -2805,17 +3169,13 @@ fn App() -> impl IntoView {
         set_quote_actor.set(None);
         set_quote_handle.set(None);
         set_content.set(text);
-        set_composer_image_bytes.set(None);
-        set_composer_image_type.set(String::new());
-        set_composer_image_preview.set(None);
-        set_composer_image_alt.set(String::new());
-        set_composer_image_pending.set(false);
+        set_composer_images.set(Vec::new());
+        set_composer_images_pending.set(false);
         set_composer_preview_mode.set(false);
         set_composer_preview.set(None);
         set_composer_preview_url.set(None);
         set_composer_open.set(true);
         set_search_open.set(false);
-        scroll_to_top();
     });
     provide_context(open_edit_cb);
 
@@ -3729,14 +4089,12 @@ fn App() -> impl IntoView {
         };
         let text = content.get();
         let text = text.trim().to_string();
-        let image_bytes = composer_image_bytes.get();
-        let image_type = composer_image_type.get();
-        let image_alt = composer_image_alt.get();
-        if text.is_empty() && image_bytes.is_none() {
+        let images = composer_images.get();
+        if text.is_empty() && images.is_empty() {
             return;
         }
-        if composer_image_pending.get() {
-            set_status.set("Lecture de l’image en cours…".to_string());
+        if composer_images_pending.get() {
+            set_status.set("Lecture des images en cours…".to_string());
             return;
         }
         let parent = reply_to.get();
@@ -3744,43 +4102,55 @@ fn App() -> impl IntoView {
         let quote = quote_to.get();
         let quote_actor_value = quote_actor.get();
         let in_thread = thread_open.get();
+        let thread_refresh_id = if in_thread { thread_focus.get() } else { None };
+        let is_reply = parent.is_some();
         let editing = edit_id.get();
         set_status.set("Publication…".to_string());
         spawn_local(async move {
             match Client::from_session(&stored.relay, &stored.actor, &stored.token) {
                 Ok(mut client) => {
+                    let parent_focus = parent.clone();
                     let result = async {
-                        let media_url = match image_bytes {
-                            Some(bytes) => Some(client.upload_media(bytes, &image_type).await?),
-                            None => None,
-                        };
-                        let media = media_url.as_deref().map(|url| MediaRef {
-                            url,
-                            media_type: &image_type,
-                            alt: &image_alt,
-                        });
+                        let mut uploaded: Vec<(String, String, String)> = Vec::new();
+                        for image in &images {
+                            let url = client
+                                .upload_media(image.bytes.clone(), &image.content_type)
+                                .await?;
+                            uploaded.push((url, image.content_type.clone(), image.alt.clone()));
+                        }
+                        let media: Vec<MediaRef> = uploaded
+                            .iter()
+                            .map(|(url, media_type, alt)| MediaRef {
+                                url,
+                                media_type,
+                                alt,
+                            })
+                            .collect();
                         match (editing, quote, quote_actor_value, parent, parent_actor) {
                             (Some(object_id), _, _, _, _) => {
-                                client.edit_with_media(&object_id, &text, media).await
+                                client
+                                    .edit_with_attachments(&object_id, &text, &media)
+                                    .await
                             }
                             (_, Some(quote), Some(actor), _, _) => {
-                                client.quote_with_media(&quote, &actor, &text, media).await
+                                client
+                                    .quote_with_attachments(&quote, &actor, &text, &media)
+                                    .await
                             }
                             (_, _, _, Some(parent), Some(actor)) => {
-                                client.reply_with_media(&text, &parent, &actor, media).await
+                                client
+                                    .reply_with_attachments(&text, &parent, &actor, &media)
+                                    .await
                             }
-                            _ => client.post_with_media(&text, media).await,
+                            _ => client.post_with_attachments(&text, &media).await,
                         }
                     }
                     .await;
                     match result {
                         Ok(_) => {
                             set_content.set(String::new());
-                            set_composer_image_bytes.set(None);
-                            set_composer_image_type.set(String::new());
-                            set_composer_image_preview.set(None);
-                            set_composer_image_alt.set(String::new());
-                            set_composer_image_pending.set(false);
+                            set_composer_images.set(Vec::new());
+                            set_composer_images_pending.set(false);
                             set_reply_to.set(None);
                             set_reply_actor.set(None);
                             set_reply_handle.set(None);
@@ -3792,13 +4162,6 @@ fn App() -> impl IntoView {
                             set_composer_preview.set(None);
                             set_composer_preview_url.set(None);
                             set_composer_open.set(false);
-                            if in_thread {
-                                close_thread(
-                                    set_thread_open,
-                                    set_thread_pushed,
-                                    thread_pushed.get(),
-                                );
-                            }
                             if view_open.get_untracked() {
                                 if let Some(viewing) = view_actor.get_untracked() {
                                     let stored_for_view = stored.clone();
@@ -3815,7 +4178,20 @@ fn App() -> impl IntoView {
                                     });
                                 }
                             }
-                            refresh(Some(stored), set_items, set_status);
+                            if in_thread {
+                                let focus_id = thread_refresh_id
+                                    .clone()
+                                    .or(parent_focus);
+                                if let Some(focus_id) = focus_id {
+                                    refresh_thread_in_place(
+                                        Some(stored),
+                                        focus_id,
+                                        set_thread_items,
+                                    );
+                                }
+                            } else if !is_reply {
+                                refresh(Some(stored), set_items, set_status);
+                            }
                         }
                         Err(error) => set_status.set(format!("Erreur : {error}")),
                     }
@@ -4159,14 +4535,13 @@ fn App() -> impl IntoView {
                             prop:value=move || content.get()
                             on:input=move |ev| set_content.set(event_target_value(&ev))
                             on:paste=move |ev| {
-                                if let Some(file) = clipboard_image_file(&ev) {
+                                let files = clipboard_image_files(&ev);
+                                if !files.is_empty() {
                                     ev.prevent_default();
-                                    load_image_file(
-                                        file,
-                                        set_composer_image_bytes,
-                                        set_composer_image_type,
-                                        set_composer_image_preview,
-                                        set_composer_image_pending,
+                                    add_composer_images(
+                                        files,
+                                        set_composer_images,
+                                        set_composer_images_pending,
                                         set_status,
                                     );
                                 }
@@ -4175,58 +4550,75 @@ fn App() -> impl IntoView {
                     }
                     .into_any()
                 }}
-                <label class="composer-upload" title="Ajouter une image (ou colle-la dans le texte)">
+                <label class="composer-upload" title="Ajouter des images (ou colle-les dans le texte)">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="3" y="3" width="18" height="18" rx="2"></rect>
                         <circle cx="8.5" cy="8.5" r="1.5"></circle>
                         <path d="m21 15-5-5L5 21"></path>
                     </svg>
-                    "Ajouter une image"
+                    "Ajouter des images"
                     <input
                         type="file"
+                        multiple=true
                         accept="image/png,image/jpeg,image/gif,image/webp"
-                        on:change=move |ev| read_image(
+                        on:change=move |ev| read_composer_images(
                             &ev,
-                            set_composer_image_bytes,
-                            set_composer_image_type,
-                            set_composer_image_preview,
-                            set_composer_image_pending,
+                            set_composer_images,
+                            set_composer_images_pending,
                             set_status,
                         )
                     />
                 </label>
-                {move || composer_image_preview.get().map(|src| view! {
-                    <div class="composer-attachment">
-                        <div class="composer-attachment-preview">
-                            <img src=src alt="Aperçu de l’image jointe" />
-                            <button
-                                class="composer-remove"
-                                title="Retirer l’image"
-                                aria-label="Retirer l’image"
-                                on:click=move |_| {
-                                set_composer_image_bytes.set(None);
-                                set_composer_image_type.set(String::new());
-                                set_composer_image_preview.set(None);
-                                set_composer_image_alt.set(String::new());
-                                set_composer_image_pending.set(false);
-                                set_status.set(String::new());
-                            }>
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                    <path d="M18 6 6 18"></path>
-                                    <path d="m6 6 12 12"></path>
-                                </svg>
-                            </button>
-                        </div>
-                        <label class="composer-alt">"Texte alternatif (alt)"
-                            <textarea
-                                rows="3"
-                                placeholder="Décris l’image pour l’accessibilité"
-                                prop:value=move || composer_image_alt.get()
-                                on:input=move |ev| set_composer_image_alt.set(event_target_value(&ev))
-                            ></textarea>
-                        </label>
+                {move || (!composer_images.get().is_empty()).then(|| view! {
+                    <div class="composer-attachments">
+                        {move || composer_images.get().into_iter().enumerate().map(|(index, image)| {
+                            let preview = image.preview;
+                            view! {
+                                <div class="composer-attachment">
+                                    <div class="composer-attachment-preview">
+                                        <img src=preview alt="Aperçu de l’image jointe" />
+                                        <button
+                                            class="composer-remove"
+                                            title="Retirer l’image"
+                                            aria-label="Retirer l’image"
+                                            on:click=move |_| {
+                                                set_composer_images.update(|items| {
+                                                    if index < items.len() {
+                                                        items.remove(index);
+                                                    }
+                                                });
+                                            }
+                                        >
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                <path d="M18 6 6 18"></path>
+                                                <path d="m6 6 12 12"></path>
+                                            </svg>
+                                        </button>
+                                    </div>
+                                    <label class="composer-alt">"Texte alternatif (alt)"
+                                        <textarea
+                                            rows="2"
+                                            placeholder="Décris l’image pour l’accessibilité"
+                                            prop:value=move || composer_images
+                                                .get()
+                                                .get(index)
+                                                .map(|image| image.alt.clone())
+                                                .unwrap_or_default()
+                                            on:input=move |ev| {
+                                                let value = event_target_value(&ev);
+                                                set_composer_images.update(|items| {
+                                                    if let Some(item) = items.get_mut(index) {
+                                                        item.alt = value;
+                                                    }
+                                                });
+                                            }
+                                        ></textarea>
+                                    </label>
+                                </div>
+                            }
+                        }).collect_view()}
                     </div>
                 })}
                 <button class="primary" on:click=on_post>"Publier"</button>
@@ -4868,6 +5260,7 @@ fn App() -> impl IntoView {
                 view! {
                     <div
                         class="thread-overlay"
+                        class:above-profile=move || thread_over_profile.get()
                         on:click=move |_| close_thread(set_thread_open, set_thread_pushed, thread_pushed.get())
                     >
                         <section class="thread-panel" on:click=|ev| ev.stop_propagation()>
@@ -5918,7 +6311,9 @@ body {
   position: absolute; inset: 0; width: 100%; height: 100%;
   margin: 0; padding: 0; opacity: 0; cursor: pointer;
 }
+.composer-attachments { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: .6rem; margin: .6rem 0; }
 .composer-attachment { display: flex; flex-direction: column; gap: .65rem; margin: .6rem 0; padding: .65rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #faf6f0; }
+.composer-attachments .composer-attachment { margin: 0; }
 .composer-attachment-preview { position: relative; align-self: flex-start; max-width: 100%; }
 .composer-attachment img { display: block; max-width: 100%; max-height: 16rem; width: auto; height: auto; border-radius: 8px; object-fit: contain; background: #fff; }
 .composer-alt { display: block; width: 100%; margin: 0; }
@@ -6100,6 +6495,7 @@ summary { cursor: pointer; }
 .thread-summary-text strong { font-size: .82rem; }
 .thread-summary-excerpt { color: #6b5a48; font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-overlay { position: fixed; inset: 0; z-index: 20; display: flex; justify-content: center; padding: 1rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); overflow: auto; background: rgb(31 27 22 / 45%); }
+.thread-overlay.above-profile { z-index: 28; }
 .thread-panel { width: 100%; max-width: 44rem; max-height: calc(100vh - 8rem); overflow: auto; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .thread-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
 .thread-head h2 { margin: 0; font-size: 1.25rem; }

@@ -109,10 +109,11 @@ pub(crate) async fn receive_follow(
         shared_inbox: remote.shared_inbox.clone(),
         follow_id: activity["id"].as_str().map(str::to_string),
     };
-    let (transport, local_id) = {
+    let (transport, local_id, already_following) = {
         let mut local = local.lock().await;
+        let already_following = local.followers.contains_key(&remote.id);
         local.followers.insert(remote.id.clone(), follower.clone());
-        (local.transport.clone(), local.id.clone())
+        (local.transport.clone(), local.id.clone(), already_following)
     };
     if let Err(error) = state.db.upsert_follower(&local_id, &follower) {
         tracing::warn!(error = %error, "persistance du follower impossible");
@@ -126,24 +127,28 @@ pub(crate) async fn receive_follow(
     ) {
         tracing::warn!(error = %error, "persistance du profil du follower impossible");
     }
-    let notification_id = activity["id"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("follow:{}:{}", local_id, remote.id));
-    let created_at = activity["published"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-    if let Err(error) = state.db.insert_notification(
-        &local_id,
-        &notification_id,
-        "follow",
-        &remote.id,
-        None,
-        activity,
-        &created_at,
-    ) {
-        tracing::warn!(error = %error, "persistance de la notification d'abonnement impossible");
+    if !already_following {
+        let notification_id = activity["id"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("follow:{}:{}", local_id, remote.id));
+        let created_at = activity["published"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            });
+        if let Err(error) = state.db.insert_notification(
+            &local_id,
+            &notification_id,
+            "follow",
+            &remote.id,
+            None,
+            activity,
+            &created_at,
+        ) {
+            tracing::warn!(error = %error, "persistance de la notification d'abonnement impossible");
+        }
     }
     tracing::info!(follower = %remote.id, local = %local_id, "nouvel abonné");
 
@@ -203,6 +208,12 @@ pub(crate) async fn receive_undo(
                 if removed {
                     if let Err(error) = state.db.delete_follower(&local_id, remote.id.as_str()) {
                         tracing::warn!(error = %error, "suppression du follower impossible");
+                    }
+                    if let Err(error) = state
+                        .db
+                        .delete_follow_notifications(&local_id, remote.id.as_str())
+                    {
+                        tracing::warn!(error = %error, "suppression de la notification d'abonnement impossible");
                     }
                 }
             }

@@ -577,10 +577,6 @@ fn http_client() -> Result<reqwest::Client> {
     builder.build().context("construction du client HTTP")
 }
 
-/// Lit une variable `FEDIVERS_*`, avec repli sur l'ancien préfixe `M0_*`.
 fn client_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().or_else(|| {
-        name.strip_prefix("FEDIVERS_")
-            .and_then(|suffix| std::env::var(format!("M0_{suffix}")).ok())
-    })
+    std::env::var(name).ok()
 }

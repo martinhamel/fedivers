@@ -81,13 +81,8 @@ impl Config {
     }
 }
 
-/// Lit une variable `FEDIVERS_*`, avec repli sur l'ancien préfixe `M0_*`
-/// pour ne pas casser les déploiements existants.
 fn env_var(name: &str) -> Option<String> {
-    env::var(name).ok().or_else(|| {
-        name.strip_prefix("FEDIVERS_")
-            .and_then(|suffix| env::var(format!("M0_{suffix}")).ok())
-    })
+    env::var(name).ok()
 }
 
 fn env_string(name: &str, default: &str) -> String {

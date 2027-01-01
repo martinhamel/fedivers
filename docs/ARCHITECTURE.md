@@ -238,8 +238,7 @@ Un laboratoire d'interop, pas un déploiement de production :
 Le déploiement réel sur `fedora@veloinfo.quebec` :
 
 - `run-server.sh` : conteneur `fedivers-server` sur `127.0.0.1:8443`, volume
-  Docker persistant (reprise du volume historique `fedivers-m0-data` s'il
-  existe), lecture seule ;
+  Docker persistant `fedivers-data`, lecture seule ;
 - `server.env.example` : variables `FEDIVERS_*` de production ;
 - `mailer.py` : envoi des messages de `mail_outbox` via DeltaChat/SMTP ;
 - `certbot.sh` et `nginx/` : TLS, PWA `/app/`, page de profil, API.

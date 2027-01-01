@@ -1256,6 +1256,15 @@ impl Db {
         Ok(count.max(0) as u64)
     }
 
+    pub fn delete_follow_notifications(&self, local_id: &str, actor: &str) -> Result<()> {
+        self.conn()?.execute(
+            "DELETE FROM notifications
+             WHERE local_id = ?1 AND kind = 'follow' AND actor = ?2",
+            params![local_id, actor],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_notification_read(&self, local_id: &str, id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         self.conn()?.execute(

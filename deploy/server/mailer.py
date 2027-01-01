@@ -19,15 +19,9 @@ import urllib.parse
 import urllib.request
 from email.message import EmailMessage
 
-def _default_db_path():
-    for volume in ("fedivers-data", "fedivers-m0-data"):
-        candidate = f"/var/lib/docker/volumes/{volume}/_data/relay.db"
-        if os.path.exists(candidate):
-            return candidate
-    return "/var/lib/docker/volumes/fedivers-data/_data/relay.db"
-
-
-DB_PATH = os.environ.get("MAIL_DB", _default_db_path())
+DB_PATH = os.environ.get(
+    "MAIL_DB", "/var/lib/docker/volumes/fedivers-data/_data/relay.db"
+)
 FROM_ADDR = os.environ.get("MAIL_FROM_ADDR", "veloinfo9@e2ee.wang")
 FROM_NAME = os.environ.get("MAIL_FROM_NAME", "Vélo info")
 DIRECT_FROM = os.environ.get("MAIL_DIRECT_FROM", "noreply@veloinfo.quebec")
