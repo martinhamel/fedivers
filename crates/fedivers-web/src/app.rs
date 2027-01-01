@@ -574,7 +574,7 @@ fn PostContent(
     html: String,
     open_profile: Callback<String>,
     open_hashtag: Callback<String>,
-    #[prop(optional, default = 420)] limit: usize,
+    #[prop(optional, default = 750)] limit: usize,
 ) -> impl IntoView {
     let html = without_inline_images(&html);
     let plain = html_to_text(&html);
@@ -2307,7 +2307,6 @@ fn embedded_post(
         <div class="quote-card">
             <div class="quote-head">
                 {avatar}
-                <span class="quote-label">{label}</span>
                 <a
                     class="author"
                     href=author_for_href
@@ -2320,6 +2319,7 @@ fn embedded_post(
                 >
                     {author_view}
                 </a>
+                <span class="quote-label">{label}</span>
             </div>
             <PostContent
                 html=content_html
@@ -3779,6 +3779,7 @@ fn App() -> impl IntoView {
     let (composer_preview_mode, set_composer_preview_mode) = signal(false);
     let (composer_preview, set_composer_preview) = signal(None::<Value>);
     let (composer_preview_url, set_composer_preview_url) = signal(None::<String>);
+    let (composer_visibility, set_composer_visibility) = signal("public".to_string());
     let (composer_suggest_kind, set_composer_suggest_kind) = signal(None::<String>);
     let (composer_suggest_items, set_composer_suggest_items) = signal(Vec::<Value>::new());
     let (composer_suggest_index, set_composer_suggest_index) = signal(0usize);
@@ -3883,6 +3884,7 @@ fn App() -> impl IntoView {
         set_reply_actor.set(Some(actor));
         set_reply_handle.set(Some(handle));
         set_composer_preview_mode.set(false);
+        set_composer_visibility.set("public".to_string());
         set_composer_open.set(true);
         set_search_open.set(false);
     });
@@ -3897,6 +3899,7 @@ fn App() -> impl IntoView {
         set_reply_actor.set(None);
         set_reply_handle.set(None);
         set_composer_preview_mode.set(false);
+        set_composer_visibility.set("public".to_string());
         set_composer_open.set(true);
         set_search_open.set(false);
     });
@@ -3948,6 +3951,7 @@ fn App() -> impl IntoView {
         set_composer_preview_mode.set(false);
         set_composer_preview.set(None);
         set_composer_preview_url.set(None);
+        set_composer_visibility.set("public".to_string());
         set_composer_open.set(true);
         set_search_open.set(false);
     });
@@ -4969,8 +4973,13 @@ fn App() -> impl IntoView {
         };
         let text = content.get();
         let text = text.trim().to_string();
+        let visibility = composer_visibility.get();
         let images = composer_images.get();
         if text.is_empty() && images.is_empty() {
+            return;
+        }
+        if edit_id.get().is_none() && visibility == "direct" && !text.contains('@') {
+            set_status.set("Un message direct doit mentionner au moins un compte.".to_string());
             return;
         }
         if composer_images_pending.get() {
@@ -5014,21 +5023,38 @@ fn App() -> impl IntoView {
                             }
                             (_, Some(quote), Some(actor), _, _) => {
                                 client
-                                    .quote_with_attachments(&quote, &actor, &text, &media)
+                                    .quote_with_attachments_visibility(
+                                        &quote,
+                                        &actor,
+                                        &text,
+                                        &media,
+                                        &visibility,
+                                    )
                                     .await
                             }
                             (_, _, _, Some(parent), Some(actor)) => {
                                 client
-                                    .reply_with_attachments(&text, &parent, &actor, &media)
+                                    .reply_with_attachments_visibility(
+                                        &text,
+                                        &parent,
+                                        &actor,
+                                        &media,
+                                        &visibility,
+                                    )
                                     .await
                             }
-                            _ => client.post_with_attachments(&text, &media).await,
+                            _ => {
+                                client
+                                    .post_with_attachments_visibility(&text, &media, &visibility)
+                                    .await
+                            }
                         }
                     }
                     .await;
                     match result {
                         Ok(_) => {
                             set_content.set(String::new());
+                            set_composer_visibility.set("public".to_string());
                             set_composer_images.set(Vec::new());
                             set_composer_images_pending.set(false);
                             set_reply_to.set(None);
@@ -5347,16 +5373,6 @@ fn App() -> impl IntoView {
 
             {move || composer_open.get().then(|| view! {
             <section class="card sheet" id="composer-sheet">
-                <button class="sheet-close" on:click=move |_| {
-                    set_composer_open.set(false);
-                    set_reply_to.set(None);
-                    set_reply_actor.set(None);
-                    set_reply_handle.set(None);
-                    set_quote_to.set(None);
-                    set_quote_actor.set(None);
-                    set_quote_handle.set(None);
-                    set_edit_id.set(None);
-                }>"Fermer"</button>
                 {move || reply_handle.get().map(|handle| view! {
                     <div class="reply-target">
                         <span>"En réponse à " <strong>{handle}</strong></span>
@@ -5641,6 +5657,20 @@ fn App() -> impl IntoView {
                     }
                     .into_any()
                 }}
+                {move || edit_id.get().is_none().then(|| view! {
+                    <label class="composer-visibility">
+                        <span>"Visibilité"</span>
+                        <select
+                            prop:value=move || composer_visibility.get()
+                            on:change=move |ev| set_composer_visibility.set(event_target_value(&ev))
+                        >
+                            <option value="public">"Public — tout le monde"</option>
+                            <option value="unlisted">"Non listé — hors fils publics"</option>
+                            <option value="followers">"Abonnés — tes abonnés"</option>
+                            <option value="direct">"Direct — comptes mentionnés"</option>
+                        </select>
+                    </label>
+                })}
                 <label class="composer-upload" title="Ajouter des images (ou colle-les dans le texte)">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -5729,7 +5759,10 @@ fn App() -> impl IntoView {
 
             {move || search_open.get().then(|| view! {
             <section class="card sheet" id="search-sheet">
-                <button class="sheet-close" on:click=move |_| set_search_open.set(false)>"Fermer"</button>
+                <div class="sheet-head">
+                    <h2 class="sheet-title">"Recherche"</h2>
+                    <button class="overlay-close" on:click=move |_| set_search_open.set(false)>"Fermer"</button>
+                </div>
                 <form on:submit=move |ev| {
                     ev.prevent_default();
                     search_cb.run(());
@@ -5884,8 +5917,10 @@ fn App() -> impl IntoView {
 
             {move || notifications_open.get().then(|| view! {
             <section class="card sheet" id="notifications-sheet">
-                <button class="sheet-close" on:click=move |_| set_notifications_open.set(false)>"Fermer"</button>
-                <h2 class="sheet-title">"Notifications"</h2>
+                <div class="sheet-head">
+                    <h2 class="sheet-title">"Notifications"</h2>
+                    <button class="overlay-close" on:click=move |_| set_notifications_open.set(false)>"Fermer"</button>
+                </div>
                 <div class="notifications-head">
                     <span class="muted">
                         {move || {
@@ -6347,19 +6382,19 @@ fn App() -> impl IntoView {
                         <section class="thread-panel" on:click=|ev| ev.stop_propagation()>
                             <header class="thread-head">
                                 <h2>"Discussion"</h2>
+                                <button
+                                    class="overlay-close"
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        close_thread(set_thread_open, set_thread_pushed, thread_pushed.get());
+                                    }
+                                >
+                                    "Fermer"
+                                </button>
                             </header>
                             <p class="status">{move || thread_status.get()}</p>
                             {thread_items_view(items, &focus, open_profile_cb, open_hashtag_cb, open_thread_cb, open_reply_cb, open_quote_cb, session, set_items, set_lightbox_images, set_lightbox_index)}
                         </section>
-                        <button
-                            class="thread-close"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                close_thread(set_thread_open, set_thread_pushed, thread_pushed.get());
-                            }
-                        >
-                            "Fermer"
-                        </button>
                     </div>
                 }
             })}
@@ -6372,6 +6407,18 @@ fn App() -> impl IntoView {
                         on:click=move |_| close_profile(set_view_open, set_view_pushed, view_pushed.get())
                     >
                         <section class="profile-card profile-view-card" on:click=|ev| ev.stop_propagation()>
+                            <div class="profile-view-head">
+                                <strong>"Profil"</strong>
+                                <button
+                                    class="overlay-close"
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        close_profile(set_view_open, set_view_pushed, view_pushed.get());
+                                    }
+                                >
+                                    "Fermer"
+                                </button>
+                            </div>
                             {match data {
                                 Some(profile) => {
                                     let actor = profile["actor"].as_str().unwrap_or("").to_string();
@@ -6905,15 +6952,6 @@ fn App() -> impl IntoView {
                                 .into_any(),
                             }}
                         </section>
-                        <button
-                            class="thread-close"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                close_profile(set_view_open, set_view_pushed, view_pushed.get());
-                            }
-                        >
-                            "Fermer"
-                        </button>
                     </div>
                 }
             })}
@@ -7134,6 +7172,7 @@ fn App() -> impl IntoView {
                         } else {
                             None
                         }}
+                        <div class="lightbox-topbar">
                         <div class="lightbox-tools" on:click=|ev| ev.stop_propagation()>
                             <button
                                 type="button"
@@ -7175,7 +7214,7 @@ fn App() -> impl IntoView {
                             </button>
                         </div>
                         <button
-                            class="thread-close"
+                            class="overlay-close lightbox-close"
                             on:click=move |ev| {
                                 ev.stop_propagation();
                                 set_lightbox_images.set(Vec::new());
@@ -7183,6 +7222,7 @@ fn App() -> impl IntoView {
                         >
                             "Fermer"
                         </button>
+                        </div>
                     </div>
                 })
             }}
@@ -7198,6 +7238,7 @@ fn App() -> impl IntoView {
                         if composer_open.get() {
                             set_composer_preview_mode.set(false);
                             set_edit_id.set(None);
+                            set_composer_visibility.set("public".to_string());
                         }
                         set_search_open.set(false);
                         set_notifications_open.set(false);
@@ -7569,15 +7610,29 @@ body {
 .notification-row time { color: #7a6a58; font-size: .75rem; }
 .notif-dot { width: .55rem; height: .55rem; border-radius: 50%; background: #8a4b1f; flex: none; margin-top: .35rem; }
 .reply-target { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; padding: .45rem .6rem; margin-bottom: .6rem; border-radius: 8px; background: #f3e7da; color: #8a4b1f; font-size: .82rem; }
+.composer-visibility { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; margin: .65rem 0 .35rem; }
+.composer-visibility span { flex: none; }
+.composer-visibility select {
+  flex: 0 1 auto; width: auto; max-width: min(100%, 20rem); min-width: 0;
+  padding: .45rem .65rem; border: 1px solid #d8ccbc;
+  border-radius: 10px; background: #fff; color: inherit; font: inherit; font-size: .88rem;
+}
 .reply-target button { padding: .2rem .45rem; font-size: .75rem; }
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-width: calc(100vw - 1.5rem); min-width: 0; max-height: 80vh; overflow-y: auto; overflow-x: hidden; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 #composer-sheet textarea { min-height: 11rem; resize: vertical; }
-.sheet-close {
-  position: sticky; top: .1rem; z-index: 6;
-  display: block; margin: -.45rem -.45rem -2.3rem auto;
-  padding: .6rem .95rem; border-radius: 999px; border: 1px solid #8a4b1f;
-  background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
-  font-weight: 600;
+.sheet-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  margin: .1rem 0 .4rem;
+}
+.sheet-head .sheet-title { margin: 0; }
+.overlay-close {
+  flex: none; padding: .35rem .75rem; border-radius: 999px;
+  border: 1px solid #d8ccbc; background: #fff; color: #5d4e3e;
+  font-size: .84rem; font-weight: 600;
+}
+.profile-view-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  padding: .65rem 1.1rem; border-bottom: 1px solid #e4dbcf;
 }
 .composer-tabs { display: flex; gap: .3rem; margin: .4rem 0 .6rem; border-bottom: 1px solid #e4dbcf; }
 .composer-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: .45rem .75rem; color: #7a6a58; }
@@ -7846,10 +7901,20 @@ summary { cursor: pointer; }
 }
 .lightbox-stage.zoomed img { transition: none; }
 .lightbox figcaption { color: #f0e8dc; font-size: .85rem; text-align: center; }
+.lightbox-topbar {
+  position: fixed; left: 1rem; right: 1rem; top: calc(.8rem + env(safe-area-inset-top)); z-index: 41;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem;
+  pointer-events: none;
+}
+.lightbox-topbar > * { pointer-events: auto; }
 .lightbox-tools {
-  position: fixed; left: 1rem; top: calc(.8rem + env(safe-area-inset-top)); z-index: 41;
   display: flex; gap: .35rem; padding: .3rem; border-radius: 999px;
   background: rgb(0 0 0 / 55%);
+}
+.lightbox-close {
+  padding: .45rem .85rem; border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 25%); background: rgb(0 0 0 / 55%);
+  color: #fff; font-weight: 600;
 }
 .lightbox-tools button { min-width: 2.4rem; padding: .45rem .65rem; border-radius: 999px; border: 1px solid rgb(255 255 255 / 25%); background: rgb(255 255 255 / 14%); color: #fff; font-weight: 600; }
 .lightbox-tools button:disabled { opacity: .4; }
@@ -7895,13 +7960,7 @@ summary { cursor: pointer; }
 .profile-posts { padding: .7rem 1.1rem 1.3rem; }
 .profile-posts .post { margin-bottom: .7rem; }
 .search-result .who { cursor: pointer; }
-.thread-close {
-  position: fixed; right: 1rem; top: calc(.8rem + env(safe-area-inset-top)); z-index: 50;
-  padding: .65rem 1.05rem; border-radius: 999px; border: 1px solid #8a4b1f;
-  background: #8a4b1f; color: #fff; box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
-  font-weight: 600;
-}
-.thread-panel .thread-head { padding-right: 5.5rem; }
+
 .thread-post {
   display: block;
   background: transparent; border: 0; border-radius: 0; box-shadow: none;
@@ -7963,7 +8022,7 @@ summary { cursor: pointer; }
   .reaction-row .handle, .link-preview .description, .post-content, .profile-bio {
     color: #c9b8a4;
   }
-  input, textarea, .composer-preview {
+  input, textarea, select, .composer-preview {
     background: #24201b; border-color: #4a4036; color: #f0e9df;
   }
   .composer-tabs { border-color: #3a332c; }

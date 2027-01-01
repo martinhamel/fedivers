@@ -715,8 +715,24 @@ pub(crate) async fn delivery_targets(
             }
         }
         _ => {
-            for follower in followers {
-                targets.push(follower.preferred_inbox().to_string());
+            let direct_note = matches!(activity["type"].as_str(), Some("Create") | Some("Update"))
+                && activity
+                    .get("object")
+                    .filter(|value| value.is_object())
+                    .map(|object| {
+                        let mut object_addresses = addresses(object);
+                        object_addresses.extend(addresses(activity));
+                        !object_addresses.is_empty()
+                            && !object_addresses.iter().any(|address| {
+                                address == "https://www.w3.org/ns/activitystreams#Public"
+                                    || address.ends_with("/followers")
+                            })
+                    })
+                    .unwrap_or(false);
+            if !direct_note {
+                for follower in followers {
+                    targets.push(follower.preferred_inbox().to_string());
+                }
             }
 
             let mut addressed = addresses(activity);

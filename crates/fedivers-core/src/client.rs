@@ -232,7 +232,16 @@ impl Client {
         content: &str,
         media: &[MediaRef<'_>],
     ) -> Result<Value> {
-        self.post_note(content, None, None, media).await
+        self.post_note(content, None, None, media, "public").await
+    }
+
+    pub async fn post_with_attachments_visibility(
+        &mut self,
+        content: &str,
+        media: &[MediaRef<'_>],
+        visibility: &str,
+    ) -> Result<Value> {
+        self.post_note(content, None, None, media, visibility).await
     }
 
     pub async fn reply(&mut self, content: &str, parent: &str, parent_actor: &str) -> Result<Value> {
@@ -266,8 +275,52 @@ impl Client {
         parent_actor: &str,
         media: &[MediaRef<'_>],
     ) -> Result<Value> {
-        self.post_note(content, Some(parent), Some(parent_actor), media)
+        self.post_note(content, Some(parent), Some(parent_actor), media, "public")
             .await
+    }
+
+    pub async fn reply_with_attachments_visibility(
+        &mut self,
+        content: &str,
+        parent: &str,
+        parent_actor: &str,
+        media: &[MediaRef<'_>],
+        visibility: &str,
+    ) -> Result<Value> {
+        self.post_note(content, Some(parent), Some(parent_actor), media, visibility)
+            .await
+    }
+
+    fn visibility_addresses(
+        &self,
+        visibility: &str,
+        mentions: &[String],
+    ) -> (Vec<Value>, Vec<Value>) {
+        let followers = format!("{}/followers", self.actor);
+        let mut mention_values: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for mention in mentions {
+            if mention == &self.actor || !seen.insert(mention.clone()) {
+                continue;
+            }
+            mention_values.push(json!(mention));
+        }
+        match visibility {
+            "unlisted" => (
+                vec![json!(followers)],
+                std::iter::once(json!(PUBLIC))
+                    .chain(mention_values.into_iter())
+                    .collect(),
+            ),
+            "followers" => (vec![json!(followers)], mention_values),
+            "direct" => (mention_values, Vec::new()),
+            _ => (
+                vec![json!(PUBLIC)],
+                std::iter::once(json!(followers))
+                    .chain(mention_values.into_iter())
+                    .collect(),
+            ),
+        }
     }
 
     async fn post_note(
@@ -276,6 +329,7 @@ impl Client {
         parent: Option<&str>,
         parent_actor: Option<&str>,
         media: &[MediaRef<'_>],
+        visibility: &str,
     ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
@@ -290,48 +344,23 @@ impl Client {
             .await;
         let html = crate::markdown::to_html(&body);
 
-        let mut cc = vec![format!("{}/followers", self.actor)];
-        let mut seen_cc = std::collections::HashSet::new();
+        let mut mentions = cc_mentions;
         if let Some(parent_actor) = parent_actor {
-            if seen_cc.insert(parent_actor.to_string()) {
-                cc.push(parent_actor.to_string());
+            if !mentions.iter().any(|id| id == parent_actor) {
+                mentions.push(parent_actor.to_string());
             }
         }
-        for actor_id in cc_mentions {
-            if seen_cc.insert(actor_id.clone()) {
-                cc.push(actor_id);
-            }
-        }
-        if let (Some(parent), Some(parent_actor), Some(mention)) = (parent, parent_actor, mention) {
+        let (to, cc) = self.visibility_addresses(visibility, &mentions);
+        if let (Some(parent_actor), Some(handle)) = (parent_actor, mention) {
             if !tags.iter().any(|tag| {
                 tag["type"].as_str() == Some("Mention") && tag["href"].as_str() == Some(parent_actor)
             }) {
                 tags.push(json!({
                     "type": "Mention",
                     "href": parent_actor,
-                    "name": mention,
+                    "name": handle,
                 }));
             }
-            let mut note = json!({
-                "@context": [
-                    "https://www.w3.org/ns/activitystreams",
-                    "https://w3id.org/security/data-integrity/v2"
-                ],
-                "id": format!("{base}/objects/{}", new_id()),
-                "type": "Note",
-                "attributedTo": &self.actor,
-                "content": html,
-                "published": &published,
-                "inReplyTo": parent,
-                "to": [PUBLIC],
-                "cc": cc,
-            });
-            if !tags.is_empty() {
-                note["tag"] = Value::Array(tags);
-            }
-            add_attachments(&mut note, media);
-            self.sign(&mut note, &identity)?;
-            return self.finish_create(note, &base, &identity, &published).await;
         }
         let mut note = json!({
             "@context": [
@@ -343,15 +372,19 @@ impl Client {
             "attributedTo": &self.actor,
             "content": html,
             "published": &published,
-            "to": [PUBLIC],
+            "to": to,
             "cc": cc,
         });
+        if let Some(parent) = parent {
+            note["inReplyTo"] = json!(parent);
+        }
         if !tags.is_empty() {
-            note["tag"] = Value::Array(tags.drain(..).collect());
+            note["tag"] = Value::Array(tags);
         }
         add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
-        self.finish_create(note, &base, &identity, &published).await
+        self.finish_create(note, &base, &identity, &published, to, cc)
+            .await
     }
 
     async fn finish_create(
@@ -360,8 +393,9 @@ impl Client {
         base: &str,
         identity: &str,
         published: &str,
+        to: Vec<Value>,
+        cc: Vec<Value>,
     ) -> Result<Value> {
-
         let mut create = json!({
             "@context": [
                 "https://www.w3.org/ns/activitystreams",
@@ -371,8 +405,8 @@ impl Client {
             "type": "Create",
             "actor": &self.actor,
             "published": &published,
-            "to": [PUBLIC],
-            "cc": [format!("{}/followers", self.actor)],
+            "to": to,
+            "cc": cc,
             "object": note,
         });
         self.sign(&mut create, &identity)?;
@@ -876,10 +910,23 @@ impl Client {
         content: &str,
         media: &[MediaRef<'_>],
     ) -> Result<Value> {
+        self.quote_with_attachments_visibility(object, author, content, media, "public")
+            .await
+    }
+
+    pub async fn quote_with_attachments_visibility(
+        &self,
+        object: &str,
+        author: &str,
+        content: &str,
+        media: &[MediaRef<'_>],
+        visibility: &str,
+    ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
         let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         let html = crate::markdown::to_html(content);
+        let (to, cc) = self.visibility_addresses(visibility, &[author.to_string()]);
         let mut note = json!({
             "@context": [
                 "https://www.w3.org/ns/activitystreams",
@@ -890,8 +937,8 @@ impl Client {
             "attributedTo": &self.actor,
             "content": html,
             "published": &published,
-            "to": [PUBLIC],
-            "cc": [format!("{}/followers", self.actor), author],
+            "to": to,
+            "cc": cc,
             "quote": object,
             "quoteUri": object,
         });
@@ -906,8 +953,8 @@ impl Client {
             "type": "Create",
             "actor": &self.actor,
             "published": &published,
-            "to": [PUBLIC],
-            "cc": [format!("{}/followers", self.actor), author],
+            "to": to,
+            "cc": cc,
             "object": note,
         });
         self.sign(&mut create, &identity)?;
