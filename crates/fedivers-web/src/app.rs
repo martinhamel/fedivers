@@ -2611,7 +2611,7 @@ fn PostMeta(
     set_items: WriteSignal<Vec<Value>>,
     open_profile: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String)>,
+    open_reply: Callback<(String, String, String)>,
     open_quote: Callback<(String, String)>,
     reply_count: Option<u64>,
     initial_boost_id: Option<String>,
@@ -2703,8 +2703,19 @@ fn PostMeta(
     let can_act = !object_id.is_empty() && !author.is_empty();
     let reply_object = object_id.clone();
     let reply_author = author.clone();
+    let reply_visibility = match visibility {
+        "Public" => "public",
+        "Non listé" => "unlisted",
+        "Abonnés" => "followers",
+        _ => "direct",
+    }
+    .to_string();
     let on_reply = move |_| {
-        open_reply.run((reply_object.clone(), reply_author.clone()));
+        open_reply.run((
+            reply_object.clone(),
+            reply_author.clone(),
+            reply_visibility.clone(),
+        ));
     };
 
     let on_like = move |_| {
@@ -3259,7 +3270,7 @@ fn thread_branch(
     open_profile: Callback<String>,
     open_hashtag: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String)>,
+    open_reply: Callback<(String, String, String)>,
     open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
@@ -3558,7 +3569,7 @@ fn thread_items_view(
     open_profile: Callback<String>,
     open_hashtag: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String)>,
+    open_reply: Callback<(String, String, String)>,
     open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
@@ -3868,7 +3879,7 @@ fn App() -> impl IntoView {
     let (hover_relation, set_hover_relation) = signal(None::<String>);
     let (view_tab, set_view_tab) = signal("posts".to_string());
 
-    let open_reply_cb = Callback::new(move |(id, actor): (String, String)| {
+    let open_reply_cb = Callback::new(move |(id, actor, visibility): (String, String, String)| {
         set_edit_id.set(None);
         let handle = actor_address(&actor);
         let existing = content.get();
@@ -3884,7 +3895,7 @@ fn App() -> impl IntoView {
         set_reply_actor.set(Some(actor));
         set_reply_handle.set(Some(handle));
         set_composer_preview_mode.set(false);
-        set_composer_visibility.set("public".to_string());
+        set_composer_visibility.set(visibility);
         set_composer_open.set(true);
         set_search_open.set(false);
     });
