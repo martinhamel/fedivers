@@ -610,6 +610,45 @@ pub(crate) async fn api_create(
         }
     }
 
+    // Demande d'autorisation de citation (FEP-044f) auprès de l'auteur du
+    // message cité : sans QuoteAuthorization, Mastodon affiche le message
+    // comme un simple pouet détaché.
+    let quote_request = if activity["type"].as_str() == Some("Create") {
+        activity.get("object").and_then(|object| {
+            let quote = object["quote"]
+                .as_str()
+                .or_else(|| object["quoteUri"].as_str())?
+                .to_string();
+            Some((object.clone(), quote))
+        })
+    } else {
+        None
+    };
+    if let Some((note, quote_url)) = quote_request {
+        let quote_state = state.clone();
+        let quote_transport = transport.clone();
+        let quote_actor = local_id.clone();
+        tokio::spawn(async move {
+            let object_id = note["id"].as_str().unwrap_or("").to_string();
+            let request_id = format!("{object_id}/quote");
+            match send_quote_request(
+                &quote_state,
+                &quote_transport,
+                &quote_actor,
+                &note,
+                &quote_url,
+            )
+            .await
+            {
+                Ok(()) => tracing::info!(%object_id, %quote_url, "QuoteRequest envoyé"),
+                Err(error) => {
+                    let _ = quote_state.db.complete_quote_request(&request_id);
+                    tracing::warn!(%object_id, %quote_url, %error, "QuoteRequest impossible");
+                }
+            }
+        });
+    }
+
     // La livraison aux abonnés se fait en arrière-plan : la PWA n'attend pas
     // que 500 inbox distantes répondent pour fermer le composeur.
     let delivery_state = state.clone();
@@ -659,6 +698,435 @@ pub(crate) fn ensure_local_id(state: &AppState, id: &str) -> ApiResult<()> {
     }
     url::Url::parse(id).map_err(|_| AppError::bad("identifiant invalide"))?;
     Ok(())
+}
+
+fn plain_mention_tokens(html: &str) -> Vec<(usize, usize, String)> {
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    let mut in_anchor = false;
+    while index < html.len() {
+        if html.as_bytes()[index] == b'<' {
+            let Some(end) = html[index..].find('>') else {
+                break;
+            };
+            let tag = &html[index..index + end + 1];
+            let lower = tag.to_lowercase();
+            if lower.starts_with("<a ") || lower.starts_with("<a>") {
+                in_anchor = true;
+            } else if lower.starts_with("</a") {
+                in_anchor = false;
+            }
+            index += end + 1;
+            continue;
+        }
+        if !in_anchor && html.as_bytes()[index] == b'@' {
+            let start = index;
+            let mut cursor = index + 1;
+            let mut saw_at = false;
+            while cursor < html.len() {
+                let ch = html[cursor..].chars().next().unwrap();
+                if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | ':' | '@') {
+                    if ch == '@' {
+                        saw_at = true;
+                    }
+                    cursor += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut end = cursor;
+            while end > start + 1 && matches!(html[..end].chars().next_back(), Some('.' | '-' | ':')) {
+                end -= 1;
+            }
+            let token = &html[start..end];
+            let local_ok = token
+                .strip_prefix('@')
+                .and_then(|rest| rest.split_once('@'))
+                .map(|(user, domain)| !user.is_empty() && domain.contains('.'))
+                .unwrap_or(false);
+            if saw_at && local_ok {
+                tokens.push((start, end, token.to_string()));
+                index = end;
+                continue;
+            }
+        }
+        let ch = html[index..].chars().next().unwrap();
+        index += ch.len_utf8();
+    }
+    tokens
+}
+
+/// Répare les anciennes citations dont le texte contenait des mentions
+/// `@compte@domaine` en texte brut (sans lien, balise Mention ni cc).
+pub(crate) async fn repair_quote_mentions(state: Arc<AppState>) {
+    for actor_handle in state.all_actors().await {
+        let (local_id, transport, followers, notes) = {
+            let actor = actor_handle.lock().await;
+            let notes: Vec<Value> = actor
+                .outbox
+                .iter()
+                .filter_map(|record| {
+                    if record.activity["type"].as_str() != Some("Create") {
+                        return None;
+                    }
+                    let note = record.activity.get("object")?;
+                    let quote = note["quote"]
+                        .as_str()
+                        .or_else(|| note["quoteUri"].as_str())?;
+                    if quote.is_empty() {
+                        return None;
+                    }
+                    let content = note["content"].as_str()?;
+                    if plain_mention_tokens(content).is_empty() {
+                        return None;
+                    }
+                    Some(note.clone())
+                })
+                .collect();
+            (
+                actor.id.clone(),
+                actor.transport.clone(),
+                actor.followers.values().cloned().collect::<Vec<Follower>>(),
+                notes,
+            )
+        };
+        for note in notes {
+            let Some(content) = note["content"].as_str().map(str::to_string) else {
+                continue;
+            };
+            let tokens = plain_mention_tokens(&content);
+            let mut resolved: Vec<(usize, usize, String, String)> = Vec::new();
+            for (start, end, token) in tokens {
+                if let Ok(remote) = federation::resolve_actor(&state, &token).await {
+                    resolved.push((start, end, token, remote.id));
+                }
+            }
+            if resolved.is_empty() {
+                continue;
+            }
+            let mut new_content = String::with_capacity(content.len());
+            let mut position = 0;
+            let mut tags = note["tag"].as_array().cloned().unwrap_or_default();
+            let mut cc = note["cc"].as_array().cloned().unwrap_or_default();
+            let mut seen_mentions = std::collections::HashSet::new();
+            for (start, end, token, actor_id) in resolved {
+                if start < position {
+                    continue;
+                }
+                new_content.push_str(&content[position..start]);
+                new_content.push_str(&format!(
+                    "<a href=\"{}\">{}</a>",
+                    escape_html(&actor_id),
+                    escape_html(&token)
+                ));
+                position = end;
+                if seen_mentions.insert(actor_id.clone()) {
+                    if !tags.iter().any(|tag| {
+                        tag["type"].as_str() == Some("Mention")
+                            && tag["href"].as_str() == Some(actor_id.as_str())
+                    }) {
+                        tags.push(json!({
+                            "type": "Mention",
+                            "href": actor_id,
+                            "name": token,
+                        }));
+                    }
+                    if !cc.iter().any(|value| value.as_str() == Some(actor_id.as_str())) {
+                        cc.push(json!(actor_id));
+                    }
+                }
+            }
+            new_content.push_str(&content[position..]);
+
+            let (record, update) = {
+                let mut actor = actor_handle.lock().await;
+                let Some(index) = actor.outbox.iter().position(|record| {
+                    record.activity["type"].as_str() == Some("Create")
+                        && record.activity["object"]["id"].as_str()
+                            == note["id"].as_str()
+                }) else {
+                    continue;
+                };
+                let Some(signing) = actor.signing.clone() else {
+                    continue;
+                };
+                let key_id = actor.identity_key_id();
+                let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+                let mut updated_object = actor.outbox[index].activity["object"].clone();
+                updated_object["content"] = json!(new_content);
+                updated_object["tag"] = Value::Array(tags);
+                updated_object["cc"] = Value::Array(cc);
+                updated_object["updated"] = json!(now);
+                let (context, _) = ensure_quote_context(&updated_object["@context"]);
+                updated_object["@context"] = context;
+                if let Some(map) = updated_object.as_object_mut() {
+                    map.remove("proof");
+                }
+                if proof::sign_document(&mut updated_object, &signing, &key_id).is_err() {
+                    continue;
+                }
+                let mut updated_activity = actor.outbox[index].activity.clone();
+                updated_activity["object"] = updated_object.clone();
+                if let Some(map) = updated_activity.as_object_mut() {
+                    map.remove("proof");
+                }
+                if proof::sign_document(&mut updated_activity, &signing, &key_id).is_err() {
+                    continue;
+                }
+                let mut update = json!({
+                    "@context": updated_object["@context"].clone(),
+                    "id": format!("{}/activities/quote-{}", state.config.base_url, uuid::Uuid::new_v4()),
+                    "type": "Update",
+                    "actor": actor.id,
+                    "published": now,
+                    "to": updated_object["to"].clone(),
+                    "cc": updated_object["cc"].clone(),
+                    "object": updated_object,
+                });
+                if let Some(map) = update.as_object_mut() {
+                    map.remove("proof");
+                }
+                if proof::sign_document(&mut update, &signing, &key_id).is_err() {
+                    continue;
+                }
+                actor.outbox[index].activity = updated_activity;
+                (actor.outbox[index].clone(), update)
+            };
+            if let Err(error) = state.db.insert_activity(&local_id, "out", &record) {
+                tracing::warn!(%error, "persistance de la mention de citation impossible");
+            }
+            state.timelines.write().await.remove(&local_id);
+            let _ = state.db.clear_thread_cache();
+            let state_delivery = state.clone();
+            let local_id = local_id.clone();
+            let transport = transport.clone();
+            let followers = followers.clone();
+            tokio::spawn(async move {
+                let targets =
+                    delivery_targets(&state_delivery, &local_id, &followers, &update).await;
+                for target in targets {
+                    let _ = federation::deliver(
+                        &state_delivery,
+                        &transport,
+                        &local_id,
+                        &target,
+                        &update,
+                    )
+                    .await;
+                }
+            });
+        }
+    }
+}
+
+fn quote_request_context() -> Value {
+    json!([
+        "https://www.w3.org/ns/activitystreams",
+        "https://w3id.org/security/data-integrity/v2",
+        {
+            "quote": { "@id": "https://w3id.org/fep/044f#quote", "@type": "@id" },
+            "quoteAuthorization": {
+                "@id": "https://w3id.org/fep/044f#quoteAuthorization",
+                "@type": "@id"
+            },
+            "QuoteRequest": "https://w3id.org/fep/044f#QuoteRequest",
+            "quoteUri": "http://fedibird.com/ns#quoteUri",
+            "_misskey_quote": "https://misskey-hub.net/ns#_misskey_quote",
+            "gts": "https://gotosocial.org/ns#",
+            "interactionPolicy": { "@id": "gts:interactionPolicy", "@type": "@id" },
+            "canQuote": { "@id": "gts:canQuote", "@type": "@id" },
+            "automaticApproval": { "@id": "gts:automaticApproval", "@type": "@id" },
+            "manualApproval": { "@id": "gts:manualApproval", "@type": "@id" }
+        }
+    ])
+}
+
+async fn send_quote_request(
+    state: &Arc<AppState>,
+    transport: &rsa::RsaPrivateKey,
+    actor_id: &str,
+    note: &Value,
+    quote_url: &str,
+) -> anyhow::Result<()> {
+    let object_id = note["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("objet cité sans id"))?;
+    if !object_id.contains("/objects/") {
+        return Ok(());
+    }
+    let quoted = federation::fetch_object(state, quote_url).await?;
+    let author = quoted["attributedTo"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("objet cité sans auteur"))?;
+    if author == actor_id
+        || author.starts_with(&format!("{}/", state.config.base_url))
+    {
+        return Ok(());
+    }
+    let request_id = format!("{object_id}/quote");
+    if !state
+        .db
+        .claim_quote_request(&request_id, actor_id, object_id)?
+    {
+        return Ok(());
+    }
+    let remote = federation::fetch_remote_actor(state, author).await?;
+    let inbox = remote.preferred_inbox().to_string();
+    let request = json!({
+        "@context": quote_request_context(),
+        "id": request_id,
+        "type": "QuoteRequest",
+        "actor": actor_id,
+        "object": quote_url,
+        "instrument": note,
+        "to": [author],
+    });
+    federation::deliver(state, transport, actor_id, &inbox, &request)
+        .await
+        .map_err(|error| anyhow::anyhow!("livraison QuoteRequest : {error}"))?;
+    Ok(())
+}
+
+/// Réessaie les demandes d'autorisation de citation pour les messages locaux
+/// qui n'ont pas encore reçu de `QuoteAuthorization` (ex. citations publiées
+/// avant l'ajout du flux FEP-044f).
+pub(crate) async fn retry_pending_quote_requests(state: Arc<AppState>) {
+    for actor_handle in state.all_actors().await {
+        let (local_id, transport, notes) = {
+            let actor = actor_handle.lock().await;
+            let local_id = actor.id.clone();
+            let transport = actor.transport.clone();
+            let notes: Vec<Value> = actor
+                .outbox
+                .iter()
+                .filter_map(|record| {
+                    if record.activity["type"].as_str() != Some("Create") {
+                        return None;
+                    }
+                    let note = record.activity.get("object")?;
+                    if note.get("quoteAuthorization").is_some() {
+                        return None;
+                    }
+                    let quote = note["quote"]
+                        .as_str()
+                        .or_else(|| note["quoteUri"].as_str())?;
+                    if quote.is_empty() || note["id"].as_str().is_none() {
+                        return None;
+                    }
+                    Some(note.clone())
+                })
+                .collect();
+            (local_id, transport, notes)
+        };
+        for note in notes {
+            let quote_url = note["quote"]
+                .as_str()
+                .or_else(|| note["quoteUri"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let object_id = note["id"].as_str().unwrap_or("").to_string();
+            let request_id = format!("{object_id}/quote");
+            if let Err(error) =
+                send_quote_request(&state, &transport, &local_id, &note, &quote_url).await
+            {
+                let _ = state.db.complete_quote_request(&request_id);
+                tracing::debug!(%object_id, %quote_url, %error, "QuoteRequest différé");
+            }
+        }
+
+        // Complète le contexte JSON-LD des citations déjà autorisées avant
+        // l'ajout des termes FEP-044f, puis rediffuse la mise à jour.
+        let (local_id, transport, followers, upgrades) = {
+            let mut actor = actor_handle.lock().await;
+            let local_id = actor.id.clone();
+            let transport = actor.transport.clone();
+            let followers: Vec<Follower> = actor.followers.values().cloned().collect();
+            let signing = actor.signing.clone();
+            let key_id = actor.identity_key_id();
+            let mut upgrades = Vec::new();
+            for index in 0..actor.outbox.len() {
+                if actor.outbox[index].activity["type"].as_str() != Some("Create") {
+                    continue;
+                }
+                let Some(object) = actor.outbox[index].activity.get("object") else {
+                    continue;
+                };
+                if object.get("quoteAuthorization").is_none() {
+                    continue;
+                }
+                let (context, changed) = ensure_quote_context(&object["@context"]);
+                if !changed {
+                    continue;
+                }
+                let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+                let mut updated_object = object.clone();
+                updated_object["@context"] = context;
+                updated_object["updated"] = json!(now);
+                if let Some(map) = updated_object.as_object_mut() {
+                    map.remove("proof");
+                }
+                if let Some(signing_key) = &signing {
+                    if proof::sign_document(&mut updated_object, signing_key, &key_id).is_err() {
+                        continue;
+                    }
+                }
+                let mut updated_activity = actor.outbox[index].activity.clone();
+                updated_activity["object"] = updated_object.clone();
+                if let Some(map) = updated_activity.as_object_mut() {
+                    map.remove("proof");
+                }
+                if let Some(signing_key) = &signing {
+                    if proof::sign_document(&mut updated_activity, signing_key, &key_id).is_err() {
+                        continue;
+                    }
+                }
+                let mut update = json!({
+                    "@context": updated_object["@context"].clone(),
+                    "id": format!("{}/activities/quote-{}", state.config.base_url, uuid::Uuid::new_v4()),
+                    "type": "Update",
+                    "actor": actor.id,
+                    "published": now,
+                    "to": updated_object["to"].clone(),
+                    "cc": updated_object["cc"].clone(),
+                    "object": updated_object,
+                });
+                if let Some(map) = update.as_object_mut() {
+                    map.remove("proof");
+                }
+                if let Some(signing_key) = &signing {
+                    if proof::sign_document(&mut update, signing_key, &key_id).is_err() {
+                        continue;
+                    }
+                }
+                actor.outbox[index].activity = updated_activity;
+                upgrades.push((actor.outbox[index].clone(), update));
+            }
+            (local_id, transport, followers, upgrades)
+        };
+        for (record, update) in upgrades {
+            if let Err(error) = state.db.insert_activity(&local_id, "out", &record) {
+                tracing::warn!(%error, "persistance du contexte de citation impossible");
+            }
+            let state_delivery = state.clone();
+            let local_id = local_id.clone();
+            let transport = transport.clone();
+            let followers = followers.clone();
+            tokio::spawn(async move {
+                let targets =
+                    delivery_targets(&state_delivery, &local_id, &followers, &update).await;
+                for target in targets {
+                    let _ = federation::deliver(
+                        &state_delivery,
+                        &transport,
+                        &local_id,
+                        &target,
+                        &update,
+                    )
+                    .await;
+                }
+            });
+        }
+    }
 }
 
 pub(crate) async fn delivery_targets(

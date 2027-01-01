@@ -7,6 +7,28 @@ use url::Url;
 
 pub const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 
+fn quote_context() -> Value {
+    json!([
+        "https://www.w3.org/ns/activitystreams",
+        "https://w3id.org/security/data-integrity/v2",
+        {
+            "quote": { "@id": "https://w3id.org/fep/044f#quote", "@type": "@id" },
+            "quoteAuthorization": {
+                "@id": "https://w3id.org/fep/044f#quoteAuthorization",
+                "@type": "@id"
+            },
+            "QuoteRequest": "https://w3id.org/fep/044f#QuoteRequest",
+            "quoteUri": "http://fedibird.com/ns#quoteUri",
+            "_misskey_quote": "https://misskey-hub.net/ns#_misskey_quote",
+            "gts": "https://gotosocial.org/ns#",
+            "interactionPolicy": { "@id": "gts:interactionPolicy", "@type": "@id" },
+            "canQuote": { "@id": "gts:canQuote", "@type": "@id" },
+            "automaticApproval": { "@id": "gts:automaticApproval", "@type": "@id" },
+            "manualApproval": { "@id": "gts:manualApproval", "@type": "@id" }
+        }
+    ])
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MediaRef<'a> {
     pub url: &'a str,
@@ -879,13 +901,18 @@ impl Client {
         self.post_activity(&delete).await
     }
 
-    pub async fn quote(&self, object: &str, author: &str, content: &str) -> Result<Value> {
+    pub async fn quote(
+        &mut self,
+        object: &str,
+        author: &str,
+        content: &str,
+    ) -> Result<Value> {
         self.quote_with_attachments(object, author, content, &[])
             .await
     }
 
     pub async fn quote_with_media(
-        &self,
+        &mut self,
         object: &str,
         author: &str,
         content: &str,
@@ -904,7 +931,7 @@ impl Client {
     }
 
     pub async fn quote_with_attachments(
-        &self,
+        &mut self,
         object: &str,
         author: &str,
         content: &str,
@@ -915,7 +942,7 @@ impl Client {
     }
 
     pub async fn quote_with_attachments_visibility(
-        &self,
+        &mut self,
         object: &str,
         author: &str,
         content: &str,
@@ -925,13 +952,15 @@ impl Client {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
         let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        let html = crate::markdown::to_html(content);
-        let (to, cc) = self.visibility_addresses(visibility, &[author.to_string()]);
+        let (body, tags, cc_mentions) = self.prepare_note_content(content, None).await;
+        let html = crate::markdown::to_html(&body);
+        let mut mentions = cc_mentions;
+        if !mentions.iter().any(|id| id == author) {
+            mentions.push(author.to_string());
+        }
+        let (to, cc) = self.visibility_addresses(visibility, &mentions);
         let mut note = json!({
-            "@context": [
-                "https://www.w3.org/ns/activitystreams",
-                "https://w3id.org/security/data-integrity/v2"
-            ],
+            "@context": quote_context(),
             "id": format!("{base}/objects/{}", new_id()),
             "type": "Note",
             "attributedTo": &self.actor,
@@ -942,13 +971,13 @@ impl Client {
             "quote": object,
             "quoteUri": object,
         });
+        if !tags.is_empty() {
+            note["tag"] = Value::Array(tags);
+        }
         add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
         let mut create = json!({
-            "@context": [
-                "https://www.w3.org/ns/activitystreams",
-                "https://w3id.org/security/data-integrity/v2"
-            ],
+            "@context": quote_context(),
             "id": format!("{base}/activities/{}", new_id()),
             "type": "Create",
             "actor": &self.actor,

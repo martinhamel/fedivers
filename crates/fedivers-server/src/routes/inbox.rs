@@ -83,6 +83,11 @@ pub(crate) async fn receive_activity(
     match activity["type"].as_str().unwrap_or("") {
         "Follow" => receive_follow(state, &activity, remote).await?,
         "Undo" => receive_undo(state, &activity, remote).await?,
+        "Accept" => {
+            if !receive_quote_accept(state, &activity, remote).await? {
+                queue_for_locals(state, local_name, &remote.id, &activity).await?;
+            }
+        }
         _ => queue_for_locals(state, local_name, &remote.id, &activity).await?,
     }
     Ok(())
@@ -220,6 +225,158 @@ pub(crate) async fn receive_undo(
         }
     }
     Ok(())
+}
+
+async fn receive_quote_accept(
+    state: &Arc<AppState>,
+    activity: &Value,
+    remote: &RemoteActor,
+) -> ApiResult<bool> {
+    let Some(stamp) = activity["result"]
+        .as_str()
+        .or_else(|| activity["result"]["id"].as_str())
+        .map(str::to_string)
+    else {
+        return Ok(false);
+    };
+    let Some(request) = activity.get("object").filter(|value| value.is_object()) else {
+        return Ok(false);
+    };
+    let Some(instrument) = request["instrument"]
+        .as_str()
+        .or_else(|| request["instrument"]["id"].as_str())
+        .map(str::to_string)
+    else {
+        return Ok(false);
+    };
+    if !instrument.starts_with(&format!("{}/", state.config.base_url)) {
+        return Ok(false);
+    }
+    let request_id = request["id"].as_str().map(str::to_string);
+
+    for actor_handle in state.all_actors().await {
+        let (index, quoted_url, already_authorized) = {
+            let actor = actor_handle.lock().await;
+            let Some(index) = actor.outbox.iter().position(|record| {
+                record.activity["type"].as_str() == Some("Create")
+                    && record.activity["object"]["id"].as_str() == Some(instrument.as_str())
+            }) else {
+                continue;
+            };
+            let Some(quoted_url) = actor.outbox[index].activity["object"]["quote"]
+                .as_str()
+                .or_else(|| actor.outbox[index].activity["object"]["quoteUri"].as_str())
+                .map(str::to_string)
+            else {
+                return Ok(false);
+            };
+            let already_authorized = actor.outbox[index].activity["object"]
+                .get("quoteAuthorization")
+                .and_then(Value::as_str)
+                == Some(stamp.as_str());
+            (index, quoted_url, already_authorized)
+        };
+        if already_authorized {
+            return Ok(true);
+        }
+        let Ok(quoted) = federation::fetch_object(state, &quoted_url).await else {
+            return Ok(false);
+        };
+        if quoted["attributedTo"].as_str() != Some(remote.id.as_str()) {
+            tracing::warn!(
+                %quoted_url,
+                remote_actor = %remote.id,
+                "Accept de citation d'un auteur non correspondant"
+            );
+            return Ok(false);
+        }
+
+        let (record, update, local_id, transport, followers) = {
+            let mut actor = actor_handle.lock().await;
+            let signing = actor.signing.clone();
+            let key_id = actor.identity_key_id();
+            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            let mut updated_object = actor.outbox[index].activity["object"].clone();
+            let (context, _) = ensure_quote_context(&updated_object["@context"]);
+            updated_object["@context"] = context;
+            updated_object["quoteAuthorization"] = json!(stamp);
+            updated_object["updated"] = json!(now);
+            if let Some(map) = updated_object.as_object_mut() {
+                map.remove("proof");
+            }
+            if let Some(signing_key) = &signing {
+                if let Err(error) =
+                    proof::sign_document(&mut updated_object, signing_key, &key_id)
+                {
+                    tracing::warn!(%error, "signature de l'objet cité impossible");
+                    return Ok(false);
+                }
+            }
+            let mut updated_activity = actor.outbox[index].activity.clone();
+            updated_activity["object"] = updated_object.clone();
+            if let Some(map) = updated_activity.as_object_mut() {
+                map.remove("proof");
+            }
+            if let Some(signing_key) = &signing {
+                if let Err(error) =
+                    proof::sign_document(&mut updated_activity, signing_key, &key_id)
+                {
+                    tracing::warn!(%error, "signature de l'activité citée impossible");
+                    return Ok(false);
+                }
+            }
+            let mut update = json!({
+                "@context": updated_object["@context"].clone(),
+                "id": format!("{}/activities/quote-{}", state.config.base_url, uuid::Uuid::new_v4()),
+                "type": "Update",
+                "actor": actor.id,
+                "published": now,
+                "to": updated_object["to"].clone(),
+                "cc": updated_object["cc"].clone(),
+                "object": updated_object,
+            });
+            if let Some(map) = update.as_object_mut() {
+                map.remove("proof");
+            }
+            if let Some(signing_key) = &signing {
+                if let Err(error) = proof::sign_document(&mut update, signing_key, &key_id) {
+                    tracing::warn!(%error, "signature de la mise à jour de citation impossible");
+                    return Ok(false);
+                }
+            }
+            actor.outbox[index].activity = updated_activity;
+            let record = actor.outbox[index].clone();
+            let local_id = actor.id.clone();
+            let transport = actor.transport.clone();
+            let followers: Vec<Follower> = actor.followers.values().cloned().collect();
+            (record, update, local_id, transport, followers)
+        };
+        if let Err(error) = state.db.insert_activity(&local_id, "out", &record) {
+            tracing::warn!(%error, "persistance de la citation autorisée impossible");
+        }
+        if let Some(request_id) = &request_id {
+            let _ = state.db.complete_quote_request(request_id);
+        }
+        state.timelines.write().await.remove(&local_id);
+        let _ = state.db.clear_thread_cache();
+        let state_delivery = state.clone();
+        tokio::spawn(async move {
+            let targets =
+                delivery_targets(&state_delivery, &local_id, &followers, &update).await;
+            for target in targets {
+                let _ = federation::deliver(
+                    &state_delivery,
+                    &transport,
+                    &local_id,
+                    &target,
+                    &update,
+                )
+                .await;
+            }
+        });
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(crate) async fn queue_for_locals(

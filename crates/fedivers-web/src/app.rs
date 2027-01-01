@@ -7621,7 +7621,7 @@ body {
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-width: calc(100vw - 1.5rem); min-width: 0; max-height: 80vh; overflow-y: auto; overflow-x: hidden; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
 #composer-sheet textarea { min-height: 11rem; resize: vertical; }
 .sheet-head {
-  position: sticky; top: 0; z-index: 6;
+  position: sticky; top: -1.1rem; z-index: 6;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
   margin: -1.1rem -1.2rem .55rem;
   padding: 1.1rem 1.2rem .45rem;
@@ -7890,13 +7890,13 @@ summary { cursor: pointer; }
 .thread-panel { width: 100%; max-width: min(44rem, 100%); min-width: 0; max-height: calc(100vh - 8rem); overflow-y: auto; overflow-x: hidden; padding: 1rem 1.1rem 1.6rem; border-radius: 16px; background: #f6f3ee; box-shadow: 0 20px 60px rgb(0 0 0 / 25%); }
 .thread-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
 .thread-panel .thread-head {
-  position: sticky; top: 0; z-index: 6;
+  position: sticky; top: -1rem; z-index: 6;
   margin: -1rem -1.1rem .55rem;
   padding: 1rem 1.1rem .5rem;
   background: #f6f3ee; border-bottom: 1px solid #e4dbcf;
 }
 .meta-panel .thread-head {
-  position: sticky; top: 0; z-index: 6;
+  position: sticky; top: -.8rem; z-index: 6;
   margin: -.8rem -.9rem .45rem;
   padding: .8rem .9rem .45rem;
   background: #f6f3ee; border-bottom: 1px solid #e4dbcf;

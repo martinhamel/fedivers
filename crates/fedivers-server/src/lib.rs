@@ -19,6 +19,14 @@ pub async fn serve() -> Result<()> {
     let config = config::Config::from_env()?;
     let state = store::AppState::new(config.clone())?;
 
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            routes::retry_pending_quote_requests(state.clone()).await;
+            routes::repair_quote_mentions(state).await;
+        });
+    }
+
     // Purge périodique (files, sessions, nonces, rejeux). Aucun log d'IP.
     {
         let state = state.clone();

@@ -219,6 +219,38 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
+pub(crate) fn quote_context_definition() -> Value {
+    json!({
+        "quote": { "@id": "https://w3id.org/fep/044f#quote", "@type": "@id" },
+        "quoteAuthorization": {
+            "@id": "https://w3id.org/fep/044f#quoteAuthorization",
+            "@type": "@id"
+        },
+        "QuoteRequest": "https://w3id.org/fep/044f#QuoteRequest",
+        "quoteUri": "http://fedibird.com/ns#quoteUri",
+        "_misskey_quote": "https://misskey-hub.net/ns#_misskey_quote",
+        "gts": "https://gotosocial.org/ns#",
+        "interactionPolicy": { "@id": "gts:interactionPolicy", "@type": "@id" },
+        "canQuote": { "@id": "gts:canQuote", "@type": "@id" },
+        "automaticApproval": { "@id": "gts:automaticApproval", "@type": "@id" },
+        "manualApproval": { "@id": "gts:manualApproval", "@type": "@id" }
+    })
+}
+
+pub(crate) fn ensure_quote_context(context: &Value) -> (Value, bool) {
+    let mut items = match context {
+        Value::Array(items) => items.clone(),
+        Value::Null => vec![json!("https://www.w3.org/ns/activitystreams")],
+        other => vec![other.clone()],
+    };
+    let has_terms = items.iter().any(|item| item.get("quoteAuthorization").is_some());
+    if has_terms {
+        return (Value::Array(items), false);
+    }
+    items.push(quote_context_definition());
+    (Value::Array(items), true)
+}
+
 fn parse_since(value: Option<&str>) -> ApiResult<Option<DateTime<Utc>>> {
     match value {
         None => Ok(None),

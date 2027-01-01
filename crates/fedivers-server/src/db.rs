@@ -137,6 +137,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     actor_id   TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS quote_requests (
+    request_id TEXT PRIMARY KEY,
+    local_id   TEXT NOT NULL,
+    object_id  TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 
 CREATE INDEX IF NOT EXISTS timeline_cache_local_published
     ON timeline_cache (local_id, published DESC);
@@ -1513,6 +1519,30 @@ impl Db {
                 tracing::debug!(%error, "objet distant non indexé");
             }
         }
+        Ok(())
+    }
+
+    pub fn claim_quote_request(
+        &self,
+        request_id: &str,
+        local_id: &str,
+        object_id: &str,
+    ) -> Result<bool> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO quote_requests (request_id, local_id, object_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![request_id, local_id, object_id, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn complete_quote_request(&self, request_id: &str) -> Result<()> {
+        self.conn()?.execute(
+            "DELETE FROM quote_requests WHERE request_id = ?1",
+            params![request_id],
+        )?;
         Ok(())
     }
 
