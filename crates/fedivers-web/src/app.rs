@@ -4379,7 +4379,19 @@ fn App() -> impl IntoView {
                 })
             }}
 
-            <div class="composer-fab-wrap">
+            <div
+                class="composer-fab-wrap"
+                class:hidden=move || {
+                    thread_open.get()
+                        || view_open.get()
+                        || profile_open.get()
+                        || composer_open.get()
+                        || search_open.get()
+                        || notifications_open.get()
+                        || lists_open.get()
+                        || !lightbox_images.get().is_empty()
+                }
+            >
                 <button
                     class="composer-fab"
                     class:active=move || composer_open.get()
