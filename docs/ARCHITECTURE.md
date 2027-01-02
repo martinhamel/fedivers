@@ -81,6 +81,22 @@ fedivers/
 │   │       ├── inbound.rs      Follow entrant, anti-replay, altération
 │   │       └── two_relays.rs   fédération entre deux instances
 │   └── fedivers-web/           PWA Leptos CSR
+│       └── src/
+│           ├── lib.rs          point d'entrée du crate
+│           ├── app.rs          composant App et assemblage des vues
+│           └── app/
+│               ├── common.rs   imports, Session/Screen, état thread-local
+│               ├── storage.rs  IndexedDB/session, presse-papiers
+│               ├── helpers.rs  utilitaires comptes/HTML/affichage
+│               ├── content.rs  rendu des messages, médias, aperçus de liens
+│               ├── composer.rs images, suggestions et curseur du composeur
+│               ├── actions.rs  recherche et suivi de comptes
+│               ├── navigation.rs fils, profils, hashtags, liens
+│               ├── email.rs    confirmation DeltaChat/courriel
+│               ├── thread.rs   fils de discussion, PostMeta, réactions
+│               ├── timeline.rs timeline, notifications, listes
+│               ├── time.rs     dates relatives
+│               └── css.rs      styles de la PWA
 │
 ├── web-dist/                   statique PWA + pkg wasm (pkg ignoré)
 │
