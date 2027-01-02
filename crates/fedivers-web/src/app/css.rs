@@ -513,8 +513,6 @@ summary { cursor: pointer; }
 .timeline-picker::-webkit-scrollbar { display: none; }
 .timeline-picker button { flex: none; border: 1px solid #e1d6c7; background: #fbf8f3; color: #5d4e3e; border-radius: 999px; padding: .32rem .75rem; font-size: .82rem; white-space: nowrap; }
 .timeline-picker button.active { background: #8a4b1f; border-color: #8a4b1f; color: #fff; }
-.timeline-picker .timeline-refresh { margin-left: auto; position: sticky; right: 0; width: 2.1rem; height: 2.1rem; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: #f6f3ee; }
-.timeline-refresh svg { width: 1rem; height: 1rem; }
 .list-create-form { display: flex; gap: .5rem; align-items: flex-end; margin: .4rem 0; }
 .list-create-form label { flex: 1; margin: 0; }
 .lists-list { display: flex; flex-direction: column; gap: .55rem; margin-top: .5rem; }
@@ -618,7 +616,6 @@ summary { cursor: pointer; }
   .search-result button:disabled, .profile-actions button:disabled { opacity: .5; }
   .timeline-picker button, .list-row, .list-picker { background: #1c1916; border-color: #3a332c; color: #e8ddd0; }
   .timeline-picker button.active { background: #a8582a; border-color: #a8582a; color: #fff; }
-  .timeline-picker .timeline-refresh { background: #12100e; }
   .list-row.active { background: #2a221b; border-color: #a8582a; }
   .list-manage { border-color: #3a332c; }
   .list-account .handle { color: #c9b8a4; }

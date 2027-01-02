@@ -2854,50 +2854,6 @@ fn App() -> impl IntoView {
                         </button>
                     }
                 }).collect_view()}
-                <button
-                    class="timeline-refresh"
-                    title="Rafraîchir le fil (relire les outbox)"
-                    aria-label="Rafraîchir le fil"
-                    on:click=move |_| {
-                        let Some(stored) = session.get_untracked() else {
-                            return;
-                        };
-                        let list = selected_list.get_untracked();
-                        show_toast.run("Rafraîchissement des comptes…".to_string());
-                        spawn_local(async move {
-                            let result = async {
-                                let mut client = Client::from_session(
-                                    &stored.relay,
-                                    &stored.actor,
-                                    &stored.token,
-                                )?;
-                                client.refresh_timeline(list).await
-                            }
-                            .await;
-                            match result {
-                                Ok(value) => {
-                                    let queued = value["queued"].as_u64().unwrap_or(0);
-                                    if queued == 0 {
-                                        show_toast.run("Aucun compte à rafraîchir.".to_string());
-                                    } else {
-                                        show_toast.run(format!("Rafraîchissement de {queued} compte(s) lancé…"));
-                                        sleep_ms(2500).await;
-                                        refresh(Some(stored), set_items, set_status);
-                                    }
-                                }
-                                Err(error) => {
-                                    show_toast.run(format!("Erreur : {error}"));
-                                }
-                            }
-                        });
-                    }
-                >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
-                        <path d="M21 3v6h-6"></path>
-                    </svg>
-                </button>
             </div>
 
             {move || lists_open.get().then(|| view! {
