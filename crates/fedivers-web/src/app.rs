@@ -4001,10 +4001,11 @@ fn App() -> impl IntoView {
                         } else {
                             None
                         }}
-                        <figure on:click=|ev| ev.stop_propagation()>
+                        <figure>
                             <div
                                 class="lightbox-stage"
                                 class:zoomed=move || (lightbox_zoom.get() > 1.001)
+                                on:click=move |_| set_lightbox_images.set(Vec::new())
                                 on:pointerdown=move |ev: web_sys::PointerEvent| {
                                     if ev.pointer_type() == "mouse" && ev.button() != 0 {
                                         return;
@@ -4072,6 +4073,13 @@ fn App() -> impl IntoView {
                                 }
                                 on:pointerup=move |ev: web_sys::PointerEvent| {
                                     let id = ev.pointer_id();
+                                    let was_single = lightbox_pointers.with_untracked(|map| map.len()) == 1;
+                                    let had_pinch = lightbox_pinch.get_untracked().is_some();
+                                    let target_is_image = ev
+                                        .target()
+                                        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                                        .map(|element| element.tag_name() == "IMG")
+                                        .unwrap_or(false);
                                     lightbox_pointers.update(|map| {
                                         map.remove(&id);
                                     });
@@ -4081,6 +4089,13 @@ fn App() -> impl IntoView {
                                     }
                                     if remaining == 0 {
                                         set_lightbox_drag.set(None);
+                                        if was_single
+                                            && !had_pinch
+                                            && !target_is_image
+                                            && lightbox_zoom.get_untracked() <= 1.001
+                                        {
+                                            set_lightbox_images.set(Vec::new());
+                                        }
                                     } else if lightbox_zoom.get_untracked() > 1.001 {
                                         if let Some((x, y)) = lightbox_pointers
                                             .with_untracked(|map| map.values().next().copied())
@@ -4121,6 +4136,7 @@ fn App() -> impl IntoView {
                                     src=url
                                     alt=alt
                                     draggable="false"
+                                    on:click=move |ev| ev.stop_propagation()
                                     style=move || {
                                         let zoom = lightbox_zoom.get();
                                         let (x, y) = lightbox_pan.get();
