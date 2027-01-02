@@ -1519,6 +1519,28 @@ pub(crate) async fn api_timeline(
             .unwrap_or(true)
     });
     items.sort_by(|left, right| published_key(right).cmp(published_key(left)));
+    let dedupe_key = |item: &Value| -> Option<String> {
+        match item["type"].as_str() {
+            Some("Announce") => {
+                let actor = item["actor"].as_str().unwrap_or("");
+                let target = item["object"]
+                    .as_str()
+                    .or_else(|| item["object"]["id"].as_str())
+                    .unwrap_or("");
+                (!target.is_empty()).then(|| format!("boost:{actor}:{target}"))
+            }
+            Some("Create") => item["object"]["id"]
+                .as_str()
+                .map(|id| format!("object:{id}")),
+            _ => None,
+        }
+    };
+    let mut seen_content = HashSet::new();
+    items.retain(|item| {
+        dedupe_key(item)
+            .map(|key| seen_content.insert(key))
+            .unwrap_or(true)
+    });
     items.truncate(150);
     let view_key = match query.list {
         Some(list_id) => format!("{local_id}#list{list_id}"),
