@@ -294,6 +294,12 @@ summary { cursor: pointer; }
 .link-preview strong { overflow-wrap: anywhere; }
 .link-preview .description { color: #6b5a48; font-size: .85rem; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .youtube-embed { margin-top: .65rem; }
+.video-compact { display: flex; align-items: center; gap: .55rem; padding: .5rem .6rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #faf6f0; }
+.video-compact-play { flex: none; width: 2.2rem; height: 2.2rem; border-radius: 50%; border: 0; background: #8a4b1f; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: .85rem; padding-left: .12rem; }
+.video-compact-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .1rem; }
+.video-compact-info .site { color: #8a4b1f; font-size: .66rem; text-transform: uppercase; letter-spacing: .05em; }
+.video-compact-info strong { font-size: .86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-compact .youtube-watch { flex: none; padding: .3rem .55rem; font-size: .75rem; border: 1px solid #d8ccbc; border-radius: 999px; }
 .youtube-card { border: 1px solid #e4dbcf; border-radius: 10px; overflow: hidden; background: #faf6f0; }
 .youtube-thumb { position: relative; display: block; width: 100%; padding: 0; border: 0; background: #111; aspect-ratio: 16 / 9; cursor: pointer; overflow: hidden; }
 .youtube-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: .88; }
@@ -565,6 +571,9 @@ summary { cursor: pointer; }
   .composer-chip, .composer-language-button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
   .composer-chip.active, .composer-language-chip.active { background: #a8582a; border-color: #a8582a; color: #fff; }
   .composer-language-panel { background: #24201b; border-color: #3a332c; }
+  .video-compact { background: #24201b; border-color: #3a332c; }
+  .video-compact-info .site { color: #e2a36e; }
+  .video-compact .youtube-watch { border-color: #4a4036; }
   input::placeholder, textarea::placeholder { color: #8f8070; }
   button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
   button.primary { background: #a8582a; border-color: #a8582a; color: #fff; }

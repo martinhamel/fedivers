@@ -48,6 +48,7 @@ pub(super) fn push_image(images: &mut Vec<(String, String)>, url: String, alt: S
 pub(super) fn without_inline_images(html: &str) -> String {
     ammonia::Builder::default()
         .rm_tags(&["img"])
+        .add_tag_attributes("a", &["target"])
         .clean(html)
         .to_string()
 }
@@ -264,8 +265,28 @@ pub(super) fn PostContent(
     }
 }
 
+fn is_peertube_embed(embed: &str) -> bool {
+    let Ok(url) = url::Url::parse(embed) else {
+        return false;
+    };
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return false;
+    }
+    let segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    matches!(segments.as_slice(), ["videos", "embed", id]
+        if (6..=64).contains(&id.len())
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
 #[component]
-pub(super) fn LinkPreview(preview: Value) -> impl IntoView {
+pub(super) fn LinkPreview(
+    preview: Value,
+    #[prop(optional)] compact: bool,
+) -> impl IntoView {
     let url = preview["url"].as_str().unwrap_or("").to_string();
     let title = preview["title"].as_str().map(str::to_string);
     let description = preview["description"].as_str().map(str::to_string);
@@ -273,15 +294,74 @@ pub(super) fn LinkPreview(preview: Value) -> impl IntoView {
     let site = preview["site"].as_str().map(str::to_string);
     let embed = preview["embed"]
         .as_str()
-        .filter(|embed| embed.starts_with("https://www.youtube-nocookie.com/embed/"))
+        .filter(|embed| {
+            embed.starts_with("https://www.youtube-nocookie.com/embed/") || is_peertube_embed(embed)
+        })
         .map(str::to_string);
     if let Some(embed) = embed {
         let (playing, set_playing) = signal(false);
         let embed_src = embed.clone();
-        let iframe_title = title.clone().unwrap_or_else(|| "Vidéo YouTube".to_string());
+        let provider = if embed.contains("youtube") {
+            "YouTube".to_string()
+        } else {
+            preview["site"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| "PeerTube".to_string())
+        };
+        let iframe_title = title.clone().unwrap_or_else(|| format!("Vidéo {provider}"));
         let thumb_image = image.clone();
         let thumb_title = title.clone();
         let watch_url = url.clone();
+        let provider_watch = provider.clone();
+        if compact {
+            let compact_provider = provider.clone();
+            let compact_title = title.clone();
+            let compact_url = url.clone();
+            let compact_embed = embed.clone();
+            let compact_iframe_title = iframe_title.clone();
+            return view! {
+                <div class="youtube-embed" on:click=|ev| ev.stop_propagation()>
+                    {move || if playing.get() {
+                        view! {
+                            <iframe
+                                class="youtube-player"
+                                src=compact_embed.clone()
+                                title=compact_iframe_title.clone()
+                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                                allowfullscreen=""
+                            ></iframe>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <div class="video-compact">
+                                <button
+                                    type="button"
+                                    class="video-compact-play"
+                                    title=format!("Lire la vidéo {compact_provider}")
+                                    aria-label=format!("Lire la vidéo {compact_provider}")
+                                    on:click=move |_| set_playing.set(true)
+                                >"▶"</button>
+                                <span class="video-compact-info">
+                                    <span class="site">{compact_provider.clone()}</span>
+                                    {compact_title.clone().map(|title| view! { <strong>{title}</strong> })}
+                                </span>
+                                <a
+                                    class="youtube-watch"
+                                    href=compact_url.clone()
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    on:click=|ev| ev.stop_propagation()
+                                >"Ouvrir"</a>
+                            </div>
+                        }
+                        .into_any()
+                    }}
+                </div>
+            }
+            .into_any();
+        }
         return view! {
             <div class="youtube-embed" on:click=|ev| ev.stop_propagation()>
                 {move || if playing.get() {
@@ -301,7 +381,7 @@ pub(super) fn LinkPreview(preview: Value) -> impl IntoView {
                             <button
                                 class="youtube-thumb"
                                 type="button"
-                                title="Lire la vidéo YouTube"
+                                title=format!("Lire la vidéo {provider}")
                                 on:click=move |_| set_playing.set(true)
                             >
                                 {thumb_image.clone().map(|src| view! {
@@ -309,7 +389,7 @@ pub(super) fn LinkPreview(preview: Value) -> impl IntoView {
                                 })}
                                 <span class="youtube-play" aria-hidden="true">"▶"</span>
                                 <span class="youtube-info">
-                                    <span class="site">"YouTube"</span>
+                                    <span class="site">{provider.clone()}</span>
                                     {thumb_title.clone().map(|title| view! { <strong>{title}</strong> })}
                                 </span>
                             </button>
@@ -319,7 +399,7 @@ pub(super) fn LinkPreview(preview: Value) -> impl IntoView {
                                 target="_blank"
                                 rel="noreferrer"
                                 on:click=|ev| ev.stop_propagation()
-                            >"Ouvrir sur YouTube"</a>
+                            >{format!("Ouvrir sur {provider_watch}")}</a>
                         </div>
                     }
                     .into_any()

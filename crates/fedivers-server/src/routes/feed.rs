@@ -245,6 +245,109 @@ pub(crate) fn youtube_video_id(url: &url::Url) -> Option<String> {
     valid.then_some(candidate)
 }
 
+pub(crate) fn peertube_video_id(url: &url::Url) -> Option<String> {
+    let segments: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let candidate = match segments.as_slice() {
+        ["w", id] | ["videos", "watch", id] | ["videos", "embed", id] => *id,
+        _ => return None,
+    };
+    let valid = (6..=64).contains(&candidate.len())
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    valid.then(|| candidate.to_string())
+}
+
+fn peertube_origin(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?;
+    match url.port() {
+        Some(port) => Some(format!("{}://{}:{}", url.scheme(), host, port)),
+        None => Some(format!("{}://{}", url.scheme(), host)),
+    }
+}
+
+pub(crate) fn peertube_embed_url(link: &str) -> Option<String> {
+    let url = url::Url::parse(link).ok()?;
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return None;
+    }
+    let id = peertube_video_id(&url)?;
+    let origin = peertube_origin(&url)?;
+    Some(format!("{origin}/videos/embed/{id}"))
+}
+
+pub(crate) async fn fetch_peertube_preview(
+    state: &AppState,
+    link: &str,
+    url: &url::Url,
+    video_id: &str,
+) -> Option<Value> {
+    let origin = peertube_origin(url)?;
+    if federation::check_url(state, url).await.is_err() {
+        return None;
+    }
+    let embed = format!("{origin}/videos/embed/{video_id}");
+    let site_name = url
+        .host_str()
+        .map(|host| host.trim_start_matches("www.").to_string())
+        .unwrap_or_else(|| "PeerTube".to_string());
+    let mut metadata = None;
+    let mut endpoint = url::Url::parse(&format!("{origin}/services/oembed")).ok()?;
+    endpoint
+        .query_pairs_mut()
+        .append_pair("url", link)
+        .append_pair("format", "json");
+    if federation::check_url(state, &endpoint).await.is_ok() {
+        let fetch = async {
+            let response = state
+                .http
+                .get(endpoint)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let bytes = response.bytes().await.ok()?;
+            let value: Value = serde_json::from_slice(&bytes).ok()?;
+            let title = value["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string);
+            let author = value["author_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|author| !author.is_empty())
+                .map(str::to_string);
+            let image = value["thumbnail_url"]
+                .as_str()
+                .filter(|image| image.starts_with("http://") || image.starts_with("https://"))
+                .map(str::to_string);
+            Some((title, author, image))
+        };
+        metadata = tokio::time::timeout(Duration::from_secs(3), fetch)
+            .await
+            .ok()
+            .flatten();
+    }
+    let (title, author, image) = metadata.unwrap_or((None, None, None));
+    Some(json!({
+        "url": link,
+        "site": "PeerTube".to_string() + " · " + &site_name,
+        "title": title,
+        "description": author.map(|name| format!("Vidéo de {name}")),
+        "image": image,
+        "video_id": video_id,
+        "embed": embed,
+    }))
+}
+
 pub(crate) async fn fetch_youtube_preview(state: &AppState, link: &str, video_id: &str) -> Value {
     let title = async {
         let mut endpoint = url::Url::parse("https://www.youtube.com/oembed").ok()?;
@@ -289,6 +392,9 @@ pub(crate) async fn fetch_preview(state: &AppState, link: &str) -> Option<Value>
     let url = url::Url::parse(link).ok()?;
     if let Some(video_id) = youtube_video_id(&url) {
         return Some(fetch_youtube_preview(state, link, &video_id).await);
+    }
+    if let Some(video_id) = peertube_video_id(&url) {
+        return fetch_peertube_preview(state, link, &url, &video_id).await;
     }
     federation::check_url(state, &url).await.ok()?;
     let request = state
@@ -339,6 +445,7 @@ pub(crate) async fn fetch_preview(state: &AppState, link: &str) -> Option<Value>
     let image = meta_tag(&html, "og:image")
         .or_else(|| meta_tag(&html, "twitter:image"))
         .and_then(|value| {
+            let value = html_unescape(value.trim());
             let image = url.join(&value).ok()?;
             (image.scheme() == "http" || image.scheme() == "https").then(|| image.to_string())
         });
@@ -499,8 +606,25 @@ pub(crate) fn content_card_preview(object: &Value, link: &str) -> Option<Value> 
     }))
 }
 
+fn normalize_preview_image(preview: &mut Value) -> bool {
+    let Some(image) = preview
+        .get("image")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    let fixed = html_unescape(&image);
+    if fixed != image {
+        preview["image"] = json!(fixed);
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) async fn enrich_preview(state: &AppState, object: &mut Value) {
-    if object.get("_quote").is_some() || has_media(object) {
+    if object.get("_quote").is_some() {
         return;
     }
     let link = object
@@ -522,6 +646,10 @@ pub(crate) async fn enrich_preview(state: &AppState, object: &mut Value) {
     let Some(link) = link else {
         return;
     };
+    let peertube_embed = peertube_embed_url(&link);
+    if has_media(object) && peertube_embed.is_none() {
+        return;
+    }
     let is_mention_link = object
         .get("tag")
         .and_then(Value::as_array)
@@ -537,14 +665,37 @@ pub(crate) async fn enrich_preview(state: &AppState, object: &mut Value) {
     }
     if let Some(cached) = state.previews.read().await.get(&link).cloned() {
         if cached.at.elapsed() < Duration::from_secs(3600) {
-            if let Some(value) = cached.value {
+            if let Some(mut value) = cached.value {
+                normalize_preview_image(&mut value);
+                if let Some(embed) = &peertube_embed {
+                    if value.get("embed").and_then(Value::as_str).is_none() {
+                        value["embed"] = json!(embed);
+                        if value.get("site").and_then(Value::as_str).is_none() {
+                            value["site"] = json!("PeerTube");
+                        }
+                    }
+                }
                 object["_preview"] = value;
             }
             return;
         }
     }
-    if let Ok(Some(cached)) = state.db.get_link_preview(&link) {
+    if let Ok(Some(mut cached)) = state.db.get_link_preview(&link) {
         if !cached.is_null() {
+            let image_fixed = normalize_preview_image(&mut cached);
+            let mut changed = image_fixed;
+            if let Some(embed) = &peertube_embed {
+                if cached.get("embed").and_then(Value::as_str).is_none() {
+                    cached["embed"] = json!(embed);
+                    if cached.get("site").and_then(Value::as_str).is_none() {
+                        cached["site"] = json!("PeerTube");
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = state.db.upsert_link_preview(&link, &cached);
+            }
             state.previews.write().await.insert(
                 link.clone(),
                 CachedPreview {
@@ -562,6 +713,9 @@ pub(crate) async fn enrich_preview(state: &AppState, object: &mut Value) {
     }
     if preview.is_none() {
         preview = content_card_preview(object, &link);
+    }
+    if let Some(value) = preview.as_mut() {
+        normalize_preview_image(value);
     }
     let stored = preview.clone().unwrap_or(Value::Null);
     if let Err(error) = state.db.upsert_link_preview(&link, &stored) {

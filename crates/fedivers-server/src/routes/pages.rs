@@ -7,14 +7,42 @@ pub(crate) struct ThreadQuery {
 
 const THREAD_CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
+/// Complète les aperçus PeerTube manquants dans les fils déjà en cache
+/// (anciens fils enregistrés avant la prise en charge des vidéos PeerTube).
+async fn patch_cached_peertube_previews(state: &Arc<AppState>, items: &mut [Value]) {
+    for item in items.iter_mut() {
+        if item.get("_preview").map(Value::is_object).unwrap_or(false) {
+            continue;
+        }
+        let Some(content) = item.get("content").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let mut links = content_hrefs(&content);
+        if let Some(attachments) = item.get("attachment").and_then(Value::as_array) {
+            for attachment in attachments {
+                if let Some(href) = attachment.get("href").and_then(Value::as_str) {
+                    links.push(href.to_string());
+                }
+            }
+        }
+        if links
+            .iter()
+            .any(|link| peertube_embed_url(link).is_some())
+        {
+            enrich_preview(state, item).await;
+        }
+    }
+}
+
 pub(crate) async fn cached_thread_items(
     state: &Arc<AppState>,
     focus_id: &str,
 ) -> anyhow::Result<Vec<Value>> {
-    if let Ok(Some(items)) = state
+    if let Ok(Some(mut items)) = state
         .db
         .get_fresh_thread_containing(focus_id, THREAD_CACHE_TTL_SECS)
     {
+        patch_cached_peertube_previews(state, &mut items).await;
         return Ok(items);
     }
     let mut items = federation::fetch_thread(state, focus_id).await?;
@@ -468,6 +496,7 @@ pub(crate) async fn api_thread_progress(
         .db
         .get_fresh_thread_containing(&query.id, THREAD_CACHE_TTL_SECS)
     {
+        patch_cached_peertube_previews(&state, &mut items).await;
         annotate_local_state(&state, &local_id, &mut items).await;
         return Ok(Json(json!({
             "items": items,

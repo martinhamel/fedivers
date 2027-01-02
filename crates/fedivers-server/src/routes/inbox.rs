@@ -412,6 +412,20 @@ pub(crate) async fn queue_for_locals(
         }
         _ => {}
     }
+    // Les Update/View/Download/Play/Listen/Read ne servent pas de fil inbox :
+    // les Update ont déjà mis à jour le cache timeline ci-dessus, et les
+    // activités de lecture Peertube représentaient l'essentiel de la mémoire.
+    if matches!(
+        activity["type"].as_str(),
+        Some("Update")
+            | Some("View")
+            | Some("Download")
+            | Some("Play")
+            | Some("Listen")
+            | Some("Read")
+    ) {
+        return Ok(());
+    }
     let mut recipients = Vec::new();
 
     if let Some(name) = local_name {

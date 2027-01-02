@@ -383,7 +383,7 @@ pub(super) fn embedded_post(
                 open_profile=profile_for_content
                 open_hashtag=hashtag_for_content
             />
-            {quote.get("_preview").filter(|preview| preview["url"].as_str().map(|url| !is_actor_link(url)).unwrap_or(true)).cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
+            {quote.get("_preview").filter(|preview| preview["url"].as_str().map(|url| !is_actor_link(url)).unwrap_or(true)).cloned().map(|preview| view! { <LinkPreview preview=preview compact=!images.is_empty() /> })}
             {(!images.is_empty()).then(|| {
                 let gallery = images.clone();
                 view! {
@@ -1641,7 +1641,7 @@ pub(super) fn thread_branch(
                     open_hashtag=hashtag_for_content
                 />
                 {quote.map(|quote| embedded_post(quote, "Citation", open_profile.clone(), open_hashtag.clone(), set_lightbox_images, set_lightbox_index))}
-                {object.get("_preview").filter(|preview| preview["url"].as_str().map(|url| !is_actor_link(url)).unwrap_or(true)).cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
+                {object.get("_preview").filter(|preview| preview["url"].as_str().map(|url| !is_actor_link(url)).unwrap_or(true)).cloned().map(|preview| view! { <LinkPreview preview=preview compact=!images.is_empty() /> })}
                 {(!images.is_empty()).then(|| {
                     let gallery = images.clone();
                     view! {

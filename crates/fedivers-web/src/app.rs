@@ -3352,7 +3352,7 @@ fn App() -> impl IntoView {
                                     open_hashtag=hashtag_for_content
                                 />
                                 {quote.map(|quote| embedded_post(quote, "Citation", open_profile_cb, open_hashtag_cb, set_lightbox_images, set_lightbox_index))}
-                                {object.get("_preview").filter(|preview| preview["url"].as_str().map(|url| !is_actor_link(url)).unwrap_or(true)).cloned().map(|preview| view! { <LinkPreview preview=preview /> })}
+                                {object.get("_preview").filter(|preview| preview["url"].as_str().map(|url| !is_actor_link(url)).unwrap_or(true)).cloned().map(|preview| view! { <LinkPreview preview=preview compact=!images.is_empty() /> })}
                                 {(!images.is_empty()).then(|| {
                                     let gallery = images.clone();
                                     view! {
