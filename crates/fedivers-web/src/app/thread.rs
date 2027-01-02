@@ -668,7 +668,7 @@ pub(super) fn PostMeta(
     set_items: WriteSignal<Vec<Value>>,
     open_profile: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String, String)>,
+    open_reply: Callback<(String, String, String, Option<String>)>,
     open_quote: Callback<(String, String)>,
     reply_count: Option<u64>,
     initial_boost_id: Option<String>,
@@ -705,7 +705,13 @@ pub(super) fn PostMeta(
         .get("contentMap")
         .and_then(Value::as_object)
         .and_then(|map| map.keys().next())
-        .cloned();
+        .cloned()
+        .or_else(|| {
+            object
+                .get("language")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
     let edited = object
         .get("updated")
         .and_then(Value::as_str)
@@ -732,13 +738,14 @@ pub(super) fn PostMeta(
     let (like_pending, set_like_pending) = signal(false);
     let (boost_pending, set_boost_pending) = signal(false);
     let show_toast = use_context::<Callback<String>>();
-    let open_edit = use_context::<Callback<(String, String)>>();
+    let open_edit = use_context::<Callback<(String, String, Option<String>)>>();
     let edit_object_id = object_id.clone();
     let edit_content = object
         .get("content")
         .and_then(Value::as_str)
         .map(html_to_edit_text)
         .unwrap_or_default();
+    let edit_language = language.clone();
     let (status, set_status) = signal(String::new());
     let (detail_open, set_detail_open) = signal(false);
     let meta_panel_ref = NodeRef::<leptos::html::Section>::new();
@@ -767,11 +774,13 @@ pub(super) fn PostMeta(
         _ => "direct",
     }
     .to_string();
+    let reply_language = language.clone();
     let on_reply = move |_| {
         open_reply.run((
             reply_object.clone(),
             reply_author.clone(),
             reply_visibility.clone(),
+            reply_language.clone(),
         ));
     };
 
@@ -1193,6 +1202,7 @@ pub(super) fn PostMeta(
             {move || is_own_author().then(|| {
                 let edit_id_for_btn = edit_object_id.clone();
                 let edit_content_for_btn = edit_content.clone();
+                let edit_language_for_btn = edit_language.clone();
                 view! {
                 <button
                     class="post-action edit"
@@ -1201,7 +1211,11 @@ pub(super) fn PostMeta(
                     aria-label="Modifier"
                     on:click=move |_| {
                         if let Some(callback) = open_edit.clone() {
-                            callback.run((edit_id_for_btn.clone(), edit_content_for_btn.clone()));
+                            callback.run((
+                                edit_id_for_btn.clone(),
+                                edit_content_for_btn.clone(),
+                                edit_language_for_btn.clone(),
+                            ));
                         }
                     }
                 >
@@ -1333,7 +1347,7 @@ pub(super) fn thread_branch(
     open_profile: Callback<String>,
     open_hashtag: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String, String)>,
+    open_reply: Callback<(String, String, String, Option<String>)>,
     open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
@@ -1652,7 +1666,7 @@ pub(super) fn thread_items_view(
     open_profile: Callback<String>,
     open_hashtag: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String, String)>,
+    open_reply: Callback<(String, String, String, Option<String>)>,
     open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,

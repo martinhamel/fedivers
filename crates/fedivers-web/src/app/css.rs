@@ -56,6 +56,7 @@ body {
 .notif-dot { width: .55rem; height: .55rem; border-radius: 50%; background: #8a4b1f; flex: none; margin-top: .35rem; }
 .reply-target { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; padding: .45rem .6rem; margin-bottom: .6rem; border-radius: 8px; background: #f3e7da; color: #8a4b1f; font-size: .82rem; }
 .composer-visibility { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; margin: .65rem 0 .35rem; }
+.composer-language { margin-top: .2rem; }
 .composer-visibility span { flex: none; }
 .composer-visibility select {
   flex: 0 1 auto; width: auto; max-width: min(100%, 20rem); min-width: 0;

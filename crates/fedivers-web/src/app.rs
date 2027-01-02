@@ -68,6 +68,7 @@ fn App() -> impl IntoView {
     let (composer_preview, set_composer_preview) = signal(None::<Value>);
     let (composer_preview_url, set_composer_preview_url) = signal(None::<String>);
     let (composer_visibility, set_composer_visibility) = signal("public".to_string());
+    let (composer_language, set_composer_language) = signal(preferred_language());
     let (composer_suggest_kind, set_composer_suggest_kind) = signal(None::<String>);
     let (composer_suggest_items, set_composer_suggest_items) = signal(Vec::<Value>::new());
     let (composer_suggest_index, set_composer_suggest_index) = signal(0usize);
@@ -180,26 +181,35 @@ fn App() -> impl IntoView {
     let (hover_relation, set_hover_relation) = signal(None::<String>);
     let (view_tab, set_view_tab) = signal("posts".to_string());
 
-    let open_reply_cb = Callback::new(move |(id, actor, visibility): (String, String, String)| {
-        set_edit_id.set(None);
-        let handle = actor_address(&actor);
-        let existing = content.get();
-        let text = if existing.trim().is_empty() {
-            format!("{handle} ")
-        } else if existing.contains(&handle) {
-            existing
-        } else {
-            format!("{handle} {existing}")
-        };
-        set_content.set(text);
-        set_reply_to.set(Some(id));
-        set_reply_actor.set(Some(actor));
-        set_reply_handle.set(Some(handle));
-        set_composer_preview_mode.set(false);
-        set_composer_visibility.set(visibility);
-        set_composer_open.set(true);
-        set_search_open.set(false);
-    });
+    let open_reply_cb = Callback::new(
+        move |(id, actor, visibility, language): (String, String, String, Option<String>)| {
+            set_edit_id.set(None);
+            let handle = actor_address(&actor);
+            let existing = content.get();
+            let text = if existing.trim().is_empty() {
+                format!("{handle} ")
+            } else if existing.contains(&handle) {
+                existing
+            } else {
+                format!("{handle} {existing}")
+            };
+            set_content.set(text);
+            set_reply_to.set(Some(id));
+            set_reply_actor.set(Some(actor));
+            set_reply_handle.set(Some(handle));
+            set_composer_preview_mode.set(false);
+            set_composer_visibility.set(visibility);
+            set_composer_language.set(
+                language
+                    .as_deref()
+                    .and_then(supported_language)
+                    .map(str::to_string)
+                    .unwrap_or_else(preferred_language),
+            );
+            set_composer_open.set(true);
+            set_search_open.set(false);
+        },
+    );
 
     let open_quote_cb = Callback::new(move |(id, actor): (String, String)| {
         set_edit_id.set(None);
@@ -212,6 +222,7 @@ fn App() -> impl IntoView {
         set_reply_handle.set(None);
         set_composer_preview_mode.set(false);
         set_composer_visibility.set("public".to_string());
+        set_composer_language.set(preferred_language());
         set_composer_open.set(true);
         set_search_open.set(false);
     });
@@ -249,24 +260,33 @@ fn App() -> impl IntoView {
         });
     });
 
-    let open_edit_cb = Callback::new(move |(id, text): (String, String)| {
-        set_edit_id.set(Some(id));
-        set_reply_to.set(None);
-        set_reply_actor.set(None);
-        set_reply_handle.set(None);
-        set_quote_to.set(None);
-        set_quote_actor.set(None);
-        set_quote_handle.set(None);
-        set_content.set(text);
-        set_composer_images.set(Vec::new());
-        set_composer_images_pending.set(false);
-        set_composer_preview_mode.set(false);
-        set_composer_preview.set(None);
-        set_composer_preview_url.set(None);
-        set_composer_visibility.set("public".to_string());
-        set_composer_open.set(true);
-        set_search_open.set(false);
-    });
+    let open_edit_cb = Callback::new(
+        move |(id, text, language): (String, String, Option<String>)| {
+            set_edit_id.set(Some(id));
+            set_reply_to.set(None);
+            set_reply_actor.set(None);
+            set_reply_handle.set(None);
+            set_quote_to.set(None);
+            set_quote_actor.set(None);
+            set_quote_handle.set(None);
+            set_content.set(text);
+            set_composer_images.set(Vec::new());
+            set_composer_images_pending.set(false);
+            set_composer_preview_mode.set(false);
+            set_composer_preview.set(None);
+            set_composer_preview_url.set(None);
+            set_composer_visibility.set("public".to_string());
+            set_composer_language.set(
+                language
+                    .as_deref()
+                    .and_then(supported_language)
+                    .map(str::to_string)
+                    .unwrap_or_else(preferred_language),
+            );
+            set_composer_open.set(true);
+            set_search_open.set(false);
+        },
+    );
     provide_context(open_edit_cb);
 
     // Après chargement du fil, amène le message cliqué dans la vue.
@@ -1338,6 +1358,7 @@ fn App() -> impl IntoView {
         let text = content.get();
         let text = text.trim().to_string();
         let visibility = composer_visibility.get();
+        let language = composer_language.get();
         let images = composer_images.get();
         if text.is_empty() && images.is_empty() {
             return;
@@ -1379,37 +1400,51 @@ fn App() -> impl IntoView {
                                 alt,
                             })
                             .collect();
+                        let language = Some(language.trim().to_string())
+                            .filter(|language| !language.is_empty());
                         match (editing, quote, quote_actor_value, parent, parent_actor) {
                             (Some(object_id), _, _, _, _) => {
                                 client
-                                    .edit_with_attachments(&object_id, &text, &media)
+                                    .edit_with_attachments_language(
+                                        &object_id,
+                                        &text,
+                                        &media,
+                                        language.as_deref(),
+                                    )
                                     .await
                             }
                             (_, Some(quote), Some(actor), _, _) => {
                                 client
-                                    .quote_with_attachments_visibility(
+                                    .quote_with_attachments_visibility_language(
                                         &quote,
                                         &actor,
                                         &text,
                                         &media,
                                         &visibility,
+                                        language.as_deref(),
                                     )
                                     .await
                             }
                             (_, _, _, Some(parent), Some(actor)) => {
                                 client
-                                    .reply_with_attachments_visibility(
+                                    .reply_with_attachments_visibility_language(
                                         &text,
                                         &parent,
                                         &actor,
                                         &media,
                                         &visibility,
+                                        language.as_deref(),
                                     )
                                     .await
                             }
                             _ => {
                                 client
-                                    .post_with_attachments_visibility(&text, &media, &visibility)
+                                    .post_with_attachments_visibility_language(
+                                        &text,
+                                        &media,
+                                        &visibility,
+                                        language.as_deref(),
+                                    )
                                     .await
                             }
                         }
@@ -1419,6 +1454,7 @@ fn App() -> impl IntoView {
                         Ok(_) => {
                             set_content.set(String::new());
                             set_composer_visibility.set("public".to_string());
+                            set_composer_language.set(preferred_language());
                             set_composer_images.set(Vec::new());
                             set_composer_images_pending.set(false);
                             set_reply_to.set(None);
@@ -2221,6 +2257,24 @@ fn App() -> impl IntoView {
                         </select>
                     </label>
                 })}
+                <label class="composer-visibility composer-language">
+                    <span>"Langue"</span>
+                    <select
+                        prop:value=move || composer_language.get()
+                        on:change=move |ev| {
+                            let language = event_target_value(&ev);
+                            set_composer_language.set(language.clone());
+                            persist_language(&language);
+                        }
+                    >
+                        {LANGUAGES.iter().map(|(code, label)| {
+                            let code = *code;
+                            view! {
+                                <option value=code>{format!("{label} ({code})")}</option>
+                            }
+                        }).collect_view()}
+                    </select>
+                </label>
                 <label class="composer-upload" title="Ajouter des images (ou colle-les dans le texte)">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2302,6 +2356,7 @@ fn App() -> impl IntoView {
                     set_quote_actor.set(None);
                     set_quote_handle.set(None);
                     set_edit_id.set(None);
+                    set_composer_language.set(preferred_language());
                 }>"Annuler"</button>
                 <p class="status">{move || status.get()}</p>
             </section>
@@ -4180,6 +4235,9 @@ fn App() -> impl IntoView {
                             set_composer_preview_mode.set(false);
                             set_edit_id.set(None);
                             set_composer_visibility.set("public".to_string());
+                            if reply_to.get_untracked().is_none() && quote_to.get_untracked().is_none() {
+                                set_composer_language.set(preferred_language());
+                            }
                         }
                         set_search_open.set(false);
                         set_notifications_open.set(false);

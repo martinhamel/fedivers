@@ -536,6 +536,11 @@ pub(crate) async fn api_create(
                             {
                                 record.activity["object"]["content"] = json!(content);
                                 record.activity["object"]["updated"] = json!(updated_at);
+                                if let Some(content_map) = object.get("contentMap") {
+                                    record.activity["object"]["contentMap"] = content_map.clone();
+                                } else if let Some(map) = record.activity["object"].as_object_mut() {
+                                    map.remove("contentMap");
+                                }
                                 record.activity["object"]["proof"] = Value::Null;
                                 if let Some(map) = record.activity["object"].as_object_mut() {
                                     map.remove("proof");

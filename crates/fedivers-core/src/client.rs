@@ -55,6 +55,15 @@ fn add_attachments(note: &mut Value, media: &[MediaRef<'_>]) {
     );
 }
 
+fn set_content_language(note: &mut Value, html: &str, language: Option<&str>) {
+    let Some(language) = language.map(str::trim).filter(|language| !language.is_empty()) else {
+        return;
+    };
+    let mut map = serde_json::Map::new();
+    map.insert(language.to_string(), Value::String(html.to_string()));
+    note["contentMap"] = Value::Object(map);
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -254,7 +263,8 @@ impl Client {
         content: &str,
         media: &[MediaRef<'_>],
     ) -> Result<Value> {
-        self.post_note(content, None, None, media, "public").await
+        self.post_note(content, None, None, media, "public", None)
+            .await
     }
 
     pub async fn post_with_attachments_visibility(
@@ -263,7 +273,19 @@ impl Client {
         media: &[MediaRef<'_>],
         visibility: &str,
     ) -> Result<Value> {
-        self.post_note(content, None, None, media, visibility).await
+        self.post_with_attachments_visibility_language(content, media, visibility, None)
+            .await
+    }
+
+    pub async fn post_with_attachments_visibility_language(
+        &mut self,
+        content: &str,
+        media: &[MediaRef<'_>],
+        visibility: &str,
+        language: Option<&str>,
+    ) -> Result<Value> {
+        self.post_note(content, None, None, media, visibility, language)
+            .await
     }
 
     pub async fn reply(&mut self, content: &str, parent: &str, parent_actor: &str) -> Result<Value> {
@@ -297,7 +319,7 @@ impl Client {
         parent_actor: &str,
         media: &[MediaRef<'_>],
     ) -> Result<Value> {
-        self.post_note(content, Some(parent), Some(parent_actor), media, "public")
+        self.post_note(content, Some(parent), Some(parent_actor), media, "public", None)
             .await
     }
 
@@ -309,8 +331,35 @@ impl Client {
         media: &[MediaRef<'_>],
         visibility: &str,
     ) -> Result<Value> {
-        self.post_note(content, Some(parent), Some(parent_actor), media, visibility)
-            .await
+        self.reply_with_attachments_visibility_language(
+            content,
+            parent,
+            parent_actor,
+            media,
+            visibility,
+            None,
+        )
+        .await
+    }
+
+    pub async fn reply_with_attachments_visibility_language(
+        &mut self,
+        content: &str,
+        parent: &str,
+        parent_actor: &str,
+        media: &[MediaRef<'_>],
+        visibility: &str,
+        language: Option<&str>,
+    ) -> Result<Value> {
+        self.post_note(
+            content,
+            Some(parent),
+            Some(parent_actor),
+            media,
+            visibility,
+            language,
+        )
+        .await
     }
 
     fn visibility_addresses(
@@ -352,6 +401,7 @@ impl Client {
         parent_actor: Option<&str>,
         media: &[MediaRef<'_>],
         visibility: &str,
+        language: Option<&str>,
     ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
@@ -403,6 +453,7 @@ impl Client {
         if !tags.is_empty() {
             note["tag"] = Value::Array(tags);
         }
+        set_content_language(&mut note, &html, language);
         add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
         self.finish_create(note, &base, &identity, &published, to, cc)
@@ -846,6 +897,17 @@ impl Client {
         content: &str,
         media: &[MediaRef<'_>],
     ) -> Result<Value> {
+        self.edit_with_attachments_language(object, content, media, None)
+            .await
+    }
+
+    pub async fn edit_with_attachments_language(
+        &self,
+        object: &str,
+        content: &str,
+        media: &[MediaRef<'_>],
+        language: Option<&str>,
+    ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
         let updated = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -863,6 +925,7 @@ impl Client {
             "to": [PUBLIC],
             "cc": [format!("{}/followers", self.actor)],
         });
+        set_content_language(&mut note, &html, language);
         add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
         let mut update = json!({
@@ -949,6 +1012,21 @@ impl Client {
         media: &[MediaRef<'_>],
         visibility: &str,
     ) -> Result<Value> {
+        self.quote_with_attachments_visibility_language(
+            object, author, content, media, visibility, None,
+        )
+        .await
+    }
+
+    pub async fn quote_with_attachments_visibility_language(
+        &mut self,
+        object: &str,
+        author: &str,
+        content: &str,
+        media: &[MediaRef<'_>],
+        visibility: &str,
+        language: Option<&str>,
+    ) -> Result<Value> {
         let base = self.origin()?;
         let identity = format!("{}#identity", self.actor);
         let published = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -974,6 +1052,7 @@ impl Client {
         if !tags.is_empty() {
             note["tag"] = Value::Array(tags);
         }
+        set_content_language(&mut note, &html, language);
         add_attachments(&mut note, media);
         self.sign(&mut note, &identity)?;
         let mut create = json!({

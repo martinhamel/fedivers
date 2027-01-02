@@ -1,4 +1,74 @@
 use super::common::*;
+use super::storage::*;
+
+pub(super) const LANGUAGES: &[(&str, &str)] = &[
+    ("fr", "Français"),
+    ("en", "English"),
+    ("es", "Español"),
+    ("de", "Deutsch"),
+    ("it", "Italiano"),
+    ("pt", "Português"),
+    ("nl", "Nederlands"),
+    ("pl", "Polski"),
+    ("ru", "Русский"),
+    ("uk", "Українська"),
+    ("ja", "日本語"),
+    ("zh", "中文"),
+    ("ar", "العربية"),
+    ("ca", "Català"),
+    ("sv", "Svenska"),
+    ("no", "Norsk"),
+    ("da", "Dansk"),
+    ("fi", "Suomi"),
+    ("cs", "Čeština"),
+    ("el", "Ελληνικά"),
+    ("tr", "Türkçe"),
+    ("he", "עברית"),
+    ("hi", "हिन्दी"),
+    ("ko", "한국어"),
+    ("vi", "Tiếng Việt"),
+    ("id", "Bahasa Indonesia"),
+    ("ro", "Română"),
+    ("hu", "Magyar"),
+    ("fa", "فارسی"),
+];
+
+pub(super) fn supported_language(raw: &str) -> Option<&'static str> {
+    let primary = raw
+        .trim()
+        .to_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    LANGUAGES
+        .iter()
+        .find(|(code, _)| *code == primary)
+        .map(|(code, _)| *code)
+}
+
+/// Langue par défaut de l'utilisateur : préférence enregistrée ou langue du
+/// navigateur, avec le français en dernier recours.
+pub(super) fn preferred_language() -> String {
+    if let Some(saved) = storage().and_then(|storage| storage.get_item("fedivers-language").ok().flatten()) {
+        if let Some(code) = supported_language(&saved) {
+            return code.to_string();
+        }
+    }
+    if let Some(browser) = web_sys::window()
+        .and_then(|window| window.navigator().language())
+        .and_then(|language| supported_language(&language))
+    {
+        return browser.to_string();
+    }
+    "fr".to_string()
+}
+
+pub(super) fn persist_language(language: &str) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item("fedivers-language", language);
+    }
+}
 
 pub(super) fn jpeg_exif_orientation(bytes: &[u8]) -> u8 {
     if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
