@@ -44,6 +44,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/objects/{id}", get(object_document))
         .route("/activities/{id}", get(activity_document))
         .route("/api/accounts", post(register))
+        .route("/api/account/aliases", post(api_account_aliases))
+        .route("/api/account/move", post(api_account_move))
         .route("/api/auth/challenge", post(auth_challenge))
         .route("/api/auth/session", post(auth_session))
         .route("/api/auth/email/request", post(email_login_request))
@@ -347,5 +349,7 @@ mod admin;
 pub(crate) use admin::*;
 mod lists;
 pub(crate) use lists::*;
+mod migration;
+pub(crate) use migration::*;
 mod notifications;
 pub(crate) use notifications::*;

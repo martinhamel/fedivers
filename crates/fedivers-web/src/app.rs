@@ -69,6 +69,7 @@ fn App() -> impl IntoView {
     let (composer_preview_url, set_composer_preview_url) = signal(None::<String>);
     let (composer_visibility, set_composer_visibility) = signal("public".to_string());
     let (composer_language, set_composer_language) = signal(preferred_language());
+    let default_language = RwSignal::new(preferred_language());
     let (language_picker_open, set_language_picker_open) = signal(false);
     let (composer_suggest_kind, set_composer_suggest_kind) = signal(None::<String>);
     let (composer_suggest_items, set_composer_suggest_items) = signal(Vec::<Value>::new());
@@ -93,7 +94,7 @@ fn App() -> impl IntoView {
                 let _ = session_delete(None).await;
             });
             set_email_status.set(
-                "Ta session a expiré. Reconnecte-toi avec ton adresse DeltaChat ou courriel."
+                "Ta session a expiré. Reconnecte-toi avec ton adresse courriel ou DeltaChat."
                     .to_string(),
             );
         }
@@ -152,6 +153,7 @@ fn App() -> impl IntoView {
     let (search_open, set_search_open) = signal(false);
     let search_input_ref = NodeRef::<leptos::html::Input>::new();
     let (profile_open, set_profile_open) = signal(false);
+    let (settings_open, set_settings_open) = signal(false);
     let (lightbox_images, set_lightbox_images) = signal(Vec::<(String, String)>::new());
     let (lightbox_index, set_lightbox_index) = signal(0usize);
     let (lightbox_zoom, set_lightbox_zoom) = signal(1.0_f64);
@@ -426,15 +428,22 @@ fn App() -> impl IntoView {
     });
 
     Effect::new(move |_| {
-        if !view_open.get() {
+        let own_view = view_open.get()
+            && view_actor
+                .get()
+                .map(|actor| {
+                    session
+                        .get()
+                        .map(|stored| stored.actor == actor)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        if !own_view && !settings_open.get() {
             return;
         }
         let Some(stored) = session.get() else {
             return;
         };
-        if view_actor.get().as_deref() != Some(stored.actor.as_str()) {
-            return;
-        }
         spawn_local(async move {
             if let Ok(mut client) =
                 Client::from_session(&stored.relay, &stored.actor, &stored.token)
@@ -476,6 +485,7 @@ fn App() -> impl IntoView {
             || search_open.get()
             || notifications_open.get()
             || lists_open.get()
+            || settings_open.get()
             || !lightbox_images.get().is_empty();
         if let Some(body) = web_sys::window()
             .and_then(|window| window.document())
@@ -539,6 +549,10 @@ fn App() -> impl IntoView {
     let (profile_avatar, set_profile_avatar) = signal(None::<String>);
     let (profile_header, set_profile_header) = signal(None::<String>);
     let (profile_status, set_profile_status) = signal(String::new());
+    let (account_aliases, set_account_aliases) = signal(String::new());
+    let (account_moved_to, set_account_moved_to) = signal(None::<String>);
+    let (migration_target, set_migration_target) = signal(String::new());
+    let (migration_status, set_migration_status) = signal(String::new());
     let (avatar_bytes, set_avatar_bytes) = signal(None::<Vec<u8>>);
     let (avatar_type, set_avatar_type) = signal(String::new());
     let (avatar_preview, set_avatar_preview) = signal(None::<String>);
@@ -831,6 +845,11 @@ fn App() -> impl IntoView {
                 }
                 if lists_open.get_untracked() {
                     set_lists_open.set(false);
+                    ev.prevent_default();
+                    return;
+                }
+                if settings_open.get_untracked() {
+                    set_settings_open.set(false);
                     ev.prevent_default();
                     return;
                 }
@@ -1130,7 +1149,7 @@ fn App() -> impl IntoView {
                 Err(error) => {
                     let message = error.to_string();
                     if message.contains("409") {
-                        set_status.set("Ce nom d’utilisateur existe déjà ; connecte-toi avec son adresse DeltaChat/courriel.".to_string());
+                        set_status.set("Ce nom d’utilisateur existe déjà ; connecte-toi avec son adresse courriel ou DeltaChat.".to_string());
                     } else {
                         set_status.set(format!("Erreur : {message}"));
                     }
@@ -1194,7 +1213,7 @@ fn App() -> impl IntoView {
         let address = email_input.get().trim().to_string();
         if address.is_empty() {
             set_email_status
-                .set("Indique ton adresse DeltaChat (ou lien d’invitation) ou ton courriel.".to_string());
+                .set("Indique ton adresse courriel ou DeltaChat (ou lien d’invitation).".to_string());
             return;
         }
         let relay = default_relay();
@@ -1222,7 +1241,7 @@ fn App() -> impl IntoView {
                     }
                     set_email_login_code.set(Some(code.clone()));
                     set_email_status.set(
-                        "Lien envoyé. Ouvre-le depuis ton compte DeltaChat/courriel ; la confirmation sera reprise automatiquement ici. Sur un autre appareil, saisis le code indiqué dans le message."
+                        "Lien envoyé. Ouvre-le depuis ton courriel ou ton compte DeltaChat ; la confirmation sera reprise automatiquement ici. Sur un autre appareil, saisis le code indiqué dans le message."
                             .to_string(),
                     );
                     start_email_confirmation_poll(
@@ -1258,7 +1277,7 @@ fn App() -> impl IntoView {
         let address = email_link_input.get().trim().to_string();
         if address.is_empty() {
             set_email_link_status
-                .set("Indique ton adresse DeltaChat (ou lien d’invitation) ou ton courriel.".to_string());
+                .set("Indique ton adresse courriel ou DeltaChat (ou lien d’invitation).".to_string());
             return;
         }
         set_email_link_code.set(None);
@@ -1290,7 +1309,7 @@ fn App() -> impl IntoView {
                     }
                     set_email_link_code.set(Some(code.clone()));
                     set_email_link_status.set(
-                        "Lien envoyé. Ouvre-le depuis ton compte DeltaChat/courriel ; la confirmation sera reprise automatiquement ici. Sur un autre appareil, saisis le code indiqué dans le message."
+                        "Lien envoyé. Ouvre-le depuis ton courriel ou ton compte DeltaChat ; la confirmation sera reprise automatiquement ici. Sur un autre appareil, saisis le code indiqué dans le message."
                             .to_string(),
                     );
                     start_email_confirmation_poll(
@@ -1314,6 +1333,130 @@ fn App() -> impl IntoView {
                     );
                 }
                 Err(error) => set_email_link_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+
+    Effect::new(move |_| {
+        if !profile_open.get() && !settings_open.get() {
+            return;
+        }
+        let Some(stored) = session.get() else {
+            return;
+        };
+        spawn_local(async move {
+            let result = async {
+                let client =
+                    Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.actor_json().await
+            }
+            .await;
+            if let Ok(actor) = result {
+                let aliases = actor
+                    .get("alsoKnownAs")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                set_account_aliases.set(aliases);
+                set_account_moved_to.set(
+                    actor
+                        .get("movedTo")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                );
+            }
+        });
+    });
+
+    let on_save_aliases = move |_| {
+        let Some(stored) = session.get() else {
+            return;
+        };
+        let aliases: Vec<String> = account_aliases
+            .get()
+            .split(|character: char| matches!(character, ',' | '\n' | ';'))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect();
+        set_migration_status.set("Enregistrement des alias…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let mut client =
+                    Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.update_account_aliases(&aliases).await
+            }
+            .await;
+            match result {
+                Ok(value) => {
+                    let saved = value["aliases"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    set_account_aliases.set(saved);
+                    set_migration_status.set("Alias enregistrés.".to_string());
+                }
+                Err(error) => set_migration_status.set(format!("Erreur : {error}")),
+            }
+        });
+    };
+
+    let on_move_account = move |_| {
+        let Some(stored) = session.get() else {
+            return;
+        };
+        let target = migration_target.get().trim().to_string();
+        if target.is_empty() {
+            set_migration_status.set("Indique le compte cible.".to_string());
+            return;
+        }
+        let confirmed = web_sys::window()
+            .and_then(|window| {
+                window
+                    .confirm_with_message(
+                        "Migrer ce compte ? L'activité Move sera envoyée à tous les abonnés.",
+                    )
+                    .ok()
+            })
+            .unwrap_or(false);
+        if !confirmed {
+            return;
+        }
+        set_migration_status.set("Migration en cours…".to_string());
+        spawn_local(async move {
+            let result = async {
+                let mut client =
+                    Client::from_session(&stored.relay, &stored.actor, &stored.token)?;
+                client.move_account(&target).await
+            }
+            .await;
+            match result {
+                Ok(value) => {
+                    set_account_moved_to.set(
+                        value["movedTo"]
+                            .as_str()
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string),
+                    );
+                    set_migration_status.set(
+                        "Migration effectuée : l'activité Move a été envoyée aux abonnés."
+                            .to_string(),
+                    );
+                }
+                Err(error) => set_migration_status.set(format!("Erreur : {error}")),
             }
         });
     };
@@ -1834,7 +1977,7 @@ fn App() -> impl IntoView {
                     <section class="card">
                         <h1>"Créer un compte"</h1>
                         <p class="muted">
-                            "Le compte est créé sur le serveur. Connecte ensuite ton adresse DeltaChat ou ton courriel pour t’y connecter depuis n’importe quel appareil."
+                            "Le compte est créé sur le serveur. Connecte ensuite ton adresse courriel ou DeltaChat pour t’y connecter depuis n’importe quel appareil."
                         </p>
                         <label>"Relais" <input
                             prop:value=move || relay.get()
@@ -1850,11 +1993,11 @@ fn App() -> impl IntoView {
                         <p class="status">{move || status.get()}</p>
                     </section>
                     <section class="card">
-                        <h1>"Se connecter avec DeltaChat ou courriel"</h1>
+                        <h1>"Se connecter avec courriel ou DeltaChat"</h1>
                         <p class="hint">
-                            "Reçois un lien de confirmation sur ton compte DeltaChat (ou un courriel simple). Le lien ouvre une session sur le compte associé à cette adresse, sur cet appareil ou un autre."
+                            "Reçois un lien de confirmation par courriel (ou sur ton compte DeltaChat). Le lien ouvre une session sur le compte associé à cette adresse, sur cet appareil ou un autre."
                         </p>
-                        <label>"Adresse DeltaChat (ou lien d’invitation) ou courriel"
+                        <label>"Adresse courriel ou DeltaChat (ou lien d’invitation)"
                             <input
                                 prop:value=move || email_input.get()
                                 on:input=move |ev| set_email_input.set(event_target_value(&ev))
@@ -1879,11 +2022,26 @@ fn App() -> impl IntoView {
                         {move || session.get().map(|s| actor_address(&s.actor)).unwrap_or_default()}
                     </span>
                 </div>
+                <div class="top-actions">
+                    <button
+                        class="logout-button top-preferences"
+                        on:click=move |_| {
+                            set_settings_open.update(|open| *open = !*open);
+                            set_search_open.set(false);
+                            set_composer_open.set(false);
+                            set_notifications_open.set(false);
+                            set_lists_open.set(false);
+                        }
+                    >
+{ui_icon("gear")}
+                        "Préférences"
+                    </button>
+                </div>
             </header>
 
             {move || email_confirm_token.get().map(|_| view! {
                 <section class="card">
-                    <h1>"Confirmation DeltaChat / courriel"</h1>
+                    <h1>"Confirmation courriel / DeltaChat"</h1>
                     {move || if email_confirm_need_code.get() {
                         view! {
                             <label>"Code de confirmation"
@@ -1892,8 +2050,8 @@ fn App() -> impl IntoView {
                                     on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
                                 />
                             </label>
-                            <button class="primary" on:click=move |_| confirm_email_cb.run(())>
-                                "Valider le code"
+                            <button class="primary btn-icon" on:click=move |_| confirm_email_cb.run(())>
+                                {ui_icon("check")}"Valider le code"
                             </button>
                         }
                         .into_any()
@@ -1913,109 +2071,6 @@ fn App() -> impl IntoView {
                     }}
                     <p class="status">{move || email_confirm_status.get()}</p>
                 </section>
-            })}
-
-            {move || profile_open.get().then(|| view! {
-            <section class="profile-card" id="my-profile">
-                <div
-                    class="profile-banner"
-                    class:placeholder=move || profile_header.get().is_none()
-                    style=move || profile_header.get().map(|url| format!("background-image:url(\"{url}\")")).unwrap_or_default()
-                ></div>
-                <div class="profile-body">
-                    <div
-                        class="profile-avatar profile-avatar-zoom"
-                        on:click=move |_| {
-                            if let Some(src) = profile_avatar.get() {
-                                open_lightbox(
-                                    vec![(src, "Photo de profil".to_string())],
-                                    0,
-                                    set_lightbox_images,
-                                    set_lightbox_index,
-                                );
-                            }
-                        }
-                    >
-                        {move || match profile_avatar.get() {
-                            Some(src) => view! {
-                                <img class="avatar" src=src alt="" referrerpolicy="no-referrer" />
-                            }
-                            .into_any(),
-                            None => {
-                                let initial = session
-                                    .get()
-                                    .map(|stored| actor_handle(&stored.actor))
-                                    .and_then(|handle| handle.chars().next())
-                                    .unwrap_or('?')
-                                    .to_uppercase()
-                                    .to_string();
-                                view! {
-                                    <span class="avatar avatar-fallback">{initial}</span>
-                                }
-                                .into_any()
-                            }
-                        }}
-                    </div>
-                    <div class="profile-meta">
-                        <h1>{move || profile_name.get()}</h1>
-                        <span class="muted">
-                            {move || session.get().map(|stored| actor_address(&stored.actor)).unwrap_or_default()}
-                        </span>
-                        <div
-                            class="profile-bio"
-                            inner_html=move || display_html(&profile_summary_html.get(), None)
-                            on:click=move |ev| {
-                                if let Some(href) = link_from_event(&ev) {
-                                    if let Some(tag) = hashtag_from_link(&href) {
-                                        if !is_local_hashtag_href(&href) {
-                                            ev.prevent_default();
-                                            ev.stop_propagation();
-                                            open_hashtag_cb.run(tag);
-                                        }
-                                    }
-                                }
-                            }
-                        ></div>
-                    </div>
-                </div>
-                <details class="profile-editor">
-                    <summary>"Modifier le profil"</summary>
-                    <label>"Nom affiché" <input
-                        prop:value=move || profile_name.get()
-                        on:input=move |ev| set_profile_name.set(event_target_value(&ev))
-                    /></label>
-                    <label>"Description (Markdown)" <textarea
-                        rows="4"
-                        prop:value=move || profile_summary_text.get()
-                        on:input=move |ev| set_profile_summary_text.set(event_target_value(&ev))
-                    ></textarea></label>
-                    <label>"Avatar (10 Mo max)" <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/gif,image/webp"
-                        on:change=move |ev| read_image(&ev, set_avatar_bytes, set_avatar_type, set_avatar_preview, set_avatar_pending, set_profile_status)
-                    /></label>
-                    {move || avatar_preview.get().map(|src| view! {
-                        <img class="profile-preview" src=src alt="Aperçu de l’avatar" />
-                    })}
-                    <label>"Image de fond (10 Mo max)" <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/gif,image/webp"
-                        on:change=move |ev| read_image(&ev, set_header_bytes, set_header_type, set_header_preview, set_header_pending, set_profile_status)
-                    /></label>
-                    {move || header_preview.get().map(|src| view! {
-                        <img class="profile-preview wide" src=src alt="Aperçu de l’image de fond" />
-                    })}
-                    <button class="primary" on:click=on_save_profile>"Enregistrer le profil"</button>
-                    <p class="status">{move || profile_status.get()}</p>
-                </details>
-            </section>
-
-            <button
-                class="overlay-close profile-close"
-                title="Fermer"
-                aria-label="Fermer"
-                on:click=move |_| set_profile_open.set(false)
-            >{close_icon()}</button>
             })}
 
             {move || composer_open.get().then(|| view! {
@@ -2054,13 +2109,13 @@ fn App() -> impl IntoView {
                         class:active=move || !composer_preview_mode.get()
                         on:click=move |_| set_composer_preview_mode.set(false)
                     >
-                        "Écrire"
+                        {ui_icon("pencil")}"Écrire"
                     </button>
                     <button
                         class:active=move || composer_preview_mode.get()
                         on:click=move |_| set_composer_preview_mode.set(true)
                     >
-                        "Aperçu"
+                        {ui_icon("eye")}"Aperçu"
                     </button>
                 </div>
                 {move || if composer_preview_mode.get() {
@@ -2478,7 +2533,8 @@ fn App() -> impl IntoView {
                         />
                     </label>
                     <div class="composer-actions">
-                        <button class="primary composer-submit" on:click=on_post>
+                        <button class="primary composer-submit btn-icon" on:click=on_post>
+                            {move || if edit_id.get().is_some() { ui_icon("check") } else { ui_icon("send") }}
                             {move || if edit_id.get().is_some() { "Enregistrer" } else { "Publier" }}
                         </button>
                     </div>
@@ -2541,7 +2597,7 @@ fn App() -> impl IntoView {
                     <p class="hint">
                         "Recherche locale (comptes, messages et hashtags connus du serveur), mise à jour pendant la saisie."
                     </p>
-                    <button type="submit">"Rechercher"</button>
+                    <button type="submit" class="btn-icon">{ui_icon("search")}"Rechercher"</button>
                 </form>
                 <p class="status">{move || search_status.get()}</p>
                 {move || (!search_results.get().is_empty()).then(|| view! {
@@ -2881,7 +2937,7 @@ fn App() -> impl IntoView {
                             on:input=move |ev| set_new_list_name.set(event_target_value(&ev))
                         />
                     </label>
-                    <button type="submit">"Créer"</button>
+                    <button type="submit" class="btn-icon">{ui_icon("plus")}"Créer"</button>
                 </form>
                 <p class="status">{move || lists_status.get()}</p>
                 <div class="lists-list">
@@ -3088,6 +3144,225 @@ fn App() -> impl IntoView {
                         }).collect_view()
                     }}
                 </div>
+            </section>
+            })}
+
+            {move || settings_open.get().then(|| view! {
+            <section class="card sheet" id="settings-sheet">
+                <div class="sheet-head">
+                    <h2 class="sheet-title">"Profil et préférences"</h2>
+                    <button
+                        class="overlay-close"
+                        title="Fermer"
+                        aria-label="Fermer"
+                        on:click=move |_| set_settings_open.set(false)
+                    >{close_icon()}</button>
+                </div>
+                <section class="settings-section">
+                    <h3>"Profil"</h3>
+                    <label>"Nom affiché"
+                        <input
+                            prop:value=move || profile_name.get()
+                            on:input=move |ev| set_profile_name.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <label>"Description (Markdown)"
+                        <textarea
+                            rows="4"
+                            prop:value=move || profile_summary_text.get()
+                            on:input=move |ev| set_profile_summary_text.set(event_target_value(&ev))
+                        ></textarea>
+                    </label>
+                    {move || {
+                        let new_preview = avatar_preview.get();
+                        let src = new_preview.clone().or_else(|| profile_avatar.get());
+                        src.map(|src| view! {
+                            <div class="settings-image-block">
+                                <span class="settings-image-label">
+                                    {if new_preview.is_some() { "Nouvel avatar" } else { "Avatar" }}
+                                </span>
+                                <img class="profile-preview" src=src alt="Avatar" />
+                            </div>
+                        })
+                    }}
+                    <div class="settings-upload-row">
+                        <label class="composer-upload settings-upload">
+                            {ui_icon("image")}
+                            {move || if avatar_pending.get() {
+                                "Lecture…"
+                            } else if avatar_preview.get().is_some() {
+                                "Changer l’avatar"
+                            } else {
+                                "Choisir un avatar"
+                            }}
+                            <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/gif,image/webp"
+                                on:change=move |ev| read_image(&ev, set_avatar_bytes, set_avatar_type, set_avatar_preview, set_avatar_pending, set_profile_status)
+                            />
+                        </label>
+                    </div>
+                    {move || {
+                        let new_preview = header_preview.get();
+                        let src = new_preview.clone().or_else(|| profile_header.get());
+                        src.map(|src| view! {
+                            <div class="settings-image-block">
+                                <span class="settings-image-label">
+                                    {if new_preview.is_some() { "Nouvelle image de fond" } else { "Image de fond" }}
+                                </span>
+                                <img class="profile-preview wide" src=src alt="Image de fond" />
+                            </div>
+                        })
+                    }}
+                    <div class="settings-upload-row">
+                        <label class="composer-upload settings-upload">
+                            {ui_icon("image")}
+                            {move || if header_pending.get() {
+                                "Lecture…"
+                            } else if header_preview.get().is_some() {
+                                "Changer l’image de fond"
+                            } else {
+                                "Choisir une image de fond"
+                            }}
+                            <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/gif,image/webp"
+                                on:change=move |ev| read_image(&ev, set_header_bytes, set_header_type, set_header_preview, set_header_pending, set_profile_status)
+                            />
+                        </label>
+                    </div>
+                    <button class="primary btn-icon" on:click=on_save_profile>{ui_icon("check")}"Enregistrer le profil"</button>
+                    <p class="status">{move || profile_status.get()}</p>
+                </section>
+                <section class="settings-section">
+                    <h3>"Langue par défaut"</h3>
+                    <p class="hint">"Langue proposée par défaut pour les nouveaux messages."</p>
+                    <div class="composer-language-panel settings-language-panel">
+                        {LANGUAGES.iter().map(|(code, label)| {
+                            let code = *code;
+                            let active = move || default_language.get() == code;
+                            view! {
+                                <button
+                                    type="button"
+                                    class="composer-language-chip"
+                                    class:active=active
+                                    on:click=move |_| {
+                                        default_language.set(code.to_string());
+                                        persist_language(code);
+                                        if !composer_open.get_untracked()
+                                            && reply_to.get_untracked().is_none()
+                                            && quote_to.get_untracked().is_none()
+                                        {
+                                            set_composer_language.set(code.to_string());
+                                        }
+                                    }
+                                >
+                                    {format!("{label} ({code})")}
+                                </button>
+                            }
+                        }).collect_view()}
+                    </div>
+                </section>
+                <section class="settings-section">
+                    <h3>"Adresses liées"</h3>
+                    {move || {
+                        let items = linked_emails.get();
+                        if items.is_empty() {
+                            view! { <p class="hint">"Aucune adresse liée pour le moment."</p> }.into_any()
+                        } else {
+                            view! {
+                                <ul class="linked-emails">
+                                    {items.into_iter().enumerate().map(|(index, item)| {
+                                        let email = item["email"].as_str().unwrap_or("").to_string();
+                                        let delta_chat = item["deltaChat"].as_bool().unwrap_or(false);
+                                        view! {
+                                            <li class="linked-email-item" class:featured=index == 0>
+                                                <span class="linked-email">
+                                                    {delta_chat.then(|| view! {
+                                                        <span class="linked-email-icon" title="Adresse DeltaChat">
+                                                            {ui_icon("chat")}
+                                                        </span>
+                                                    })}
+                                                    {email}
+                                                </span>
+                                            </li>
+                                        }
+                                    }).collect_view()}
+                                </ul>
+                            }
+                            .into_any()
+                        }
+                    }}
+                    <p class="hint">
+                        "Reçois un lien de confirmation par courriel ou sur ton compte DeltaChat pour lier une nouvelle adresse."
+                    </p>
+                    <label>"Ajouter une adresse courriel ou DeltaChat (ou lien d’invitation)"
+                        <input
+                            prop:value=move || email_link_input.get()
+                            on:input=move |ev| set_email_link_input.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <button class="btn-icon" on:click=on_email_link>{ui_icon("mail")}"Envoyer le lien de confirmation"</button>
+                    <p class="status">{move || email_link_status.get()}</p>
+                    {move || (email_confirm_need_code.get()
+                        && email_confirm_token.get().map(|(_, kind)| kind == "link").unwrap_or(false))
+                        .then(|| view! {
+                            <label>"Code de confirmation (dans le message)"
+                                <input
+                                    inputmode="numeric"
+                                    autocomplete="one-time-code"
+                                    prop:value=move || email_confirm_code.get()
+                                    on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
+                                />
+                            </label>
+                            <button class="primary" on:click=move |_| confirm_email_cb.run(())>
+                                "Valider le code"
+                            </button>
+                        })}
+                </section>
+                <section class="settings-section">
+                    <h3>"Migration du compte"</h3>
+                    <p class="hint">
+                        "Pour migrer vers un compte compatible Mastodon : ajoute d'abord l'ancien compte dans les alias (alsoKnownAs) du nouveau compte, puis renseigne ce nouveau compte ici et lance la migration."
+                    </p>
+                    <label>"Alias alsoKnownAs (URLs ou @compte@domaine, séparés par des virgules)"
+                        <textarea
+                            rows="2"
+                            prop:value=move || account_aliases.get()
+                            on:input=move |ev| set_account_aliases.set(event_target_value(&ev))
+                        ></textarea>
+                    </label>
+                    <button class="btn-icon" on:click=on_save_aliases>{ui_icon("link")}"Enregistrer les alias"</button>
+                    {move || account_moved_to.get().map(|target| view! {
+                        <p class="hint">"Compte migré vers " <strong>{target}</strong></p>
+                    })}
+                    <label>"Nouveau compte cible (URL ou @compte@domaine)"
+                        <input
+                            placeholder="@moi@mastodon.social"
+                            prop:value=move || migration_target.get()
+                            on:input=move |ev| set_migration_target.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <button class="danger btn-icon" on:click=on_move_account>{ui_icon("move")}"Migrer ce compte"</button>
+                    <p class="status">{move || migration_status.get()}</p>
+                </section>
+                <section class="settings-section">
+                    <h3>"Compte"</h3>
+                    <div class="settings-account-row">
+                        <span class="muted">
+                            {move || session.get().map(|stored| actor_address(&stored.actor)).unwrap_or_default()}
+                        </span>
+                        <button class="btn-icon" on:click=on_copy_address>
+                            {ui_icon("copy")}
+                            {move || if address_copy_status.get() == "Copié" {
+                                "Adresse copiée"
+                            } else {
+                                "Copier l’adresse"
+                            }}
+                        </button>
+                    </div>
+                    <button class="danger btn-icon" on:click=on_logout>{ui_icon("logout")}"Se déconnecter"</button>
+                </section>
             </section>
             })}
 
@@ -3479,6 +3754,7 @@ fn App() -> impl IntoView {
                                         .into_any(),
                                     };
                                     let label = handle.clone();
+                                    let handle_for_copy = handle.clone();
                                     let actor_for_state = actor.clone();
                                     let actor_for_pending_btn = actor.clone();
                                     let actor_for_pending_label = actor.clone();
@@ -3656,7 +3932,22 @@ fn App() -> impl IntoView {
                                             >{avatar}</div>
                                             <div class="profile-meta">
                                                 <h1>{name}</h1>
-                                                <span class="muted">{handle}</span>
+                                                <div class="profile-handle-row">
+                                                    <span class="muted">{handle}</span>
+                                                    <button
+                                                        type="button"
+                                                        class="copy-handle"
+                                                        title=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
+                                                        aria-label=move || if address_copy_status.get() == "Copié" { "Adresse copiée" } else { "Copier l’adresse" }
+                                                        on:click=move |_| copy_text(handle_for_copy.clone(), set_address_copy_status)
+                                                    >
+                                                        {move || if address_copy_status.get() == "Copié" {
+                                                            ui_icon("check")
+                                                        } else {
+                                                            ui_icon("copy")
+                                                        }}
+                                                    </button>
+                                                </div>
                                                 <a
                                                     class="profile-original"
                                                     href=actor.clone()
@@ -3819,22 +4110,13 @@ fn App() -> impl IntoView {
                                         <div class="profile-actions">
                                             {if is_own {
                                                 view! {
-                                                    <button on:click=move |_| {
+                                                    <button class="btn-icon" on:click=move |_| {
                                                         set_view_open.set(false);
-                                                        set_profile_open.set(true);
+                                                        set_view_pushed.set(false);
+                                                        set_settings_open.set(true);
                                                         replace_app_url();
                                                         scroll_to_top();
-                                                    }>
-                                                        "Modifier le profil"
-                                                    </button>
-                                                    <button on:click=on_copy_address>
-                                                        {move || if address_copy_status.get() == "Copié" {
-                                                            "Adresse copiée"
-                                                        } else {
-                                                            "Copier le nom"
-                                                        }}
-                                                    </button>
-                                                    <button on:click=on_logout>"Se déconnecter"</button>
+                                                    }>{ui_icon("gear")}"Préférences"</button>
                                                 }
                                                 .into_any()
                                             } else {
@@ -3931,60 +4213,6 @@ fn App() -> impl IntoView {
                                                 .into_any()
                                             }}
                                         </section>
-                                        {is_own.then(|| view! {
-                                            <details class="pair-box profile-account" open=true>
-                                                <summary>"Adresses liées"</summary>
-                                                {move || {
-                                                    let items = linked_emails.get();
-                                                    if items.is_empty() {
-                                                        view! {
-                                                            <p class="hint">"Aucune adresse liée pour le moment."</p>
-                                                        }
-                                                        .into_any()
-                                                    } else {
-                                                        view! {
-                                                            <ul class="linked-emails">
-                                                                {items.into_iter().enumerate().map(|(index, item)| {
-                                                                    let email = item["email"].as_str().unwrap_or("").to_string();
-                                                                    view! {
-                                                                        <li class="linked-email-item" class:featured=index == 0>
-                                                                            <span class="linked-email">{email}</span>
-                                                                        </li>
-                                                                    }
-                                                                }).collect_view()}
-                                                            </ul>
-                                                        }
-                                                        .into_any()
-                                                    }
-                                                }}
-                                                <p class="hint">
-                                                    "Reçois un lien de confirmation sur ton compte DeltaChat ou ton courriel pour lier une nouvelle adresse."
-                                                </p>
-                                                <label>"Ajouter une adresse DeltaChat (ou lien d’invitation) ou un courriel"
-                                                    <input
-                                                        prop:value=move || email_link_input.get()
-                                                        on:input=move |ev| set_email_link_input.set(event_target_value(&ev))
-                                                    />
-                                                </label>
-                                                <button on:click=on_email_link>"Envoyer le lien de confirmation"</button>
-                                                <p class="status">{move || email_link_status.get()}</p>
-                                                {move || (email_confirm_need_code.get()
-                                                    && email_confirm_token.get().map(|(_, kind)| kind == "link").unwrap_or(false))
-                                                    .then(|| view! {
-                                                        <label>"Code de confirmation (dans le message)"
-                                                            <input
-                                                                inputmode="numeric"
-                                                                autocomplete="one-time-code"
-                                                                prop:value=move || email_confirm_code.get()
-                                                                on:input=move |ev| set_email_confirm_code.set(event_target_value(&ev))
-                                                            />
-                                                        </label>
-                                                        <button class="primary" on:click=move |_| confirm_email_cb.run(())>
-                                                            "Valider le code"
-                                                        </button>
-                                                    })}
-                                            </details>
-                                        })}
                                         <div class="profile-tabs">
                                             <button
                                                 class:active=move || view_tab.get() == "posts"
@@ -4345,6 +4573,7 @@ fn App() -> impl IntoView {
                         || search_open.get()
                         || notifications_open.get()
                         || lists_open.get()
+                        || settings_open.get()
                         || !lightbox_images.get().is_empty()
                 }
             >

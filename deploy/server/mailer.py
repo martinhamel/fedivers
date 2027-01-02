@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Envoie les courriels en attente (liens de confirmation DeltaChat/courriel).
+"""Envoie les courriels en attente (liens de confirmation courriel/DeltaChat).
 
+- Destinataires courriel : SMTP direct vers le MX du domaine (courriel simple).
 - Destinataire DeltaChat/chatmail : envoi chiffré via le bot DeltaChat
   (`deltachat-rpc-server`) et le contact SecureJoin existant.
-- Autres destinataires : SMTP direct vers le MX du domaine (courriel simple).
 """
 import email.utils
 import json

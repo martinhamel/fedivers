@@ -83,6 +83,7 @@ pub(crate) async fn receive_activity(
     match activity["type"].as_str().unwrap_or("") {
         "Follow" => receive_follow(state, &activity, remote).await?,
         "Undo" => receive_undo(state, &activity, remote).await?,
+        "Move" => receive_move(state, &activity, remote).await?,
         "Accept" => {
             if !receive_quote_accept(state, &activity, remote).await? {
                 queue_for_locals(state, local_name, &remote.id, &activity).await?;
@@ -90,6 +91,65 @@ pub(crate) async fn receive_activity(
         }
         _ => queue_for_locals(state, local_name, &remote.id, &activity).await?,
     }
+    Ok(())
+}
+
+pub(crate) async fn receive_move(
+    state: &Arc<AppState>,
+    activity: &Value,
+    remote: &RemoteActor,
+) -> ApiResult<()> {
+    let Some(target_id) = activity["target"]
+        .as_str()
+        .or_else(|| activity["target"]["id"].as_str())
+    else {
+        return Ok(());
+    };
+    if target_id.trim_end_matches('/') == remote.id.trim_end_matches('/') {
+        return Ok(());
+    }
+    let target = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        resolve_actor_fresh(state, target_id),
+    )
+    .await
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(error)) => {
+            tracing::warn!(target = %target_id, %error, "Move : compte cible introuvable");
+            return Ok(());
+        }
+        Err(_) => {
+            tracing::warn!(target = %target_id, "Move : résolution du compte cible trop lente");
+            return Ok(());
+        }
+    };
+    let old_norm = remote.id.trim_end_matches('/');
+    if !target
+        .also_known_as
+        .iter()
+        .any(|alias| alias.trim_end_matches('/') == old_norm)
+    {
+        tracing::warn!(
+            from = %remote.id,
+            to = %target.id,
+            "Move ignoré : le compte cible ne déclare pas l'ancien compte dans alsoKnownAs"
+        );
+        return Ok(());
+    }
+    if let Err(error) = state.db.upsert_actor_meta(
+        &target.id,
+        &json!({ "name": target.name, "icon": target.icon }),
+    ) {
+        tracing::debug!(actor = %target.id, %error, "métadonnées du compte cible non persistées");
+    }
+    let target_inbox = if state.actor_by_id(&target.id).await.is_some() {
+        None
+    } else {
+        Some(target.preferred_inbox().to_string())
+    };
+    migrate_local_followers(state, &remote.id, &target.id, target_inbox.as_deref()).await;
+    tracing::info!(from = %remote.id, to = %target.id, "abonnés locaux migrés");
     Ok(())
 }
 

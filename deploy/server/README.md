@@ -144,7 +144,7 @@ curl -sSI https://fedivers.veloinfo.quebec/pkg/fedivers_web_bg.wasm | head -3
 
 PWA : <https://fedivers.veloinfo.quebec/>. Le compte et ses clés de
 signature sont sur le serveur ; la PWA ne conserve qu'un jeton de session.
-La connexion se fait par lien DeltaChat/courriel :
+La connexion se fait par lien courriel/DeltaChat :
 
 1. La PWA demande un lien (`POST /api/auth/email/request`) ; le message
    contient le lien `/confirm.html?email_login=<jeton>` **et** le code de

@@ -1158,6 +1158,28 @@ impl Client {
             .await
     }
 
+    pub async fn update_account_aliases(&mut self, aliases: &[String]) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        self.post_json_auth(
+            "/api/account/aliases",
+            &json!({ "aliases": aliases }),
+            &token,
+        )
+        .await
+    }
+
+    pub async fn move_account(&mut self, target: &str) -> Result<Value> {
+        self.ensure_token().await?;
+        let token = self.token.clone().unwrap_or_default();
+        self.post_json_auth(
+            "/api/account/move",
+            &json!({ "target": target }),
+            &token,
+        )
+        .await
+    }
+
     pub async fn profile_posts(&mut self, actor: &str) -> Result<Vec<Value>> {
         self.ensure_token().await?;
         let query = url::form_urlencoded::Serializer::new(String::new())

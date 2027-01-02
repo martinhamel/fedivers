@@ -27,6 +27,8 @@ pub struct Config {
     pub cache_retention_secs: u64,
     /// Durée de vie des sessions PWA, en heures (0 = pas d'expiration).
     pub session_ttl_hours: i64,
+    /// Domaines d'adresses considérées comme DeltaChat/chatmail.
+    pub delta_chat_domains: Vec<String>,
 }
 
 impl Config {
@@ -49,6 +51,13 @@ impl Config {
             env_parse("FEDIVERS_CACHE_RETENTION_DAYS").unwrap_or(90u64);
         let cache_retention_secs = cache_retention_days.saturating_mul(24 * 3600);
         let session_ttl_hours = env_parse("FEDIVERS_SESSION_TTL_HOURS").unwrap_or(0);
+        let delta_chat_domains = env_var("FEDIVERS_DELTACHAT_DOMAINS")
+            .or_else(|| env_var("MAIL_BOT_DOMAINS"))
+            .unwrap_or_else(|| "e2ee.wang".to_string())
+            .split(',')
+            .map(|domain| domain.trim().to_lowercase())
+            .filter(|domain| !domain.is_empty())
+            .collect::<Vec<_>>();
 
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
             anyhow::bail!("FEDIVERS_BASE_URL doit commencer par http:// ou https://");
@@ -68,6 +77,7 @@ impl Config {
             retention_secs,
             cache_retention_secs,
             session_ttl_hours,
+            delta_chat_domains,
         })
     }
 
@@ -89,6 +99,7 @@ impl Config {
             retention_secs: 30 * 24 * 3600,
             cache_retention_secs: 90 * 24 * 3600,
             session_ttl_hours: 0,
+            delta_chat_domains: vec!["e2ee.wang".to_string()],
         }
     }
 }

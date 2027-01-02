@@ -303,9 +303,20 @@ pub(crate) async fn api_emails(
         .map_err(AppError::internal)?
         .into_iter()
         .map(|(email, verified_at)| {
+            let domain = email
+                .rsplit('@')
+                .next()
+                .unwrap_or("")
+                .to_lowercase();
+            let delta_chat = state
+                .config
+                .delta_chat_domains
+                .iter()
+                .any(|candidate| candidate == &domain);
             json!({
                 "email": email,
                 "verifiedAt": verified_at,
+                "deltaChat": delta_chat,
             })
         })
         .collect();

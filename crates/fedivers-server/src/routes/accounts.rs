@@ -253,7 +253,7 @@ pub(crate) async fn email_login_request(
     Json(request): Json<EmailRequest>,
 ) -> ApiResult<Json<Value>> {
     let email = normalize_email(&request.address)
-        .ok_or_else(|| AppError::bad("adresse DeltaChat ou courriel invalide"))?;
+        .ok_or_else(|| AppError::bad("adresse courriel ou DeltaChat invalide"))?;
     let actor_id = state
         .db
         .actors_for_email(&email)
@@ -309,7 +309,7 @@ pub(crate) async fn email_link_request(
         .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
     let actor_id = actor.lock().await.id.clone();
     let email = normalize_email(&request.address)
-        .ok_or_else(|| AppError::bad("adresse DeltaChat ou courriel invalide"))?;
+        .ok_or_else(|| AppError::bad("adresse courriel ou DeltaChat invalide"))?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let code = format!("{:06}", uuid::Uuid::new_v4().as_u128() % 1_000_000);
     let browser_token = uuid::Uuid::new_v4().simple().to_string();

@@ -35,7 +35,7 @@ action authentifiée par la session  →  le serveur signe l'objet (Ed25519) et 
 Le serveur détient donc la clé d'identité Ed25519 du compte et peut agir en son
 nom : c'est le compromis du modèle « compte serveur ». En contrepartie, les
 données et les clés sont sauvegardées avec le serveur, et la connexion se fait
-par lien DeltaChat/courriel sur n'importe quel appareil sans transfert de clé.
+par lien courriel/DeltaChat sur n'importe quel appareil sans transfert de clé.
 
 ## Arborescence
 
@@ -92,7 +92,7 @@ fedivers/
 │               ├── composer.rs images, suggestions et curseur du composeur
 │               ├── actions.rs  recherche et suivi de comptes
 │               ├── navigation.rs fils, profils, hashtags, liens
-│               ├── email.rs    confirmation DeltaChat/courriel
+│               ├── email.rs    confirmation courriel/DeltaChat
 │               ├── thread.rs   fils de discussion, PostMeta, réactions
 │               ├── timeline.rs timeline, notifications, listes
 │               ├── time.rs     dates relatives
@@ -111,7 +111,7 @@ fedivers/
 │   ├── run-server.sh           conteneur serveur, volume Docker
 │   ├── server.env.example      variables de production (rétention longue)
 │   ├── certbot.sh              certificat Let's Encrypt
-│   ├── mailer.py               envoi DeltaChat/SMTP de mail_outbox
+│   ├── mailer.py               envoi courriel/DeltaChat de mail_outbox
 │   └── nginx/
 │       ├── fedivers.veloinfo.quebec.conf   TLS, PWA /, page de profil, API
 │       ├── fedivers.veloinfo.quebec.http.conf  bootstrap ACME
@@ -159,7 +159,7 @@ cargo check -p fedivers-core --no-default-features --target wasm32-unknown-unkno
 ### `crates/fedivers-web/`
 
 PWA Leptos CSR. Onboarding, création de compte côté serveur, connexion par
-lien DeltaChat/courriel, recherche de comptes, composition en Markdown avec
+lien courriel/DeltaChat, recherche de comptes, composition en Markdown avec
 aperçu, timeline d'accueil (posts locaux, activités poussées dans l'inbox et rattrapage ponctuel des outbox suivies), listes thématiques, résumés
 de discussions avec liens directs, fils de discussion, images et avatars,
 profil éditable (nom, description Markdown, avatar, bannière), synchronisé au
@@ -173,7 +173,7 @@ navigateur ne stocke qu'un jeton de session et les clés temporaires
 
 Connexion multi-appareil : il n'y a plus d'identité à transférer. Un même
 compte peut ouvrir une session sur plusieurs appareils via un lien
-DeltaChat/courriel. Le message contient le lien et un code de confirmation.
+courriel/DeltaChat. Le message contient le lien et un code de confirmation.
 `confirm.html` confirme auprès du serveur, écrit `{actor, token, ...}` dans
 `localStorage` sous `fedivers-email-confirmed-<jeton>`, puis se ferme ; la
 fenêtre d'origine (qui a enregistré `fedivers-email-pending` dans
@@ -261,7 +261,7 @@ Le déploiement réel sur `fedora@veloinfo.quebec` :
 - `run-server.sh` : conteneur `fedivers-server` sur `127.0.0.1:8443`, volume
   Docker persistant `fedivers-data`, lecture seule ;
 - `server.env.example` : variables `FEDIVERS_*` de production ;
-- `mailer.py` : envoi des messages de `mail_outbox` via DeltaChat/SMTP ;
+- `mailer.py` : envoi des messages de `mail_outbox` via courriel/DeltaChat ;
 - `certbot.sh` et `nginx/` : TLS, PWA `/`, page de profil, API.
 
 ### `scripts/`

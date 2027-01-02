@@ -3,7 +3,7 @@
 Réseau social ActivityPub **client/serveur** : le serveur héberge les comptes,
 leur profil et leurs clés de signature (Ed25519 d'identité et RSA de transport),
 et la PWA s'y connecte avec un simple jeton de session. La connexion se fait
-par lien de confirmation DeltaChat/courriel. Tout l'état du serveur est
+par lien de confirmation courriel/DeltaChat. Tout l'état du serveur est
 **persisté dans SQLite (WAL)** : acteurs et clés, abonnés et abonnements,
 activités outbox/inbox, profils d'abonnés distants, cache d'objets distants,
 anciennes URLs importées et aperçus Open Graph.
@@ -36,7 +36,7 @@ Déploiement de production : <https://fedivers.veloinfo.quebec/>.
    anti-replay et protection SSRF.
 5. Aucun log d'IP. Les acteurs, abonnés, abonnements, activités et caches sont
    persistés dans SQLite (WAL) et survivent aux redémarrages.
-6. API client (session par lien DeltaChat/courriel, outbox/inbox, timeline,
+6. API client (session par lien courriel/DeltaChat, outbox/inbox, timeline,
    fils, recherche, médias, profil, aperçus) et **API publique en lecture**
    pour la page de profil.
 7. Page publique de profil :
@@ -47,13 +47,13 @@ Déploiement de production : <https://fedivers.veloinfo.quebec/>.
    `Accept`).
 
 PWA : <https://fedivers.veloinfo.quebec/> — création de compte côté
-serveur, connexion par lien **DeltaChat/courriel**, publication en
+serveur, connexion par lien **courriel/DeltaChat**, publication en
 **Markdown**, abonnements par recherche, timeline d'accueil, **listes thématiques**, **fils de
 discussion**, images/avatars et **profil** (nom, description, avatar, image de
 fond), synchronisé entre appareils via le serveur.
 Build : `./scripts/build-web.sh`.
 
-Connexion : demande un lien depuis la PWA ; le message DeltaChat/courriel
+Connexion : demande un lien depuis la PWA ; le message courriel/DeltaChat
 contient le lien (`/confirm.html`) **et** un code de confirmation. La page
 de confirmation valide le lien, écrit la confirmation (acteur + jeton de
 session) dans `localStorage`, puis se ferme. La fenêtre d'origine poll

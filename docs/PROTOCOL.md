@@ -13,7 +13,7 @@ marquées « à venir » décrivent les évolutions prévues.
 - Le compte et ses clés de signature vivent sur le serveur, qui conserve tout
   l'état public et les activités dans SQLite (WAL), sauvegardable et migrable.
 - Inscription sans mot de passe ; la connexion se fait par lien de confirmation
-  DeltaChat/courriel, sur n'importe quel appareil. Coût d'hébergement quasi nul.
+  courriel/DeltaChat, sur n'importe quel appareil. Coût d'hébergement quasi nul.
 - Messagerie privée chiffrée de bout en bout, y compris pour les médias.
 - Zéro log d'IP, rétention configurable (`FEDIVERS_RETENTION_SECS` ; longue en
   production pour ne pas perdre les publications), pas d'indexation côté serveur.
@@ -59,7 +59,7 @@ Conséquences assumées :
   implémentent FEP-8b32 (Mastodon ≥ 4.7) ; les plus anciens font confiance à la
   signature HTTP du serveur ;
 - la perte du compte vient d'une perte/compromission du serveur ou d'un accès
-  perdu à l'adresse DeltaChat/courriel associée, pas d'une clé locale ;
+  perdu à l'adresse courriel/DeltaChat associée, pas d'une clé locale ;
 - le serveur doit être sauvegardé et protégé (ses clés signent pour les comptes).
 
 ## 3. Identité et clés
@@ -206,7 +206,7 @@ terme `proof` soit défini en JSON-LD ; l'acteur, lui, garde
 | `Create` / `Note` | oui | oui |
 | `Update` / `Delete` | oui | oui |
 | `Like` / `Announce` | oui | stockées |
-| `Move` | oui | stockée, migration manuelle en v1 |
+| `Move` | oui | oui : migration des abonnés locaux si `alsoKnownAs` du compte cible contient l'ancien compte |
 | `EncryptedMessage` | M5 | M5 |
 
 Le champ `content` d'une `Note` est du HTML ActivityStreams. La PWA accepte
@@ -226,8 +226,8 @@ serveur refuse un identifiant hors de son domaine.
 
 Authentification sans mot de passe, côté compte serveur :
 
-1. `POST /api/auth/email/request` `{ "address": "…" }` (adresse DeltaChat,
-   lien d'invitation `https://i.delta.chat/#…&a=adresse` ou courriel) envoie
+1. `POST /api/auth/email/request` `{ "address": "…" }` (adresse courriel,
+   ou adresse DeltaChat / lien d'invitation `https://i.delta.chat/#…&a=adresse`) envoie
    un message contenant le lien `/confirm.html?email_login=<jeton>` **et**
    le code de confirmation à 6 chiffres.
 2. La page de confirmation appelle `POST /api/auth/email/confirm` avec
@@ -254,9 +254,9 @@ acceptés pour la CLI et les tests ; la PWA ne les utilise plus.
 |---|---|
 | `POST /api/accounts` | créer un acteur : `{username}` → le serveur génère la clé, renvoie `{actor, token, expiresAt}` (l'ancien corps signé avec `publicKeyMultibase` reste accepté pour tests/CLI) |
 | `POST /api/outbox` | publier : avec `Authorization: Bearer`, le serveur signe l'activité ; sans jeton, l'ancienne preuve FEP-8b32 est vérifiée |
-| `POST /api/auth/email/request` | demander un lien + code de connexion DeltaChat/courriel |
+| `POST /api/auth/email/request` | demander un lien + code de connexion courriel/DeltaChat |
 | `POST /api/auth/email/confirm` | confirmer le lien (ou le code) et obtenir une session serveur |
-| `POST /api/email/link/request` | lier une adresse DeltaChat/courriel au compte connecté |
+| `POST /api/email/link/request` | lier une adresse courriel/DeltaChat au compte connecté |
 | `GET /api/inbox?since=…` | activités reçues (file non destructive, TTL) |
 | `GET /api/outbox?since=…` | activités émises |
 | `GET /api/timeline?list=<id>` | timeline d'accueil (ou d'une liste) : outbox locale + cache SQLite alimenté par le push ActivityPub et le rattrapage des outbox |
@@ -297,7 +297,7 @@ de lire leur outbox.
 
 Il n'y a plus d'identité locale à transférer : le compte et ses clés sont sur
 le serveur. Un même compte peut ouvrir une session sur plusieurs appareils avec
-un lien DeltaChat/courriel.
+un lien courriel/DeltaChat.
 
 1. La PWA appelle `POST /api/auth/email/request` et mémorise dans
    `localStorage["fedivers-email-pending"]` le jeton et le `browser_token`
@@ -440,7 +440,7 @@ Objet opaque transporté comme n'importe quel `Create` :
 - Notifications : Web Push (VAPID) envoyé par le serveur. iOS exige une PWA
   installée (16.4+). Le serveur voit l'heure et la taille des notifications.
 - Limites : iOS peut évincer le stockage d'un site non installé ; l'UX doit
-  pousser à l'installation. La connexion se refait par lien DeltaChat/courriel
+  pousser à l'installation. La connexion se refait par lien courriel/DeltaChat
   sans perdre les données du compte, qui restent sur le serveur.
 
 ## 13. Conformance et tests

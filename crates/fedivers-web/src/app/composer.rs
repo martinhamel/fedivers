@@ -159,36 +159,77 @@ pub(super) fn jpeg_exif_orientation(bytes: &[u8]) -> u8 {
     1
 }
 
+const MAX_IMAGE_DIMENSION: f64 = 4096.0;
+const MAX_IMAGE_BYTES: f64 = 8.0 * 1024.0 * 1024.0;
+
 pub(super) async fn normalize_image_orientation(
     bytes: Vec<u8>,
     content_type: String,
     orientation: u8,
 ) -> Option<(Vec<u8>, String, String)> {
-    let script = r#"
-        (async (bytes, type, orientation) => {
+    let script = r##"
+        (async (bytes, type, orientation, maxDimension, maxBytes) => {
             try {
                 const blob = new Blob([bytes], { type });
                 const bitmap = await createImageBitmap(blob, { imageOrientation: "none" });
                 const width = bitmap.width;
                 const height = bitmap.height;
                 const swap = orientation >= 5 && orientation <= 8;
-                const canvas = document.createElement("canvas");
-                canvas.width = swap ? height : width;
-                canvas.height = swap ? width : height;
-                const ctx = canvas.getContext("2d");
-                if (!ctx) return null;
-                switch (orientation) {
-                    case 2: ctx.transform(-1, 0, 0, 1, width, 0); break;
-                    case 3: ctx.transform(-1, 0, 0, -1, width, height); break;
-                    case 4: ctx.transform(1, 0, 0, -1, 0, height); break;
-                    case 5: ctx.transform(0, 1, 1, 0, 0, 0); break;
-                    case 6: ctx.transform(0, 1, -1, 0, height, 0); break;
-                    case 7: ctx.transform(0, -1, -1, 0, height, width); break;
-                    case 8: ctx.transform(0, -1, 1, 0, 0, width); break;
+                const logicalWidth = swap ? height : width;
+                const logicalHeight = swap ? width : height;
+                const maxDim = Math.max(logicalWidth, logicalHeight);
+                if (orientation <= 1 && maxDim <= maxDimension && bytes.length <= maxBytes) {
+                    return null;
                 }
-                ctx.drawImage(bitmap, 0, 0);
-                const outType = (type === "image/png" || type === "image/webp") ? type : "image/jpeg";
-                const outBlob = await new Promise((resolve) => canvas.toBlob(resolve, outType, 0.92));
+                let scale = Math.min(1, maxDimension / maxDim);
+                let outType = (type === "image/png" || type === "image/webp") ? type : "image/jpeg";
+                let quality = 0.92;
+                let outBlob = null;
+                for (let attempt = 0; attempt < 9; attempt++) {
+                    const canvas = document.createElement("canvas");
+                    canvas.width = Math.max(1, Math.round(logicalWidth * scale));
+                    canvas.height = Math.max(1, Math.round(logicalHeight * scale));
+                    const ctx = canvas.getContext("2d");
+                    if (!ctx) return null;
+                    if (outType === "image/jpeg") {
+                        ctx.fillStyle = "#fff";
+                        ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    }
+                    ctx.save();
+                    ctx.scale(scale, scale);
+                    switch (orientation) {
+                        case 2: ctx.transform(-1, 0, 0, 1, width, 0); break;
+                        case 3: ctx.transform(-1, 0, 0, -1, width, height); break;
+                        case 4: ctx.transform(1, 0, 0, -1, 0, height); break;
+                        case 5: ctx.transform(0, 1, 1, 0, 0, 0); break;
+                        case 6: ctx.transform(0, 1, -1, 0, height, 0); break;
+                        case 7: ctx.transform(0, -1, -1, 0, height, width); break;
+                        case 8: ctx.transform(0, -1, 1, 0, 0, width); break;
+                    }
+                    ctx.drawImage(bitmap, 0, 0);
+                    ctx.restore();
+                    if (outType === "image/png" && attempt >= 3) {
+                        outType = "image/webp";
+                    }
+                    outBlob = await new Promise((resolve) => canvas.toBlob(resolve, outType, quality));
+                    if (!outBlob) {
+                        if (outType === "image/webp") {
+                            outType = "image/png";
+                            continue;
+                        }
+                        return null;
+                    }
+                    if (outBlob.size <= maxBytes) break;
+                    if (outType === "image/jpeg" || outType === "image/webp") {
+                        if (quality > 0.65) {
+                            quality = Math.max(0.6, quality - 0.12);
+                        } else {
+                            scale *= 0.8;
+                        }
+                    } else {
+                        scale *= 0.8;
+                    }
+                }
                 if (!outBlob) return null;
                 const buffer = await outBlob.arrayBuffer();
                 return {
@@ -200,16 +241,18 @@ pub(super) async fn normalize_image_orientation(
                 return null;
             }
         })
-    "#;
+    "##;
     let function = js_sys::eval(script).ok()?;
     let function: js_sys::Function = function.dyn_into().ok()?;
     let array = js_sys::Uint8Array::from(bytes.as_slice());
     let promise = function
-        .call3(
+        .call5(
             &JsValue::UNDEFINED,
             &array,
             &JsValue::from_str(&content_type),
             &JsValue::from(orientation as u32),
+            &JsValue::from_f64(MAX_IMAGE_DIMENSION),
+            &JsValue::from_f64(MAX_IMAGE_BYTES),
         )
         .ok()?;
     let promise: js_sys::Promise = promise.dyn_into().ok()?;
@@ -241,9 +284,6 @@ pub(super) struct DecodedImage {
 }
 
 pub(super) async fn decode_image_file(file: web_sys::File) -> Result<DecodedImage, String> {
-    if file.size() > 10.0 * 1024.0 * 1024.0 {
-        return Err("Image trop lourde : 10 Mo maximum.".to_string());
-    }
     let content_type = file.type_();
     if !content_type.starts_with("image/") {
         return Err("Le fichier collé n’est pas une image.".to_string());
@@ -254,16 +294,14 @@ pub(super) async fn decode_image_file(file: web_sys::File) -> Result<DecodedImag
     };
     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
     let orientation = jpeg_exif_orientation(&bytes);
-    if orientation > 1 {
-        if let Some((normalized, normalized_type, preview)) =
-            normalize_image_orientation(bytes.clone(), content_type.clone(), orientation).await
-        {
-            return Ok(DecodedImage {
-                bytes: normalized,
-                content_type: normalized_type,
-                preview,
-            });
-        }
+    if let Some((normalized, normalized_type, preview)) =
+        normalize_image_orientation(bytes.clone(), content_type.clone(), orientation).await
+    {
+        return Ok(DecodedImage {
+            bytes: normalized,
+            content_type: normalized_type,
+            preview,
+        });
     }
     Ok(DecodedImage {
         bytes,
@@ -280,11 +318,6 @@ pub(super) fn load_image_file(
     set_pending: WriteSignal<bool>,
     set_status: WriteSignal<String>,
 ) {
-    if file.size() > 10.0 * 1024.0 * 1024.0 {
-        set_pending.set(false);
-        set_status.set("Image trop lourde : 10 Mo maximum.".to_string());
-        return;
-    }
     let content_type = file.type_();
     if !content_type.starts_with("image/") {
         set_pending.set(false);
@@ -294,7 +327,7 @@ pub(super) fn load_image_file(
     let preview = web_sys::Url::create_object_url_with_blob(file.as_ref()).ok();
     set_preview.set(preview);
     set_pending.set(true);
-    set_status.set("Lecture de l’image…".to_string());
+    set_status.set("Traitement de l’image…".to_string());
     spawn_local(async move {
         match decode_image_file(file).await {
             Ok(image) => {
