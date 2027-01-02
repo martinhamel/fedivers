@@ -315,7 +315,7 @@ pub(super) fn embedded_post(
     open_hashtag: Callback<String>,
     set_lightbox_images: WriteSignal<Vec<(String, String)>>,
     set_lightbox_index: WriteSignal<usize>,
-) -> impl IntoView {
+) -> AnyView {
     let author = quote
         .get("attributedTo")
         .and_then(Value::as_str)
@@ -347,6 +347,8 @@ pub(super) fn embedded_post(
     let author_for_href = author.clone();
     let author_for_click = author.clone();
     let profile_for_author = open_profile.clone();
+    let profile_for_nested = open_profile.clone();
+    let hashtag_for_nested = open_hashtag.clone();
     let profile_for_content = open_profile;
     let hashtag_for_content = open_hashtag;
     let avatar = match icon {
@@ -383,6 +385,14 @@ pub(super) fn embedded_post(
                 open_profile=profile_for_content
                 open_hashtag=hashtag_for_content
             />
+            {quote.get("_quote").cloned().map(|nested| embedded_post(
+                nested,
+                "Citation",
+                profile_for_nested.clone(),
+                hashtag_for_nested.clone(),
+                set_lightbox_images,
+                set_lightbox_index,
+            ))}
             {quote.get("_preview").filter(|preview| preview["url"].as_str().map(|url| !is_actor_link(url)).unwrap_or(true)).cloned().map(|preview| view! { <LinkPreview preview=preview compact=!images.is_empty() /> })}
             {(!images.is_empty()).then(|| {
                 let gallery = images.clone();
@@ -409,6 +419,7 @@ pub(super) fn embedded_post(
             })}
         </div>
     }
+    .into_any()
 }
 
 pub(super) fn post_visibility(object: &Value) -> &'static str {
