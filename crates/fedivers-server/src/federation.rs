@@ -690,8 +690,16 @@ pub async fn fetch_outbox(state: &AppState, actor_id: &str) -> Result<Vec<Value>
             .collect());
     }
 
-    let url = Url::parse(&format!("{}/outbox", actor_id.trim_end_matches('/')))
-        .with_context(|| format!("URL d'outbox invalide : {actor_id}"))?;
+    let cached_outbox = state
+        .remotes
+        .read()
+        .await
+        .get(actor_id)
+        .and_then(|cached| cached.actor.outbox.clone());
+    let outbox_url = cached_outbox
+        .unwrap_or_else(|| format!("{}/outbox", actor_id.trim_end_matches('/')));
+    let url = Url::parse(&outbox_url)
+        .with_context(|| format!("URL d'outbox invalide : {outbox_url}"))?;
     let bytes = signed_get(state, &url, "application/activity+json").await?;
     let mut value: Value = serde_json::from_slice(&bytes).context("outbox : JSON invalide")?;
 

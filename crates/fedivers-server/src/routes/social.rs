@@ -399,7 +399,7 @@ pub(crate) async fn api_profile_posts(
         .ok_or_else(|| AppError::unauthorized("jeton invalide ou expiré"))?;
 
     let local_prefix = format!("{}/", state.config.base_url);
-    let actor_id = if query.actor.starts_with("http://") || query.actor.starts_with("https://") {
+    let actor_id = if query.actor.starts_with(&local_prefix) {
         query.actor.trim().trim_end_matches('/').to_string()
     } else {
         federation::resolve_actor(&state, &query.actor)
