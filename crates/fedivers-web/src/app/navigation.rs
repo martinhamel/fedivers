@@ -140,6 +140,9 @@ pub(super) fn is_actor_link(href: &str) -> bool {
         .collect();
     (segments.len() == 2
         && matches!(segments[0], "users" | "profile" | "u" | "user" | "accounts"))
+        || (segments.len() == 3
+            && matches!(segments[0], "ap" | "activitypub")
+            && matches!(segments[1], "users" | "actors" | "accounts" | "profile"))
         || (segments.len() == 1
             && (segments[0].starts_with('@') || segments[0].starts_with('~')))
 }

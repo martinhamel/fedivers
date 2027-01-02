@@ -144,6 +144,9 @@ pub(crate) fn is_actor_profile_url(link: &str) -> bool {
         .collect();
     (segments.len() == 2
         && matches!(segments[0], "users" | "profile" | "u" | "user" | "accounts"))
+        || (segments.len() == 3
+            && matches!(segments[0], "ap" | "activitypub")
+            && matches!(segments[1], "users" | "actors" | "accounts" | "profile"))
         || (segments.len() == 1
             && (segments[0].starts_with('@') || segments[0].starts_with('~')))
 }
@@ -519,7 +522,17 @@ pub(crate) async fn enrich_preview(state: &AppState, object: &mut Value) {
     let Some(link) = link else {
         return;
     };
-    if is_actor_profile_url(&link) || is_hashtag_url(&link) {
+    let is_mention_link = object
+        .get("tag")
+        .and_then(Value::as_array)
+        .map(|tags| {
+            tags.iter().any(|tag| {
+                tag["type"].as_str() == Some("Mention")
+                    && tag["href"].as_str() == Some(link.as_str())
+            })
+        })
+        .unwrap_or(false);
+    if is_mention_link || is_actor_profile_url(&link) || is_hashtag_url(&link) {
         return;
     }
     if let Some(cached) = state.previews.read().await.get(&link).cloned() {
