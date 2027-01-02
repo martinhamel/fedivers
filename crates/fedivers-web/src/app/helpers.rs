@@ -185,6 +185,16 @@ pub(super) fn hover_supported() -> bool {
         .unwrap_or(false)
 }
 
+pub(super) fn close_icon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18"></path>
+            <path d="m6 6 12 12"></path>
+        </svg>
+    }
+}
+
 pub(super) fn html_to_text(html: &str) -> String {
     let Ok(parser) = web_sys::DomParser::new() else {
         return html.to_string();

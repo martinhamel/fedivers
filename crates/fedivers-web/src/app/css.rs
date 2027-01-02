@@ -55,17 +55,31 @@ body {
 .notification-row time { color: #7a6a58; font-size: .75rem; }
 .notif-dot { width: .55rem; height: .55rem; border-radius: 50%; background: #8a4b1f; flex: none; margin-top: .35rem; }
 .reply-target { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; padding: .45rem .6rem; margin-bottom: .6rem; border-radius: 8px; background: #f3e7da; color: #8a4b1f; font-size: .82rem; }
-.composer-visibility { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; margin: .65rem 0 .35rem; }
-.composer-language { margin-top: .2rem; }
-.composer-visibility span { flex: none; }
-.composer-visibility select {
-  flex: 0 1 auto; width: auto; max-width: min(100%, 20rem); min-width: 0;
-  padding: .45rem .65rem; border: 1px solid #d8ccbc;
-  border-radius: 10px; background: #fff; color: inherit; font: inherit; font-size: .88rem;
+.composer-head { margin-bottom: .35rem; }
+.composer-options { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .9rem; margin: .55rem 0 .25rem; }
+.composer-field { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; min-width: 0; }
+.composer-field-label { flex: none; font-size: .6rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: #7a6a58; }
+.composer-chips { display: flex; flex-wrap: wrap; gap: .28rem; }
+.composer-chip, .composer-language-button {
+  display: inline-flex; align-items: center; gap: .28rem;
+  border: 1px solid #d8ccbc; background: #fff; color: #5d4e3e;
+  border-radius: 999px; padding: .24rem .55rem; font-size: .74rem; line-height: 1.25;
 }
+.composer-chip.active { background: #8a4b1f; border-color: #8a4b1f; color: #fff; }
+.composer-language-button svg { width: .75rem; height: .75rem; flex: none; }
+.composer-language-button.open svg { transform: rotate(180deg); }
+.composer-language-code { font-size: .62rem; font-weight: 700; opacity: .65; text-transform: uppercase; }
+.composer-language-panel { display: flex; flex-wrap: wrap; gap: .28rem; margin: .1rem 0 .4rem; padding: .45rem; border: 1px solid #e4dbcf; border-radius: 10px; background: #faf6f0; max-height: 9rem; overflow-y: auto; }
+.composer-language-chip { border: 1px solid transparent; background: transparent; color: inherit; border-radius: 999px; padding: .22rem .5rem; font-size: .74rem; }
+.composer-language-chip.active { background: #8a4b1f; color: #fff; }
+.composer-footer { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; margin-top: .7rem; padding-top: .65rem; border-top: 1px solid #e4dbcf; }
+.composer-actions { display: flex; align-items: center; gap: .45rem; margin-left: auto; }
+.composer-actions button { padding: .44rem .95rem; border-radius: 999px; font-size: .86rem; }
+.composer-submit { min-width: 5.5rem; }
+.composer-status { margin: .45rem 0 0; }
 .reply-target button { padding: .2rem .45rem; font-size: .75rem; }
 .sheet { position: fixed; left: 50%; transform: translateX(-50%); bottom: 4.7rem; z-index: 29; width: min(44rem, calc(100vw - 1.5rem)); max-width: calc(100vw - 1.5rem); min-width: 0; max-height: 80vh; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; margin: 0; box-shadow: 0 20px 60px rgb(0 0 0 / 22%); }
-#composer-sheet textarea { min-height: 11rem; resize: vertical; }
+#composer-sheet textarea { min-height: 9.5rem; resize: vertical; }
 .sheet-head {
   position: sticky; top: -1.1rem; z-index: 6;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
@@ -75,10 +89,12 @@ body {
 }
 .sheet-head .sheet-title { margin: 0; }
 .overlay-close {
-  flex: none; padding: .35rem .75rem; border-radius: 999px;
-  border: 1px solid #d8ccbc; background: #fff; color: #5d4e3e;
+  flex: none; width: 2.35rem; height: 2.35rem; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; border: 1px solid #d8ccbc; background: #fff; color: #5d4e3e;
   font-size: .84rem; font-weight: 600;
 }
+.overlay-close svg { width: 1.15rem; height: 1.15rem; }
 .profile-view-head {
   position: sticky; top: 0; z-index: 6;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
@@ -112,7 +128,7 @@ body {
 .composer-suggestion .count { color: #7a6a58; font-size: .82rem; margin-left: auto; }
 .composer-upload {
   position: relative; display: inline-flex; align-items: center; gap: .35rem;
-  width: fit-content; margin: .45rem 0 .3rem; padding: .35rem .65rem;
+  width: fit-content; margin: 0; padding: .4rem .7rem;
   border: 1px solid #d8ccbc; border-radius: 999px; background: #fff;
   color: #5d4e3e; font-size: .8rem; cursor: pointer;
 }
@@ -379,7 +395,7 @@ summary { cursor: pointer; }
   background: rgb(0 0 0 / 55%);
 }
 .lightbox-close {
-  padding: .45rem .85rem; border-radius: 999px;
+  width: 2.6rem; height: 2.6rem; padding: 0;
   border: 1px solid rgb(255 255 255 / 25%); background: rgb(0 0 0 / 55%);
   color: #fff; font-weight: 600;
 }
@@ -546,6 +562,11 @@ summary { cursor: pointer; }
   }
   .composer-tabs { border-color: #3a332c; }
   .composer-tabs button.active { color: #e2a36e; border-bottom-color: #e2a36e; }
+  .composer-footer { border-color: #3a332c; }
+  .composer-field-label { color: #c9b8a4; }
+  .composer-chip, .composer-language-button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
+  .composer-chip.active, .composer-language-chip.active { background: #a8582a; border-color: #a8582a; color: #fff; }
+  .composer-language-panel { background: #24201b; border-color: #3a332c; }
   input::placeholder, textarea::placeholder { color: #8f8070; }
   button { background: #24201b; border-color: #4a4036; color: #f0e9df; }
   button.primary { background: #a8582a; border-color: #a8582a; color: #fff; }
@@ -588,6 +609,7 @@ summary { cursor: pointer; }
   .status, .action-status { color: #e2a36e; }
   .thread-overlay, .profile-overlay, .meta-overlay { background: rgb(0 0 0 / 70%); }
   .sheet-head, .profile-view-head, .thread-panel .thread-head, .meta-panel .thread-head { border-color: #3a332c; }
+  .overlay-close { background: #24201b; color: #f0e9df; border-color: #4a4036; }
   .thread-panel .thread-head, .meta-panel .thread-head { background: #1c1916; }
   .thread-post { background: transparent; border-color: transparent; box-shadow: none; }
   .thread-post.focus { background: #2a221b; border-color: transparent; box-shadow: none; }

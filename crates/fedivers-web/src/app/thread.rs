@@ -668,7 +668,7 @@ pub(super) fn PostMeta(
     set_items: WriteSignal<Vec<Value>>,
     open_profile: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String, String, Option<String>)>,
+    open_reply: Callback<(String, String, String, Option<String>, Vec<String>)>,
     open_quote: Callback<(String, String)>,
     reply_count: Option<u64>,
     initial_boost_id: Option<String>,
@@ -775,12 +775,32 @@ pub(super) fn PostMeta(
     }
     .to_string();
     let reply_language = language.clone();
+    let mut reply_mentions: Vec<String> = Vec::new();
+    if let Some(tags) = object.get("tag").and_then(Value::as_array) {
+        for tag in tags {
+            if tag["type"].as_str() == Some("Mention") {
+                if let Some(href) = tag["href"].as_str() {
+                    if !reply_mentions.iter().any(|item| item == href) {
+                        reply_mentions.push(href.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(mentions) = object.get("_mentions").and_then(Value::as_object) {
+        for href in mentions.keys() {
+            if !reply_mentions.iter().any(|item| item == href) {
+                reply_mentions.push(href.clone());
+            }
+        }
+    }
     let on_reply = move |_| {
         open_reply.run((
             reply_object.clone(),
             reply_author.clone(),
             reply_visibility.clone(),
             reply_language.clone(),
+            reply_mentions.clone(),
         ));
     };
 
@@ -1262,7 +1282,12 @@ pub(super) fn PostMeta(
                     <section class="meta-panel" node_ref=meta_panel_ref tabindex="-1" on:click=|ev| ev.stop_propagation()>
                         <header class="thread-head">
                             <h2>{move || detail_title.get()}</h2>
-                            <button on:click=move |_| set_detail_open.set(false)>"Fermer"</button>
+                            <button
+                                class="overlay-close"
+                                title="Fermer"
+                                aria-label="Fermer"
+                                on:click=move |_| set_detail_open.set(false)
+                            >{close_icon()}</button>
                         </header>
                         <p class="status">{move || detail_status.get()}</p>
                         <div class="reaction-list">
@@ -1347,7 +1372,7 @@ pub(super) fn thread_branch(
     open_profile: Callback<String>,
     open_hashtag: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String, String, Option<String>)>,
+    open_reply: Callback<(String, String, String, Option<String>, Vec<String>)>,
     open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,
@@ -1666,7 +1691,7 @@ pub(super) fn thread_items_view(
     open_profile: Callback<String>,
     open_hashtag: Callback<String>,
     open_thread: Callback<String>,
-    open_reply: Callback<(String, String, String, Option<String>)>,
+    open_reply: Callback<(String, String, String, Option<String>, Vec<String>)>,
     open_quote: Callback<(String, String)>,
     session: RwSignal<Option<Session>>,
     set_items: WriteSignal<Vec<Value>>,

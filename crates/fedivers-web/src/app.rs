@@ -69,6 +69,7 @@ fn App() -> impl IntoView {
     let (composer_preview_url, set_composer_preview_url) = signal(None::<String>);
     let (composer_visibility, set_composer_visibility) = signal("public".to_string());
     let (composer_language, set_composer_language) = signal(preferred_language());
+    let (language_picker_open, set_language_picker_open) = signal(false);
     let (composer_suggest_kind, set_composer_suggest_kind) = signal(None::<String>);
     let (composer_suggest_items, set_composer_suggest_items) = signal(Vec::<Value>::new());
     let (composer_suggest_index, set_composer_suggest_index) = signal(0usize);
@@ -182,16 +183,53 @@ fn App() -> impl IntoView {
     let (view_tab, set_view_tab) = signal("posts".to_string());
 
     let open_reply_cb = Callback::new(
-        move |(id, actor, visibility, language): (String, String, String, Option<String>)| {
+        move |(id, actor, visibility, language, mentioned): (
+            String,
+            String,
+            String,
+            Option<String>,
+            Vec<String>,
+        )| {
             set_edit_id.set(None);
             let handle = actor_address(&actor);
+            let current_actor = session
+                .get_untracked()
+                .map(|stored| stored.actor)
+                .unwrap_or_default();
+            let mut handles = vec![handle.clone()];
+            for mention in mentioned {
+                if mention == actor || mention == current_actor {
+                    continue;
+                }
+                let mention_handle = actor_address(&mention);
+                if !handles.contains(&mention_handle) {
+                    handles.push(mention_handle);
+                }
+            }
             let existing = content.get();
-            let text = if existing.trim().is_empty() {
-                format!("{handle} ")
-            } else if existing.contains(&handle) {
-                existing
+            let mut body = existing.trim_start().to_string();
+            loop {
+                let mut stripped = false;
+                for mention in &handles {
+                    if let Some(rest) = body.strip_prefix(mention.as_str()) {
+                        if rest.is_empty()
+                            || rest.chars().next().map(char::is_whitespace).unwrap_or(false)
+                        {
+                            body = rest.trim_start().to_string();
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+                if !stripped {
+                    break;
+                }
+            }
+            let prefix = handles.join(" ");
+            let text = if body.is_empty() {
+                format!("{prefix} ")
             } else {
-                format!("{handle} {existing}")
+                format!("{prefix} {body}")
             };
             set_content.set(text);
             set_reply_to.set(Some(id));
@@ -1723,6 +1761,19 @@ fn App() -> impl IntoView {
             });
         });
 
+    let close_composer_cb = Callback::new(move |_: ()| {
+        set_composer_open.set(false);
+        set_reply_to.set(None);
+        set_reply_actor.set(None);
+        set_reply_handle.set(None);
+        set_quote_to.set(None);
+        set_quote_actor.set(None);
+        set_quote_handle.set(None);
+        set_edit_id.set(None);
+        set_composer_language.set(preferred_language());
+        set_language_picker_open.set(false);
+    });
+
     let loading = view! {
         <main class="app">
             <section class="card">
@@ -1848,10 +1899,15 @@ fn App() -> impl IntoView {
                         .into_any()
                     } else {
                         view! {
-                            <button on:click=move |_| {
-                                set_email_confirm_token.set(None);
-                                replace_app_url();
-                            }>"Fermer"</button>
+                            <button
+                                class="overlay-close"
+                                title="Fermer"
+                                aria-label="Fermer"
+                                on:click=move |_| {
+                                    set_email_confirm_token.set(None);
+                                    replace_app_url();
+                                }
+                            >{close_icon()}</button>
                         }
                         .into_any()
                     }}
@@ -1954,29 +2010,43 @@ fn App() -> impl IntoView {
                 </details>
             </section>
 
-            <button class="profile-close" on:click=move |_| set_profile_open.set(false)>"Fermer"</button>
+            <button
+                class="overlay-close profile-close"
+                title="Fermer"
+                aria-label="Fermer"
+                on:click=move |_| set_profile_open.set(false)
+            >{close_icon()}</button>
             })}
 
             {move || composer_open.get().then(|| view! {
-            <section class="card sheet" id="composer-sheet">
+            <section class="card sheet composer-sheet" id="composer-sheet">
+                <div class="sheet-head composer-head">
+                    <h2 class="sheet-title">
+                        {move || if edit_id.get().is_some() {
+                            "Modifier le message"
+                        } else if reply_to.get().is_some() {
+                            "Répondre"
+                        } else if quote_to.get().is_some() {
+                            "Citer"
+                        } else {
+                            "Nouveau message"
+                        }}
+                    </h2>
+                    <button
+                        class="overlay-close"
+                        title="Fermer"
+                        aria-label="Fermer"
+                        on:click=move |_| close_composer_cb.run(())
+                    >{close_icon()}</button>
+                </div>
                 {move || reply_handle.get().map(|handle| view! {
                     <div class="reply-target">
                         <span>"En réponse à " <strong>{handle}</strong></span>
-                        <button on:click=move |_| {
-                            set_reply_to.set(None);
-                            set_reply_actor.set(None);
-                            set_reply_handle.set(None);
-                        }>"Annuler la réponse"</button>
                     </div>
                 })}
                 {move || quote_handle.get().map(|handle| view! {
                     <div class="reply-target">
                         <span>"Citation de " <strong>{handle}</strong></span>
-                        <button on:click=move |_| {
-                            set_quote_to.set(None);
-                            set_quote_actor.set(None);
-                            set_quote_handle.set(None);
-                        }>"Annuler la citation"</button>
                     </div>
                 })}
                 <div class="composer-tabs">
@@ -2011,8 +2081,9 @@ fn App() -> impl IntoView {
                     .into_any()
                 } else {
                     view! {
-                        <label>{move || if edit_id.get().is_some() { "Modifier le message (Markdown)" } else { "Nouveau message (Markdown)" }} <textarea
+                        <textarea
                             id="composer-textarea"
+                            aria-label=move || if edit_id.get().is_some() { "Modifier le message" } else { "Nouveau message" }
                             rows="9"
                             placeholder="Quoi de neuf ? Colle une image ou écris en **Markdown**… (@compte, #hashtag)"
                             prop:value=move || content.get()
@@ -2113,7 +2184,7 @@ fn App() -> impl IntoView {
                                     );
                                 }
                             }
-                        ></textarea></label>
+                        ></textarea>
                         <div class="composer-suggestions-anchor">
                     {move || {
                         let Some(kind) = composer_suggest_kind.get() else {
@@ -2243,58 +2314,97 @@ fn App() -> impl IntoView {
                     }
                     .into_any()
                 }}
-                {move || edit_id.get().is_none().then(|| view! {
-                    <label class="composer-visibility">
-                        <span>"Visibilité"</span>
-                        <select
-                            prop:value=move || composer_visibility.get()
-                            on:change=move |ev| set_composer_visibility.set(event_target_value(&ev))
+                <div class="composer-options">
+                    {move || edit_id.get().is_none().then(|| view! {
+                        <div class="composer-field">
+                            <span class="composer-field-label">"Visibilité"</span>
+                            <div class="composer-chips" role="group" aria-label="Visibilité">
+                                <button
+                                    type="button"
+                                    class="composer-chip"
+                                    class:active=move || composer_visibility.get() == "public"
+                                    title="Public — tout le monde"
+                                    on:click=move |_| {
+                                        set_composer_visibility.set("public".to_string());
+                                        set_language_picker_open.set(false);
+                                    }
+                                >"Public"</button>
+                                <button
+                                    type="button"
+                                    class="composer-chip"
+                                    class:active=move || composer_visibility.get() == "unlisted"
+                                    title="Non listé — hors fils publics"
+                                    on:click=move |_| {
+                                        set_composer_visibility.set("unlisted".to_string());
+                                        set_language_picker_open.set(false);
+                                    }
+                                >"Non listé"</button>
+                                <button
+                                    type="button"
+                                    class="composer-chip"
+                                    class:active=move || composer_visibility.get() == "followers"
+                                    title="Abonnés — tes abonnés uniquement"
+                                    on:click=move |_| {
+                                        set_composer_visibility.set("followers".to_string());
+                                        set_language_picker_open.set(false);
+                                    }
+                                >"Abonnés"</button>
+                                <button
+                                    type="button"
+                                    class="composer-chip"
+                                    class:active=move || composer_visibility.get() == "direct"
+                                    title="Direct — comptes mentionnés uniquement"
+                                    on:click=move |_| {
+                                        set_composer_visibility.set("direct".to_string());
+                                        set_language_picker_open.set(false);
+                                    }
+                                >"Direct"</button>
+                            </div>
+                        </div>
+                    })}
+                    <div class="composer-field composer-language-field">
+                        <span class="composer-field-label">"Langue"</span>
+                        <button
+                            type="button"
+                            class="composer-language-button"
+                            class:open=move || language_picker_open.get()
+                            aria-haspopup="true"
+                            aria-expanded=move || language_picker_open.get().to_string()
+                            on:click=move |_| set_language_picker_open.update(|open| *open = !*open)
                         >
-                            <option value="public">"Public — tout le monde"</option>
-                            <option value="unlisted">"Non listé — hors fils publics"</option>
-                            <option value="followers">"Abonnés — tes abonnés"</option>
-                            <option value="direct">"Direct — comptes mentionnés"</option>
-                        </select>
-                    </label>
-                })}
-                <label class="composer-visibility composer-language">
-                    <span>"Langue"</span>
-                    <select
-                        prop:value=move || composer_language.get()
-                        on:change=move |ev| {
-                            let language = event_target_value(&ev);
-                            set_composer_language.set(language.clone());
-                            persist_language(&language);
-                        }
-                    >
+                            <span>{move || language_label(&composer_language.get())}</span>
+                            <span class="composer-language-code">{move || composer_language.get().to_uppercase()}</span>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="m6 9 6 6 6-6"></path>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+                {move || language_picker_open.get().then(|| view! {
+                    <div class="composer-language-panel" role="listbox" aria-label="Langue">
                         {LANGUAGES.iter().map(|(code, label)| {
                             let code = *code;
+                            let active = move || composer_language.get() == code;
                             view! {
-                                <option value=code>{format!("{label} ({code})")}</option>
+                                <button
+                                    type="button"
+                                    class="composer-language-chip"
+                                    class:active=active
+                                    role="option"
+                                    aria-selected=move || active().to_string()
+                                    on:click=move |_| {
+                                        set_composer_language.set(code.to_string());
+                                        persist_language(code);
+                                        set_language_picker_open.set(false);
+                                    }
+                                >
+                                    {format!("{label} ({code})")}
+                                </button>
                             }
                         }).collect_view()}
-                    </select>
-                </label>
-                <label class="composer-upload" title="Ajouter des images (ou colle-les dans le texte)">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-                        <circle cx="8.5" cy="8.5" r="1.5"></circle>
-                        <path d="m21 15-5-5L5 21"></path>
-                    </svg>
-                    "Ajouter des images"
-                    <input
-                        type="file"
-                        multiple=true
-                        accept="image/png,image/jpeg,image/gif,image/webp"
-                        on:change=move |ev| read_composer_images(
-                            &ev,
-                            set_composer_images,
-                            set_composer_images_pending,
-                            set_status,
-                        )
-                    />
-                </label>
+                    </div>
+                })}
                 {move || (!composer_images.get().is_empty()).then(|| view! {
                     <div class="composer-attachments">
                         {move || composer_images.get().into_iter().enumerate().map(|(index, image)| {
@@ -2346,19 +2456,34 @@ fn App() -> impl IntoView {
                         }).collect_view()}
                     </div>
                 })}
-                <button class="primary" on:click=on_post>"Publier"</button>
-                <button on:click=move |_| {
-                    set_composer_open.set(false);
-                    set_reply_to.set(None);
-                    set_reply_actor.set(None);
-                    set_reply_handle.set(None);
-                    set_quote_to.set(None);
-                    set_quote_actor.set(None);
-                    set_quote_handle.set(None);
-                    set_edit_id.set(None);
-                    set_composer_language.set(preferred_language());
-                }>"Annuler"</button>
-                <p class="status">{move || status.get()}</p>
+                <div class="composer-footer">
+                    <label class="composer-upload" title="Ajouter des images (ou colle-les dans le texte)" aria-label="Ajouter des images">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                            <path d="m21 15-5-5L5 21"></path>
+                        </svg>
+                        "Images"
+                        <input
+                            type="file"
+                            multiple=true
+                            accept="image/png,image/jpeg,image/gif,image/webp"
+                            on:change=move |ev| read_composer_images(
+                                &ev,
+                                set_composer_images,
+                                set_composer_images_pending,
+                                set_status,
+                            )
+                        />
+                    </label>
+                    <div class="composer-actions">
+                        <button class="primary composer-submit" on:click=on_post>
+                            {move || if edit_id.get().is_some() { "Enregistrer" } else { "Publier" }}
+                        </button>
+                    </div>
+                </div>
+                <p class="status composer-status">{move || status.get()}</p>
             </section>
             })}
 
@@ -2366,7 +2491,12 @@ fn App() -> impl IntoView {
             <section class="card sheet" id="search-sheet">
                 <div class="sheet-head">
                     <h2 class="sheet-title">"Recherche"</h2>
-                    <button class="overlay-close" on:click=move |_| set_search_open.set(false)>"Fermer"</button>
+                    <button
+                        class="overlay-close"
+                        title="Fermer"
+                        aria-label="Fermer"
+                        on:click=move |_| set_search_open.set(false)
+                    >{close_icon()}</button>
                 </div>
                 <form on:submit=move |ev| {
                     ev.prevent_default();
@@ -2554,7 +2684,12 @@ fn App() -> impl IntoView {
             <section class="card sheet" id="notifications-sheet">
                 <div class="sheet-head">
                     <h2 class="sheet-title">"Notifications"</h2>
-                    <button class="overlay-close" on:click=move |_| set_notifications_open.set(false)>"Fermer"</button>
+                    <button
+                        class="overlay-close"
+                        title="Fermer"
+                        aria-label="Fermer"
+                        on:click=move |_| set_notifications_open.set(false)
+                    >{close_icon()}</button>
                 </div>
                 <div class="notifications-head">
                     <span class="muted">
@@ -2769,7 +2904,12 @@ fn App() -> impl IntoView {
             <section class="card sheet" id="lists-sheet">
                 <div class="sheet-head">
                     <h2 class="sheet-title">"Listes thématiques"</h2>
-                    <button class="overlay-close" on:click=move |_| set_lists_open.set(false)>"Fermer"</button>
+                    <button
+                        class="overlay-close"
+                        title="Fermer"
+                        aria-label="Fermer"
+                        on:click=move |_| set_lists_open.set(false)
+                    >{close_icon()}</button>
                 </div>
                 <p class="hint">
                     "Regroupe des comptes par thème et affiche leur fil dédié sans mélanger le reste."
@@ -2828,7 +2968,7 @@ fn App() -> impl IntoView {
                                                     }
                                                 }
                                             >
-                                                {move || if is_managed_btn() { "Fermer" } else { "Gérer" }}
+                                                {move || if is_managed_btn() { "Masquer" } else { "Gérer" }}
                                             </button>
                                         </div>
                                     </div>
@@ -3312,13 +3452,13 @@ fn App() -> impl IntoView {
                                 <h2>"Discussion"</h2>
                                 <button
                                     class="overlay-close"
+                                    title="Fermer"
+                                    aria-label="Fermer"
                                     on:click=move |ev| {
                                         ev.stop_propagation();
                                         close_thread(set_thread_open, set_thread_pushed, thread_pushed.get());
                                     }
-                                >
-                                    "Fermer"
-                                </button>
+                                >{close_icon()}</button>
                             </header>
                             <p class="status">{move || thread_status.get()}</p>
                             {move || {
@@ -3342,13 +3482,13 @@ fn App() -> impl IntoView {
                                 <strong>"Profil"</strong>
                                 <button
                                     class="overlay-close"
+                                    title="Fermer"
+                                    aria-label="Fermer"
                                     on:click=move |ev| {
                                         ev.stop_propagation();
                                         close_profile(set_view_open, set_view_pushed, view_pushed.get());
                                     }
-                                >
-                                    "Fermer"
-                                </button>
+                                >{close_icon()}</button>
                             </div>
                             {match data {
                                 Some(profile) => {
@@ -4227,13 +4367,13 @@ fn App() -> impl IntoView {
                         </div>
                         <button
                             class="overlay-close lightbox-close"
+                            title="Fermer"
+                            aria-label="Fermer"
                             on:click=move |ev| {
                                 ev.stop_propagation();
                                 set_lightbox_images.set(Vec::new());
                             }
-                        >
-                            "Fermer"
-                        </button>
+                        >{close_icon()}</button>
                         </div>
                     </div>
                 })

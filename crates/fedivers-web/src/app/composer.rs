@@ -33,6 +33,14 @@ pub(super) const LANGUAGES: &[(&str, &str)] = &[
     ("fa", "فارسی"),
 ];
 
+pub(super) fn language_label(code: &str) -> &'static str {
+    LANGUAGES
+        .iter()
+        .find(|(candidate, _)| *candidate == code)
+        .map(|(_, label)| *label)
+        .unwrap_or("Français")
+}
+
 pub(super) fn supported_language(raw: &str) -> Option<&'static str> {
     let primary = raw
         .trim()
