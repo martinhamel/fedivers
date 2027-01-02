@@ -352,10 +352,10 @@ summary { cursor: pointer; }
   background: #f6f3ee; border-bottom: 1px solid #e4dbcf;
 }
 .thread-head h2 { margin: 0; font-size: 1.25rem; min-width: 0; overflow-wrap: anywhere; }
-.lightbox { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 2.5rem 3.5rem; overflow: hidden; background: rgb(0 0 0 / 88%); }
-.lightbox figure { margin: 0; width: min(94vw, 100%); max-height: 90vh; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
+.lightbox { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: .4rem .3rem calc(.4rem + env(safe-area-inset-bottom)); overflow: hidden; background: rgb(0 0 0 / 92%); }
+.lightbox figure { margin: 0; width: 100%; max-width: 100vw; height: 100%; max-height: calc(100vh - .8rem); min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .3rem; }
 .lightbox-stage {
-  width: 100%; max-width: 94vw; height: 82vh; max-height: 82vh;
+  width: 100%; max-width: 100vw; height: 100%; max-height: calc(100vh - 3.6rem); flex: 1 1 auto; min-height: 0;
   display: flex; align-items: center; justify-content: center;
   overflow: hidden; touch-action: none; user-select: none; cursor: zoom-in;
 }
@@ -367,7 +367,7 @@ summary { cursor: pointer; }
   transform-origin: center center; transition: transform .12s ease-out;
 }
 .lightbox-stage.zoomed img { transition: none; }
-.lightbox figcaption { color: #f0e8dc; font-size: .85rem; text-align: center; }
+.lightbox figcaption { color: #f0e8dc; font-size: .82rem; text-align: center; flex: none; max-width: 96vw; }
 .lightbox-topbar {
   position: fixed; left: 1rem; right: 1rem; top: calc(.8rem + env(safe-area-inset-top)); z-index: 41;
   display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem;
